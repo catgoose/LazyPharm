@@ -1,0 +1,989 @@
+-- Load-order and wiring smoke test: loads every TOC file against permissive WoW
+-- API fakes, then drives login, start, loot, skinning, money, item use, a
+-- disenchant, death, vendor, stop, reload and history through the real event
+-- handlers, slash commands and window. It catches nil references and wiring
+-- mistakes; it does not prove client API behavior.
+-- Run from the repository root:  lua5.1 LazyPharm/tests/smoke.lua
+
+local root = (arg and arg[0] or ""):match("^(.*)/tests/smoke%.lua$") or "LazyPharm"
+local failures = 0
+local combatMode = arg and arg[1] or "available"
+local combatAvailable = combatMode == "available"
+local forbiddenAttempts = 0
+local function check(cond, msg)
+	if not cond then
+		failures = failures + 1
+		print("FAIL " .. msg)
+	end
+end
+
+-- Approximate glyph widths (frame units) for the fonts the addon uses, so
+-- layout checks can tell whether text fits its assigned width. Real fit still
+-- needs the game client.
+local FONT_W = {
+	GameFontNormal = 7, GameFontHighlight = 7, GameFontNormalSmall = 6, GameFontHighlightSmall = 6,
+	GameFontDisableSmall = 6, GameFontHighlightLarge = 9, GameFontNormalLarge = 9,
+}
+local function measure(text, font)
+	local t = tostring(text or "")
+	local icons = 0
+	t = t:gsub("|T.-|t", function()
+		icons = icons + 1
+		return ""
+	end)
+	t = t:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|H.-|h(.-)|h", "%1"):gsub("||", "|")
+	local chars = #(t:gsub("[\128-\191]", ""))
+	return chars * (FONT_W[font] or 7) + icons * 12
+end
+
+local function widget(name)
+	local w = { _scripts = {}, _shown = false, _name = name, _text = "" }
+	setmetatable(w, {
+		__index = function()
+			return function()
+				return nil
+			end
+		end,
+	})
+	function w:SetScript(k, f)
+		self._scripts[k] = f
+	end
+	function w:GetScript(k)
+		return self._scripts[k]
+	end
+	function w:SetParent(p)
+		self._parent = p
+	end
+	function w:SetPoint(...)
+		self._point = { ... }
+		self._points = rawget(self, "_points") or {}
+		self._points[(...)] = self._point
+	end
+	function w:ClearAllPoints()
+		self._points = {}
+	end
+	function w:GetPoint()
+		local p = self._point or { "CENTER" }
+		return p[1], nil, p[3] or p[1], p[4] or 0, p[5] or 0
+	end
+	function w:Show()
+		local was = self._shown
+		self._shown = true
+		if not was and self._scripts.OnShow then
+			self._scripts.OnShow(self)
+		end
+	end
+	function w:Hide()
+		local was = self._shown
+		self._shown = false
+		if was and self._scripts.OnHide then
+			self._scripts.OnHide(self)
+		end
+	end
+	function w:SetShown(v)
+		if v then
+			self:Show()
+		else
+			self:Hide()
+		end
+	end
+	function w:IsShown()
+		return self._shown
+	end
+	function w:SetText(t)
+		self._text = t
+	end
+	function w:GetText()
+		return self._text
+	end
+	function w:CreateFontString(n, _, font)
+		local fs = widget(n)
+		fs._font = font
+		fs._parent = self
+		return fs
+	end
+	function w:SetFontObject(f)
+		self._font = f
+	end
+	function w:SetWidth(x)
+		self._w = x
+	end
+	function w:GetWidth()
+		return self._w or 0
+	end
+	function w:SetHeight(y)
+		self._h = y
+	end
+	function w:GetStringWidth()
+		return measure(self._text, self._font)
+	end
+	function w:IsTruncated()
+		return self._font ~= nil and (self._w or 0) > 0 and measure(self._text, self._font) > self._w
+	end
+	function w:LockHighlight()
+		self._locked = true
+	end
+	function w:UnlockHighlight()
+		self._locked = false
+	end
+	function w:IsEnabled()
+		return self._enabled ~= false
+	end
+	function w:SetMinMaxValues(a, b)
+		self._min, self._max = a, b
+	end
+	function w:GetMinMaxValues()
+		return self._min, self._max
+	end
+	function w:SetValue(v)
+		self._value = v
+		if self._scripts.OnValueChanged then
+			self._scripts.OnValueChanged(self, v)
+		end
+	end
+	function w:GetValue()
+		return self._value
+	end
+	function w:SetHorizontalScroll(v)
+		self._hscroll = v
+	end
+	function w:SetScale(v)
+		self._scale = v
+	end
+	function w:GetScale()
+		return self._scale or 1
+	end
+	function w:CreateTexture()
+		return widget()
+	end
+	function w:SetSize(x, y)
+		self._w, self._h = x, y
+	end
+	function w:SetEnabled(v)
+		self._enabled = v
+	end
+	function w:RegisterEvent(e)
+		if e == "COMBAT_LOG_EVENT_UNFILTERED" and not combatAvailable then
+			-- A protected-action popup is a side effect, not a catchable error.
+			forbiddenAttempts = forbiddenAttempts + 1
+			return
+		end
+		if e == "CRAFT_SHOW" then
+			error("unknown event") -- one missing event must not break the rest
+		end
+		self._events = rawget(self, "_events") or {}
+		self._events[e] = true
+	end
+	return w
+end
+
+local frames = {}
+_G.CreateFrame = function(kind, name, parent, template)
+	local w = widget(name)
+	w._kind, w._template = kind, template
+	w:SetParent(parent)
+	if template == "UIPanelButtonTemplate" then
+		w._font = "GameFontNormal"
+	end
+	if template and template:find("BasicFrameTemplate") then
+		w.TitleText = widget()
+	end
+	frames[#frames + 1] = w
+	if name then
+		_G[name] = w
+	end
+	return w
+end
+_G.UIParent = widget("UIParent")
+_G.UISpecialFrames = { "GameMenuFrame", "CharacterFrame" }
+_G.tinsert = table.insert
+local printed = {}
+_G.DEFAULT_CHAT_FRAME = {
+	AddMessage = function(_, m)
+		printed[#printed + 1] = m
+	end,
+}
+_G.GameTooltip = widget("GameTooltip")
+_G.SlashCmdList = {}
+_G.date = os.date
+
+local clock = 1000000
+_G.time = function()
+	return clock
+end
+_G.GetTime = function()
+	return clock
+end
+
+local tickers = {}
+_G.C_Timer = {
+	NewTicker = function(_, fn)
+		tickers[#tickers + 1] = fn
+	end,
+	After = function(_, fn)
+		fn()
+	end,
+}
+local function tick(n)
+	for _ = 1, n or 1 do
+		clock = clock + 1
+		for _, f in ipairs(tickers) do
+			f()
+		end
+	end
+end
+
+-- Hooks: wrap the original so the real call path runs the post-hook.
+_G.hooksecurefunc = function(a, b, c)
+	local tbl, name, fn = a, b, c
+	if type(a) == "string" then
+		tbl, name, fn = _G, a, b
+	end
+	local orig = tbl[name]
+	tbl[name] = function(...)
+		local r = { orig(...) }
+		fn(...)
+		return unpack(r)
+	end
+end
+
+-- Character state.
+local money = 50000
+local bags = {} -- [bag] = { [slot] = {itemID, stackCount, hyperlink} }
+local equipped = {}
+local dead = false
+local targeting = false
+_G.GetMoney = function()
+	return money
+end
+_G.UnitName = function()
+	return "Tester"
+end
+_G.GetRealmName = function()
+	return "Forever"
+end
+_G.UnitGUID = function()
+	return "Player-1-0001"
+end
+_G.UnitIsDeadOrGhost = function()
+	return dead
+end
+_G.GetRealZoneText = function()
+	return "Feralas"
+end
+local subzone = "Camp Mojache"
+_G.GetSubZoneText = function()
+	return subzone
+end
+_G.C_Map = { GetBestMapForUnit = function()
+	return 1444
+end }
+_G.SpellIsTargeting = function()
+	return targeting
+end
+_G.GetSpellInfo = function(id)
+	local names = { [8613] = "Skinning", [13262] = "Disenchant", [2575] = "Mining" }
+	return names[id]
+end
+_G.GetInventoryItemID = function(_, slot)
+	return equipped[slot]
+end
+_G.NUM_BAG_SLOTS = 4
+_G.C_Container = {
+	GetContainerNumSlots = function(bag)
+		return bag <= 4 and 16 or 0
+	end,
+	GetContainerItemInfo = function(bag, slot)
+		return bags[bag] and bags[bag][slot]
+	end,
+	UseContainerItem = function() end,
+}
+
+local ITEMS = {
+	[4304] = { "Thick Leather", 1, 40, 20, "", 150, 7, 0, nil },
+	[3385] = { "Mana Potion", 1, 40, 5, "", 100, 0, 0, nil },
+	[5000] = { "Broken Fang", 0, 30, 10, "", 300, 15, 0, nil },
+	[15000] = { "Green Sword", 2, 58, 1, "INVTYPE_WEAPON", 2000, 2, 7, 2 },
+	[14344] = { "Large Brilliant Shard", 3, 55, 20, "", 0, 7, 0, nil },
+}
+local function link(id)
+	return ("|cffffffff|Hitem:%d::::::::60:::::|h[%s]|h|r"):format(id, ITEMS[id] and ITEMS[id][1] or "?")
+end
+_G.C_Item = {
+	GetItemInfo = function(v)
+		local id = type(v) == "number" and v or tonumber(tostring(v):match("item:(%d+)"))
+		local t = ITEMS[id]
+		if not t then
+			return nil
+		end
+		return t[1], link(id), t[2], t[3], 1, "", "", t[4], t[5], 0, t[6], t[7], t[8], t[9]
+	end,
+	GetItemInfoInstant = function(name)
+		for id, t in pairs(ITEMS) do
+			if t[1] == name then
+				return id
+			end
+		end
+	end,
+	RequestLoadItemDataByID = function() end,
+}
+
+local function setBag(id, qty, bag, slot)
+	bags[bag or 0] = bags[bag or 0] or {}
+	if qty and qty > 0 then
+		bags[bag or 0][slot or 1] = { itemID = id, stackCount = qty, hyperlink = link(id) }
+	else
+		bags[bag or 0][slot or 1] = nil
+	end
+end
+
+-- Loot window.
+local lootSlots = {}
+_G.GetNumLootItems = function()
+	return #lootSlots
+end
+_G.GetLootSlotLink = function(i)
+	return link(lootSlots[i].id)
+end
+_G.GetLootSlotInfo = function(i)
+	return nil, nil, lootSlots[i].qty
+end
+_G.GetLootSourceInfo = function(i)
+	return lootSlots[i].guid
+end
+_G.GetLootSlotType = function()
+	return 1
+end
+_G.IsFishingLoot = function()
+	return false
+end
+local combat = {}
+_G.CombatLogGetCurrentEventInfo = function()
+	return unpack(combat)
+end
+if combatMode ~= "unknown" then
+	_G.C_CombatLog = { IsCombatLogRestricted = function()
+		if combatMode == "broken" then
+			error("unavailable permission query")
+		end
+		return combatMode == "restricted"
+	end }
+end
+_G.C_EventUtils = { IsCallbackEvent = function()
+	return combatMode == "callback"
+end }
+
+-- Auctionator public API v1.
+_G.Auctionator = { API = { v1 = {
+	GetAuctionPriceByItemID = function(_, id)
+		return ({ [4304] = 1000, [3385] = 500, [14344] = 20000, [11176] = 1000, [16203] = 9000, [16204] = 1500 })[id]
+	end,
+	GetAuctionAgeByItemID = function()
+		return 0
+	end,
+	GetAuctionPriceByItemLink = function(_, l)
+		return l:find("item:15000") and 7000 or nil
+	end,
+	GetAuctionAgeByItemLink = function()
+		return 1
+	end,
+} } }
+
+-- Load the addon in TOC order.
+local ns = {}
+local toc = {}
+for line in io.lines(root .. "/LazyPharm.toc") do
+	line = line:gsub("\r$", "")
+	if line ~= "" and not line:match("^##") then
+		toc[#toc + 1] = line
+	end
+end
+for _, f in ipairs(toc) do
+	local chunk = assert(loadfile(root .. "/" .. f))
+	chunk("LazyPharm", ns)
+end
+check(forbiddenAttempts == 0, "startup never attempts restricted combat-log registration")
+
+local eventFrame
+for _, w in ipairs(frames) do
+	if rawget(w, "_events") and w._events.CHAT_MSG_LOOT then
+		eventFrame = w
+	end
+end
+assert(eventFrame, "event frame registered")
+local function fire(event, ...)
+	if eventFrame._events[event] then
+		eventFrame._scripts.OnEvent(eventFrame, event, ...)
+	end
+end
+local function slash(msg)
+	SlashCmdList.LAZYPHARM(msg)
+end
+check(SLASH_LAZYPHARM1 == "/lph" and SLASH_LAZYPHARM2 == "/lazypharm", "slash aliases")
+local missing = {}
+for _, event in ipairs(ns.missingEvents) do
+	missing[event] = true
+end
+check(missing.CRAFT_SHOW and #ns.missingEvents == (combatAvailable and 1 or 2), "missing events recorded")
+check(not not eventFrame._events.COMBAT_LOG_EVENT_UNFILTERED == combatAvailable,
+	"combat-log subscription requires explicit client permission")
+
+local lineID = 0
+local function chatLoot(text)
+	lineID = lineID + 1
+	fire("CHAT_MSG_LOOT", text, "", "", "", "", "", 0, 0, "", 0, lineID)
+	return lineID
+end
+
+-- Login with opening stock.
+setBag(3385, 10, 0, 1)
+setBag(5000, 4, 0, 2)
+fire("ADDON_LOADED", "LazyPharm")
+fire("PLAYER_LOGIN")
+check(type(LazyPharmDB) == "table" and LazyPharmDB.schema == 2, "saved data initialized")
+check(UISpecialFrames[1] == "GameMenuFrame" and UISpecialFrames[#UISpecialFrames] == "LazyPharmFrame", "Escape registry preserved, own frame added")
+
+local M = ns.Main
+local UI, Panel = ns.UI, ns.Panel
+local P = LazyPharmPanel
+check(P and not P:IsShown() and LazyPharmDB.ui.panel.shown == false, "session panel hidden before first /lph")
+slash("")
+check(P:IsShown() and not LazyPharmFrame:IsShown(), "/lph opens the small panel, not the report")
+check(M.Current() == nil and P.state:GetText() == "Idle" and P.headLabel:GetText() == "No run yet", "panel idle before any run")
+check(P.headValue:GetText() == "" and not P.mats[1]:IsShown(), "no invented earnings or materials without a run")
+check(P.start:IsEnabled() and not P.stop:IsEnabled(), "Start available, Stop unavailable without a run")
+slash("show")
+slash("")
+check(P:IsShown() and M.Current() == nil and LazyPharmDB.ui.panel.shown == true, "repeated /lph is safe and records nothing")
+UI.Show()
+check(LazyPharmFrame.lines[1]:GetText():find("No run"), "recording starts off")
+LazyPharmFrame:Hide()
+slash("start Ogre Camp")
+local s = M.Current()
+check(s and s.state == "recording" and s:Label() == "Ogre Camp", "start with farm spot")
+slash("start")
+check(M.Current() == s, "repeated start cannot reset")
+Panel.Refresh()
+check(not P.start:IsEnabled() and P.stop:IsEnabled(), "Start unavailable while recording")
+P.start._scripts.OnClick(P.start)
+check(M.Current() == s and s.state == "recording" and #M.History() == 0, "panel Start while recording changes nothing")
+check(P.state:GetText():find("Recording") and P.headValue:GetText():find("warming"), "zero active time shows warming, not a rate")
+check(P.mats[1]:IsShown() and P.mats[1].name:GetText():find("No materials yet"), "no materials yet")
+
+-- Skinning: cast, loot window from a creature, receipt line.
+fire("UNIT_SPELLCAST_SUCCEEDED", "player", "cast-1", 8613)
+lootSlots = { { id = 4304, qty = 5, guid = "Creature-0-1-2-3-100-1" } }
+fire("LOOT_READY")
+fire("LOOT_OPENED")
+local id1 = chatLoot("You receive loot: " .. link(4304) .. "x5.")
+fire("CHAT_MSG_LOOT", "You receive loot: " .. link(4304) .. "x5.", "", "", "", "", "", 0, 0, "", 0, id1) -- duplicate delivery
+fire("LOOT_CLOSED")
+setBag(4304, 5, 1, 1)
+fire("BAG_UPDATE_DELAYED")
+chatLoot("Bob receives loot: " .. link(4304) .. ".")
+check(s.items[4304].inBy.skinning == 5, "skinning receipt booked once")
+
+-- Coins.
+lootSlots = {}
+fire("LOOT_OPENED")
+money = money + 250
+fire("PLAYER_MONEY")
+fire("CHAT_MSG_MONEY", "You loot 2 Silver, 50 Copper")
+fire("LOOT_CLOSED")
+check(s.money.inBy.loot == 250, "coins looted")
+
+-- Potion use from bags.
+C_Container.UseContainerItem(0, 1)
+setBag(3385, 9, 0, 1)
+fire("BAG_UPDATE_DELAYED")
+check(s.items[3385].outBy.consumed == 1, "consumable use booked from use + decrease")
+
+-- Loot a sword, then disenchant it.
+lootSlots = { { id = 15000, qty = 1, guid = "Creature-0-1-2-3-100-2" } }
+fire("LOOT_OPENED")
+chatLoot("You receive loot: " .. link(15000) .. ".")
+fire("LOOT_CLOSED")
+setBag(15000, 1, 1, 2)
+fire("BAG_UPDATE_DELAYED")
+targeting = true
+C_Container.UseContainerItem(1, 2)
+targeting = false
+fire("UNIT_SPELLCAST_SENT", "player", "", "cast-de", 13262)
+fire("UNIT_SPELLCAST_SUCCEEDED", "player", "cast-de", 13262)
+lootSlots = { { id = 14344, qty = 1, guid = "Item-0-1-2-3" } }
+fire("LOOT_READY")
+chatLoot("You receive loot: " .. link(14344) .. ".")
+fire("LOOT_CLOSED")
+setBag(15000, 0, 1, 2)
+setBag(14344, 1, 1, 3)
+fire("BAG_UPDATE_DELAYED")
+local tr = s.transforms[1]
+check(tr and tr.input and tr.input.itemID == 15000 and tr.input.found, "DE input linked and found")
+check(tr and tr.outputs[14344] == 1, "DE output linked")
+check(s.items[14344].inBy.disenchant == 1, "shard from disenchanting")
+
+-- Death by a player, ghost release, resurrection.
+combat = { 0, "SWING_DAMAGE", false, "Player-2-0002", "Rogue", 0x548, 0, "Player-1-0001" }
+fire("COMBAT_LOG_EVENT_UNFILTERED")
+dead = true
+fire("PLAYER_DEAD")
+fire("PLAYER_DEAD")
+tick(30)
+fire("PLAYER_ALIVE") -- ghost: still dead
+tick(30)
+dead = false
+fire("PLAYER_UNGHOST")
+check(s.deaths.count == 1, "one death regardless of combat-log access")
+check(combatAvailable and s.deaths.pvp == 1 or not combatAvailable and s.deaths.unknown == 1,
+	"killer attribution is unknown without permitted combat-log access")
+check(s.dead >= 59 and s.dead <= 61, "dead time through the corpse run")
+
+-- Location change keeps identity.
+subzone = "Lower Wilds"
+fire("ZONE_CHANGED")
+check(s:Label() == "Ogre Camp" and #s.locations == 2, "location annotated")
+
+-- Vendor trash and repair.
+fire("MERCHANT_SHOW")
+setBag(5000, 0, 0, 2)
+money = money + 1200
+fire("PLAYER_MONEY")
+RepairAllItems = RepairAllItems or nil
+fire("BAG_UPDATE_DELAYED")
+tick(4)
+fire("MERCHANT_CLOSED")
+check(s.items[5000].outBy["vendor-sale"] == 4, "trash sale classified")
+check(s.money.inBy["vendor-sale"] == 1200, "vendor cash")
+
+-- Session panel: the report's figures, gross material acquisition rates.
+tick(1)
+Panel.Refresh()
+do
+	local F = UI.Format
+	local R = M.Build(s)
+	check(P.headValue:GetText():find(F.goldRate(R.netPerHour), 1, true) == 1, "panel net/h is the report's net/h")
+	check(P.sub:GetText():find(F.gold(R.net, true), 1, true), "panel net total is the report's")
+	check(P.mats[1].name:GetText() == "Thick Leather" and P.mats[1].rate:GetText() == F.rate(R.byID[4304].gainedPerHour) .. "/h", "panel leather rate matches the report")
+	check(P.mats[2].name:GetText() == "Large Brilliant Shard" and not P.mats[3]:IsShown() and not P.more:IsShown(), "DE material listed; gear, potions and trash are not")
+	local tip = P.mats[1].tip
+	check(tip and tip[3] and tip[3]:find("stacks/h %(stack of 20%)") and tip[4] == "From Skinning 5", "material hover: stacks/h and sources")
+	for _, fs in ipairs({ P.title, P.state, P.headLabel, P.headValue, P.sub, P.mats[1].name, P.mats[1].rate, P.mats[2].name }) do
+		check(not fs:IsTruncated(), "panel text fits: " .. tostring(fs:GetText()))
+	end
+	for _, b in ipairs({ P.start, P.stop, P.popout }) do
+		check(measure(b:GetText(), "GameFontNormal") <= b._w - 12, "panel button text fits: " .. b:GetText())
+	end
+	check(P._w == 300 and P._h < 200, "panel stays small")
+end
+
+-- Material ranking over a synthetic report: gross farm yields only, one entry
+-- per item, deterministic ties, unknown names keep their quantities.
+do
+	local function row(id, name, inBy, classID, outBy)
+		return { itemID = id, name = name, inBy = inBy, outBy = outBy or {}, info = classID and { name = name, classID = classID } or nil }
+	end
+	local R = M.Build(s)
+	R.active = 3600
+	R.rows = {
+		row(1, "Alpha", { skinning = 3, loot = 2 }, 7, { consumed = 5 }),
+		row(2, "Bravo", { purchase = 10 }, 7),
+		row(3, "Charlie", { mail = 4, trade = 1 }, 7),
+		row(4, "Delta", { loot = 5 }, 7),
+		row(5, "item:5", { mining = 2 }, nil),
+		row(6, "Fang", { loot = 9 }, 15),
+		row(7, "Golf", { herbalism = 1 }, 0),
+		row(8, "Hotel", { crafting = 3 }, 7),
+	}
+	local list = Panel.Materials(R)
+	local names = {}
+	for i, e in ipairs(list) do
+		names[i] = e.name .. "=" .. e.qty
+	end
+	check(table.concat(names, ",") == "Alpha=5,Delta=5,item:5=2,Golf=1", "material ranking: " .. table.concat(names, ","))
+	check(list[1].perHour == 5, "found-then-used material keeps its gross rate")
+	R.active = 0
+	check(Panel.Materials(R)[1].perHour == nil, "no rate without active time")
+	R.active = 3600
+	local realBuild = M.Build
+	M.Build = function()
+		return R
+	end
+	Panel.Refresh()
+	M.Build = realBuild
+	check(P.mats[3].name:GetText() == "item:5" and P.mats[3].rate:GetText() == "2/h", "unknown name keeps its quantity")
+	check(P.more:IsShown() and P.more.text:GetText() == "+1 more" and P.more.tip[1] == "Golf 1/h", "+N more beyond three")
+	Panel.Refresh()
+end
+
+-- Render every section and tooltips.
+UI.OpenReport()
+for _, sec in ipairs(ns.Report.SECTIONS) do
+	LazyPharmDB.ui.section = sec.key
+	local ok, err = pcall(UI.Refresh)
+	check(ok, "section " .. sec.key .. " renders: " .. tostring(err))
+end
+LazyPharmDB.ui.section = "items"
+UI.Refresh()
+local R = M.Build(s)
+check(R.byID[4304].gained == 5 and R.byID[4304].stacksPerHour, "item rates available")
+check(R.net ~= nil and R.netPerHour ~= nil, "net headline")
+-- Row click toggles disposition, hover shows breakdown.
+local clicked
+for _, w in ipairs(frames) do
+	local d = rawget(w, "data")
+	if d and d.toggle and d.itemID == 4304 then
+		w._scripts.OnEnter(w)
+		w._scripts.OnClick(w)
+		clicked = true
+		break
+	end
+end
+check(clicked and LazyPharmDB.dispositions[4304] == "Vendor", "row click overrides valuation destination")
+LazyPharmFrame._point = { "TOPLEFT", nil, "TOPLEFT", 100, -50 }
+LazyPharmFrame._scripts.OnDragStop(LazyPharmFrame)
+check(LazyPharmDB.ui.point and LazyPharmDB.ui.point[3] == 100, "position persisted")
+
+-- Full report layout: two rows of tabs, content below them, values that fit.
+local function layoutChecks(label)
+	local L = UI.LAYOUT
+	local F = LazyPharmFrame
+	F:Show()
+	local tabYs, lowest = {}, 0
+	for _, sec in ipairs(ns.Report.SECTIONS) do
+		local b = F.tabs[sec.key]
+		local x, y = b._point[4], b._point[5]
+		tabYs[y] = true
+		lowest = math.min(lowest, y - b._h)
+		check(x >= 8 and x + b._w <= L.width - 8, label .. "tab inside window: " .. sec.key)
+		check(measure(b:GetText(), "GameFontNormal") <= b._w - 12, label .. "tab label fits: " .. b:GetText())
+	end
+	local nrows = 0
+	for _ in pairs(tabYs) do
+		nrows = nrows + 1
+	end
+	check(nrows == 2, label .. "tabs in two rows")
+	check(F.primary._point[5] - F.primary._h >= -128 + 0 and F.primary._point[5] - F.primary._h > lowest + 2 * 22, label .. "session controls above the tabs")
+	check(F.scroll._points.TOPLEFT[5] < lowest, label .. "report content starts below the tabs")
+	local controls = { F.primary, F.stop, F.panelButton, F.older, F.live, F.newer, F.areasButton }
+	local x = F.primary._point[4]
+	for i, b in ipairs(controls) do
+		if i > 1 then
+			x = x + b._point[4]
+		end
+		check(measure(b:GetText(), "GameFontNormal") <= b._w - 12, label .. "control label fits: " .. b:GetText())
+		x = x + b._w
+	end
+	check(x <= L.width - 12, label .. "controls fit one row")
+	for _, sec in ipairs(ns.Report.SECTIONS) do
+		LazyPharmDB.ui.section = sec.key
+		UI.Refresh()
+		check(F.tabs[sec.key]._locked, label .. "active tab highlighted: " .. sec.key)
+		local width = F.content._w
+		local wide = sec.key == "items"
+		check(wide == F.hscroll:IsShown() and (wide and width > L.view or width == L.view), label .. "overflow only for the wide item table: " .. sec.key)
+		if wide then
+			check(select(2, F.hscroll:GetMinMaxValues()) == width - L.view, label .. "sideways scroll reaches the last column")
+		end
+		for _, r in ipairs(rows_of(F)) do
+			local prevEnd = 0
+			for _, fs in ipairs(r.cells) do
+				if fs:IsShown() then
+					local cx = fs._point[4]
+					check(cx >= prevEnd and cx + fs._w <= width, label .. "cells stay in their columns: " .. sec.key)
+					prevEnd = cx + fs._w
+					if r.data.header and not r.data.span then
+						check(not fs:IsTruncated(), label .. "column title fits: " .. tostring(fs:GetText()))
+					elseif r.data.row and fs ~= r.cells[1] then
+						-- Quantities and prices must be readable; names may cut with hover.
+						check(not fs:IsTruncated(), label .. "value fits: " .. sec.key .. " " .. tostring(fs:GetText()))
+					end
+				end
+			end
+		end
+	end
+	LazyPharmDB.ui.section = "overview"
+	UI.Refresh()
+	local want = { ["Estimated net value"] = true, ["  Actual wallet change"] = true, ["Skinning"] = true, ["Active time"] = true }
+	local seen = 0
+	for _, r in ipairs(rows_of(F)) do
+		if want[r.data[1]] then
+			seen = seen + 1
+			check(r.cells[2]._point[4] == 220 and r.cells[2]._w >= 400 and not r.cells[2]:IsTruncated(), label .. "overview value fits: " .. r.data[1])
+		end
+	end
+	check(seen == 4, label .. "overview values present")
+	UI.ShowAreas(true)
+	check(F.content._w == L.view and not F.hscroll:IsShown(), label .. "areas table fits the window")
+	UI.ShowAreas(false)
+end
+function rows_of(F)
+	local out = {}
+	for _, w in ipairs(frames) do
+		if w._parent == F.content and w._shown and rawget(w, "data") then
+			out[#out + 1] = w
+		end
+	end
+	return out
+end
+layoutChecks("")
+UIParent:SetScale(0.75)
+layoutChecks("scale 0.75: ")
+UIParent:SetScale(1)
+LazyPharmDB.ui.section = "items"
+UI.Refresh()
+LazyPharmFrame.hscroll:SetValue(50)
+check(LazyPharmFrame.scroll._hscroll == 50, "sideways scroll moves the table")
+UI.Refresh()
+check(LazyPharmFrame.hscroll:GetValue() == 50, "refresh keeps the sideways position")
+LazyPharmDB.ui.section = "overview"
+UI.Refresh()
+check(LazyPharmFrame.scroll._hscroll == 0, "other sections reset sideways scroll")
+
+-- Small panel button: the report collapses to the panel, recording continues.
+LazyPharmFrame.panelButton._scripts.OnClick()
+check(not LazyPharmFrame:IsShown() and P:IsShown() and s.state == "recording", "Small panel replaces the report")
+
+-- Dragging the panel header saves its own position and presses nothing.
+local reportPoint = ns.Copy(LazyPharmDB.ui.point)
+check(not P.handle._kind or P.handle._kind == "Frame", "drag handle is not a button")
+for _, scale in ipairs({ 1, 0.64 }) do
+	P:SetScale(scale)
+	P.handle._scripts.OnDragStart(P.handle)
+	P._point = { "TOPLEFT", UIParent, "BOTTOMLEFT", 300 * scale, 400 }
+	P.handle._scripts.OnDragStop(P.handle)
+	local pp = LazyPharmDB.ui.panel.point
+	check(pp and pp[1] == "TOPLEFT" and pp[2] == "BOTTOMLEFT" and pp[3] == 300 * scale and pp[4] == 400, "panel position saved in its own units")
+end
+P:SetScale(1)
+check(LazyPharmDB.ui.point[3] == reportPoint[3] and s.state == "recording" and M.Current() == s, "panel drag leaves the report position and run alone")
+
+-- Closing the window keeps recording.
+LazyPharmFrame:Hide()
+check(s.state == "recording", "hidden window still recording")
+check(printed[#printed]:find("still recording"), "hide explains recording continues")
+
+-- Pause, resume, stop.
+slash("pause")
+check(s.state == "paused", "paused")
+Panel.Refresh()
+check(P.start:GetText() == "Resume" and P.start:IsEnabled() and P.stop:IsEnabled(), "panel offers Resume while paused")
+setBag(4304, 0, 1, 1) -- mailed while paused
+P.start._scripts.OnClick(P.start)
+check(s.state == "recording" and s.items[4304].paused == -5, "resume rebased")
+check(P.start:GetText() == "Start" and not P.start:IsEnabled(), "panel back to recording")
+slash("note Ganked at the bonfire")
+slash("gank")
+check(#s.notes == 2, "notes")
+tick(5)
+setBag(5000, 1, 0, 2) -- an unexplained gain still settling at Stop
+fire("BAG_UPDATE_DELAYED")
+LazyPharmFrame:Hide()
+P.stop._scripts.OnClick(P.stop)
+local stoppedAt = s.stoppedAt
+check(s.state == "stopped" and P:IsShown() and not LazyPharmFrame:IsShown(), "panel Stop keeps the panel, does not open the report")
+check(P.state:GetText():find("Stopped") and not P.stop:IsEnabled() and P.start:GetText() == "Start", "panel shows the stopped run")
+P.stop._scripts.OnClick(P.stop)
+check(s.stoppedAt == stoppedAt and s.state == "stopped", "Stop applies once")
+check(s.items[5000].inBy.unknown == 1, "settling residual booked before the freeze")
+check(s.state == "stopped" and s.snapshot, "stop freezes with a valuation snapshot")
+local frozen = M.Build(s).net
+Auctionator.API.v1.GetAuctionPriceByItemID = function()
+	return 1
+end
+check(M.Build(s).net == frozen, "stopped report is not repriced")
+slash("status")
+slash("history")
+slash("help")
+
+-- New run archives the stopped one; history viewing does not redirect.
+P.start._scripts.OnClick(P.start)
+local s2 = M.Current()
+check(s2 ~= s and s2.state == "recording" and M.History()[1] == s, "stopped run archived")
+UI.ViewHistory(1)
+check(UI.viewIndex == 1, "viewing history")
+chatLoot("You receive loot: " .. link(4304) .. ".")
+check(s2.items[4304] and s2.items[4304].inBy.unknown == 1 and s.items[4304].inBy.unknown == nil, "observations go to the latest run")
+Panel.Refresh()
+check(P.state:GetText():find("Recording") and P.mats[1].name:GetText():find("No materials yet"), "panel shows the current run while the report shows history")
+LazyPharmFrame.live._scripts.OnClick()
+check(UI.viewIndex == nil, "back to latest")
+
+-- Pop-out: the full report of the current run; recording facts unchanged.
+UI.ViewHistory(1)
+UI.ShowAreas(true)
+LazyPharmFrame:Hide()
+local events0 = #s2.events
+P.popout._scripts.OnClick(P.popout)
+check(LazyPharmFrame:IsShown() and LazyPharmFrame._w == 760 and LazyPharmFrame._h == 560, "pop-out opens the full-size report")
+check(UI.viewIndex == nil and not UI.areas and LazyPharmFrame.lines[1]:GetText():find("RECORDING"), "pop-out shows the current run")
+check(M.Current() == s2 and s2.state == "recording" and #s2.events == events0 and P:IsShown(), "pop-out changes no recording state")
+LazyPharmFrame:Hide()
+check(s2.state == "recording" and P:IsShown(), "closing the report keeps recording and the panel")
+P.close._scripts.OnClick(P.close)
+check(not P:IsShown() and LazyPharmDB.ui.panel.shown == false and s2.state == "recording", "closing the panel keeps recording")
+check(printed[#printed]:find("still recording"), "panel close explains recording continues")
+slash("")
+P._point = { "TOPLEFT", UIParent, "BOTTOMLEFT", 333, 444 }
+P.handle._scripts.OnDragStop(P.handle)
+
+-- Zone / Area history view: grouped runs, click opens a stopped report.
+check(s.zone == "Feralas" and s.area == "Camp Mojache" and s.spot == "Ogre Camp", "separate Zone, Area and spot fields")
+slash("areas")
+check(UI.areas == true, "areas view")
+local opened
+for _, w in ipairs(frames) do
+	local d = rawget(w, "data")
+	if d and d.open == 1 and w._shown then
+		w._scripts.OnClick(w)
+		opened = true
+		break
+	end
+end
+check(opened and UI.viewIndex == 1 and not UI.areas, "area row opens that run")
+LazyPharmFrame.areasButton._scripts.OnClick()
+check(UI.areas == true, "areas button")
+LazyPharmFrame.live._scripts.OnClick()
+check(not UI.areas and UI.viewIndex == nil, "latest leaves the areas view")
+check(s.summary and not s.summary.live and s.summary.net == M.Build(s).net, "stopped run keeps its frozen summary")
+
+-- A cut-off name in a table without an item tooltip shows in full on hover.
+do
+	local long = ("Very long farm spot name "):rep(3) .. "end"
+	local oldSpot = s2.spot
+	s2.spot = long
+	UI.Show()
+	UI.ShowAreas(true)
+	local tipLines, hovered = {}, false
+	local addLine = GameTooltip.AddLine
+	GameTooltip.AddLine = function(_, t)
+		tipLines[#tipLines + 1] = t
+	end
+	for _, r in ipairs(rows_of(LazyPharmFrame)) do
+		if r.data[4] == long then
+			check(r.cells[4]:IsTruncated(), "long spot name is cut in its column")
+			r._scripts.OnEnter(r)
+			hovered = true
+		end
+	end
+	GameTooltip.AddLine = addLine
+	local full
+	for _, t in ipairs(tipLines) do
+		full = full or t == long
+	end
+	check(hovered and full, "hover shows the full text")
+	s2.spot = oldSpot
+	UI.ShowAreas(false)
+	LazyPharmFrame:Hide()
+end
+
+-- Reload: the recording run pauses at its last saved moment.
+tick(10)
+fire("PLAYER_LOGOUT")
+local saved = LazyPharmDB
+local activeBefore = s2.active
+clock = clock + 3600
+fire("ADDON_LOADED", "LazyPharm")
+fire("PLAYER_LOGIN")
+local again = M.Current()
+check(again.state == "paused" and again.pauseReason == "reload", "reload pauses")
+check(again.active == activeBefore, "offline time excluded")
+check(again.summary and again.summary.live and again.savedAt, "logout keeps a live estimate")
+check(#again.events > 0 and again.events[#again.events].state == "paused", "reload pause logged")
+check(saved == LazyPharmDB, "same saved table")
+P = LazyPharmPanel
+check(P:IsShown() and P._point[1] == "TOPLEFT" and P._point[3] == "BOTTOMLEFT" and P._point[4] == 333 and P._point[5] == 444, "reload restores panel visibility and position")
+check(not LazyPharmFrame:IsShown(), "reload does not open the report")
+Panel.Refresh()
+check(P.state:GetText():find("Paused") and P.start:GetText() == "Resume", "reloaded panel shows the paused run")
+do
+	local prefs = { schema = 2, ui = { compact = true, section = "items", point = { "TOPLEFT", "TOPLEFT", 5, -5 }, keep = 1,
+		panel = { shown = "yes", point = { "NOWHERE", "TOPLEFT", 1, 2 } } } }
+	ns.Store.Normalize(prefs)
+	local u = prefs.ui
+	check(u.compact == nil and u.section == "items" and u.keep == 1 and u.point[3] == 5, "old compact preference dropped, other settings kept")
+	check(u.panel.shown == false and u.panel.point == nil, "invalid panel preferences fall back to defaults")
+	local fresh = ns.Store.Normalize({})
+	check(fresh.ui.panel.shown == false and fresh.ui.panel.point == nil and fresh.ui.point == nil, "default panel hidden at default placement")
+	local bad = ns.Store.Normalize({ ui = { point = { "TOPLEFT", "TOPLEFT", "x" }, panel = "bad" } })
+	check(bad.ui.point == nil and type(bad.ui.panel) == "table", "unusable positions ignored")
+end
+
+-- Missing Auctionator: factual flows still work.
+_G.Auctionator = nil
+slash("resume")
+chatLoot("You receive loot: " .. link(3385) .. ".")
+setBag(3385, 10, 0, 1)
+fire("BAG_UPDATE_DELAYED")
+local R3 = M.Build(again)
+check(R3.byID[3385].gained == 1, "quantities without Auctionator")
+check(not R3.complete, "AH values incomplete without Auctionator")
+Panel.Refresh()
+check(P.headValue:GetText():find("*", 1, true) and P.sub:GetText():find("incomplete") and P.head.tip[2]:find("unpriced"), "panel marks an incomplete estimate and explains it on hover")
+UI.Show()
+LazyPharmDB.ui.section = "overview"
+UI.Refresh()
+
+slash("prune")
+check(#M.History() == 1, "prune needs an explicit count")
+slash("prune 0")
+check(#M.History() == 0 and M.Current() == again, "explicit prune keeps the current run")
+
+-- Receipts keep the AH quote captured at pickup.
+M.Stop()
+local liveQuote = 100
+_G.Auctionator = { API = { v1 = {
+	GetAuctionPriceByItemID = function(_, id)
+		return id == 4304 and liveQuote or nil
+	end,
+	GetAuctionAgeByItemID = function()
+		return 0
+	end,
+} } }
+M.Start("Historical prices")
+local hist = M.Current()
+chatLoot("You receive loot: " .. link(4304) .. ".")
+check(M.Build(hist).byID[4304].ahTotal == 100, "first pickup at 100")
+liveQuote = 300
+chatLoot("You receive loot: " .. link(4304) .. ".")
+check(M.Build(hist).byID[4304].ahTotal == 400, "pickups sum 100 + 300")
+-- Closing the bank right after a deposit keeps the transfer context.
+tick(1)
+setBag(4304, 0, 1, 1)
+setBag(4304, 2, 2, 1)
+fire("BAG_UPDATE_DELAYED")
+fire("BANKFRAME_OPENED")
+setBag(4304, 0, 2, 1)
+fire("BANKFRAME_CLOSED")
+tick(5)
+check(hist.items[4304].outBy.bank == 2 and not hist.items[4304].outBy.unclassified, "quick deposit is a bank transfer")
+
+-- A potion looted and drunk in the same bag update: confirmed by its spell.
+_G.GetItemSpell = function(id)
+	if id == 3385 then
+		return "Restore Mana", 437
+	end
+end
+tick(1)
+local before = (hist.items[3385] and hist.items[3385].outBy.consumed) or 0
+chatLoot("You receive loot: " .. link(3385) .. ".")
+C_Container.UseContainerItem(0, 1)
+fire("BAG_UPDATE_DELAYED") -- count unchanged: +1 looted, -1 drunk
+check(((hist.items[3385].outBy.consumed) or 0) == before, "no use without evidence")
+fire("UNIT_SPELLCAST_SUCCEEDED", "player", "cast-pot", 437)
+fire("BAG_UPDATE_DELAYED")
+check(hist.items[3385].outBy.consumed == before + 1 and hist.items[3385].inBy.loot == nil and hist.items[3385].inBy.unknown == 1, "spell-confirmed use")
+-- A failed use (no spell, no decrease) counts nothing.
+C_Container.UseContainerItem(0, 1)
+tick(10)
+check(hist.items[3385].outBy.consumed == before + 1 and not hist.items[3385].outBy.unclassified, "failed use counts zero")
+
+-- A newer saved schema disables recording without touching data.
+LazyPharmDB = { schema = 3, keep = true }
+fire("ADDON_LOADED", "LazyPharm")
+check(LazyPharmDB.keep == true and LazyPharmDB.settings == nil, "newer schema left untouched")
+
+if failures > 0 then
+	print(("smoke: %d failure(s)"):format(failures))
+	os.exit(1)
+end
+print("smoke ok")

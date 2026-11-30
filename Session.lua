@@ -1,0 +1,637 @@
+local _, ns = ...
+
+-- One farming run: timing, death/downtime partition and every recorded flow.
+-- Pure: callers pass the wall-clock time (whole seconds) and normalized facts.
+--
+-- Inventory scope is the carried bags plus equipped slots. Moving items between
+-- bag slots or equipping them is no flow; crossing into the bank, mail or a
+-- trade is a labeled transfer. Each item keeps
+--   opening + paused + in - out = expected balance
+-- where `paused` holds changes made while not recording (rebased at Resume) so
+-- they never count as farm flows.
+--
+-- Besides the aggregates, every booked fact is appended to `events` with a
+-- per-session sequence number. The aggregates are what the in-game report
+-- reads; the events are the raw facts an external archive imports.
+local Session = {}
+Session.__index = Session
+ns.Session = Session
+
+Session.SCHEMA = 2
+
+-- Each acquired quantity has one source. Profession detail (e.g. Alchemy) is
+-- metadata on a crafting receipt, never a second source for the same quantity.
+-- Farm sources: newly obtained in the world during the run.
+Session.FARM = { loot = true, skinning = true, mining = true, herbalism = true, fishing = true }
+Session.TRANSFER = { mail = true, bank = true, trade = true }
+Session.UNKNOWN_AREA = "Unknown area"
+
+local MAX_LOCATIONS = 500
+local MAX_ISSUES = 60
+local MAX_DEATH_LOG = 50
+-- Raw event log cap per run. Aggregates stay complete beyond it; the run then
+-- reports how many raw events were not kept.
+Session.MAX_EVENTS = 50000
+
+local function blank(v)
+	return v == nil or v == ""
+end
+
+local function sum(t)
+	local n = 0
+	for _, v in pairs(t) do
+		n = n + v
+	end
+	return n
+end
+Session.Sum = sum
+
+-- meta: { spot, zone, area, mapID, character, realm, faction }
+function Session.New(meta, now, opening, money)
+	local zone = not blank(meta.zone) and meta.zone or nil
+	local area = not blank(meta.area) and meta.area or nil
+	local s = setmetatable({
+		schema = Session.SCHEMA,
+		id = ("%s-%d-%04d"):format(meta.character or "?", now, math.random(0, 9999)),
+		character = meta.character,
+		realm = meta.realm,
+		faction = meta.faction,
+		state = "recording",
+		spot = not blank(meta.spot) and meta.spot or nil,
+		zone = zone,
+		area = area,
+		mapID = meta.mapID,
+		startedAt = now,
+		active = 0,
+		dead = 0,
+		intervalAt = now,
+		isDead = false,
+		deaths = { count = 0, pvp = 0, npc = 0, unknown = 0, log = {} },
+		items = {},
+		money = { opening = money or 0, paused = 0, inBy = {}, outBy = {} },
+		transforms = {},
+		locations = {},
+		notes = {},
+		issues = {},
+		nextTransform = 1,
+		events = {},
+		seq = 0,
+		eventsDropped = 0,
+	}, Session)
+	s.where = { zone = zone, area = area }
+	for id, qty in pairs(opening or {}) do
+		local it = s:Item(id)
+		it.opening, it.nMax = qty, qty
+		if qty > 0 then
+			it.lots[1] = { src = "opening", q = qty, left = qty }
+		end
+	end
+	s:Log("state", now, { state = "recording", money = money or 0 })
+	s:Locate(zone, area, now)
+	return s
+end
+
+-- Saved sessions lose their metatable; restore it. Schema 1 (the first build)
+-- is upgraded in place; an unknown schema is not loaded.
+function Session.Load(t)
+	if type(t) ~= "table" then
+		return nil
+	end
+	if t.schema == 1 then
+		t.area = t.area or t.subZone
+		t.subZone = nil
+		for _, l in ipairs(t.locations or {}) do
+			l.area = l.area or l.subZone
+			l.subZone = nil
+		end
+		t.events = t.events or {}
+		t.seq = t.seq or 0
+		t.eventsDropped = t.eventsDropped or 0
+		t.schema = 2
+	end
+	if t.schema ~= Session.SCHEMA then
+		return nil
+	end
+	if not t.where then
+		local last = t.locations and t.locations[#t.locations]
+		t.where = { zone = last and last.zone or t.zone, area = last and last.area or t.area }
+	end
+	return setmetatable(t, Session)
+end
+
+function Session:Item(id)
+	local it = self.items[id]
+	if not it then
+		it = { opening = 0, paused = 0, inBy = {}, outBy = {}, prof = {}, fMax = 0, nMax = 0, lots = {}, draws = {} }
+		self.items[id] = it
+	end
+	return it
+end
+
+-- Ownership bounds: at most `fMax` held copies of an item were farmed this run
+-- and at most `nMax` were not (opening stock, purchases, transfers, unknown).
+-- They follow the order of events, so a farmed copy that was sold before a
+-- copy was bought cannot later be the disenchanted one.
+local function bounds(it)
+	if not it.fMax then -- runs saved before the bounds existed
+		local farmed, other = 0, it.opening + math.max(0, it.paused)
+		for src, q in pairs(it.inBy) do
+			if Session.FARM[src] then
+				farmed = farmed + q
+			else
+				other = other + q
+			end
+		end
+		it.fMax, it.nMax = farmed, other
+	end
+end
+
+function Session:ClampBounds(id)
+	local it = self.items[id]
+	if it then
+		bounds(it)
+		local h = math.max(0, self:Expected(id))
+		it.fMax, it.nMax = math.min(it.fMax, h), math.min(it.nMax, h)
+	end
+end
+
+-- Valuation lots. Every held quantity belongs to a lot that keeps the values
+-- captured when it was acquired, so a later quote, fee setting or pickup never
+-- revalues it.
+--   lot  = { src, q, left, val, tr }
+--          src: the acquisition source, or "opening" / "paused" for stock that
+--               was held but not gained during the run
+--          val: { ah = raw AH unit or nil (no quote at pickup), ahAge, vend,
+--                 feeBps, feeSource, deMin, deMax, deExp } captured at pickup;
+--               nil when nothing was captured (opening stock), in which case
+--               the report uses the current (or frozen Stop) quote
+--   draw = { lot = index or nil, n, why, tr }
+-- Outflows draw first-in first-out, in event order, from the copies gained
+-- during the run before opening or paused stock: a found potion that is drunk
+-- nets to zero at its own pickup price, and opening stock is valued only when
+-- more is used than was gained. A draw with no lot (more went out than the
+-- lots hold) is valued like opening stock.
+local HELD = { opening = true, paused = true }
+local function draw(it, qty, why, tr)
+	for pass = 1, 2 do
+		for i, lot in ipairs(it.lots) do
+			if qty <= 0 then
+				break
+			end
+			if lot.left > 0 and (HELD[lot.src] and 2 or 1) == pass then
+				local n = math.min(lot.left, qty)
+				lot.left, qty = lot.left - n, qty - n
+				it.draws[#it.draws + 1] = { lot = i, n = n, why = why, tr = tr }
+			end
+		end
+	end
+	if qty > 0 then
+		it.draws[#it.draws + 1] = { n = qty, why = why, tr = tr }
+	end
+end
+
+-- Returns the most recent draws for `why` to their lots.
+local function undraw(it, qty, why)
+	for i = #it.draws, 1, -1 do
+		if qty <= 0 then
+			break
+		end
+		local d = it.draws[i]
+		if d.why == why then
+			local n = math.min(d.n, qty)
+			d.n, qty = d.n - n, qty - n
+			if d.lot then
+				it.lots[d.lot].left = it.lots[d.lot].left + n
+			end
+			if d.n == 0 then
+				table.remove(it.draws, i)
+			end
+		end
+	end
+end
+
+local function lots(it)
+	if not it.lots then -- runs saved before lots: rebuilt without pickup values
+		it.lots, it.draws = {}, {}
+		if it.opening > 0 then
+			it.lots[1] = { src = "opening", q = it.opening, left = it.opening }
+		end
+		if it.paused > 0 then
+			it.lots[#it.lots + 1] = { src = "paused", q = it.paused, left = it.paused }
+		end
+		for _, src in ipairs(ns.SortedKeys(it.inBy)) do
+			it.lots[#it.lots + 1] = { src = src, q = it.inBy[src], left = it.inBy[src] }
+		end
+		for _, why in ipairs(ns.SortedKeys(it.outBy)) do
+			draw(it, it.outBy[why], why)
+		end
+	end
+	return it.lots
+end
+Session.Lots = lots
+
+function Session:Expected(id)
+	local it = self.items[id]
+	if not it then
+		return 0
+	end
+	return it.opening + it.paused + sum(it.inBy) - sum(it.outBy)
+end
+
+function Session:Recording()
+	return self.state == "recording"
+end
+
+-- Folds elapsed recording time into the active and dead partitions. Clock
+-- steps backwards are ignored so time only ever accumulates.
+function Session:Fold(now)
+	if self.state == "recording" then
+		local d = now - (self.intervalAt or now)
+		if d > 0 then
+			self.active = self.active + d
+			if self.isDead then
+				self.dead = self.dead + d
+			end
+		end
+	end
+	if not self.intervalAt or now > self.intervalAt or self.state ~= "recording" then
+		self.intervalAt = now
+	end
+end
+
+function Session:ActiveSeconds(now)
+	if self.state == "recording" and now then
+		local d = math.max(0, now - (self.intervalAt or now))
+		return self.active + d, self.dead + (self.isDead and d or 0)
+	end
+	return self.active, self.dead
+end
+
+-- Appends one raw fact. `at` is wall time; `t` is the active-time offset; `z`
+-- and `a` are the zone and area the player was in. Returns the event.
+function Session:Log(kind, now, fields)
+	now = now or self.intervalAt or self.startedAt
+	self.seq = self.seq + 1
+	local e = fields or {}
+	e.n, e.k, e.at = self.seq, kind, now
+	e.t = (self:ActiveSeconds(now))
+	local w = self.where
+	if w then
+		e.z, e.a = w.zone, w.area
+	end
+	if #self.events < Session.MAX_EVENTS then
+		self.events[#self.events + 1] = e
+	else
+		self.eventsDropped = self.eventsDropped + 1
+	end
+	return e
+end
+
+function Session:Pause(now, reason)
+	if self.state ~= "recording" then
+		return false
+	end
+	self:Fold(now)
+	self.state = "paused"
+	self.pauseReason = reason
+	self:Log("state", now, { state = "paused", why = reason })
+	return true
+end
+
+-- Rebases inventory and wallet: whatever changed while paused is booked to the
+-- non-flow `paused` term so it cannot leak into the next active interval.
+function Session:Rebase(counts, money, now)
+	local ids = {}
+	for id in pairs(self.items) do
+		ids[id] = true
+	end
+	for id in pairs(counts or {}) do
+		ids[id] = true
+	end
+	for _, id in ipairs(ns.SortedKeys(ids)) do
+		local d = ((counts and counts[id]) or 0) - self:Expected(id)
+		if d ~= 0 then
+			local it = self:Item(id)
+			bounds(it)
+			lots(it)
+			it.paused = it.paused + d
+			if d > 0 then
+				it.nMax = it.nMax + d
+				it.lots[#it.lots + 1] = { src = "paused", q = d, left = d }
+			else
+				draw(it, -d, "paused")
+			end
+			self:ClampBounds(id)
+			self:Log("rebase", now, { id = id, q = d })
+		end
+	end
+	if money then
+		local d = money - self:Wallet()
+		self.money.paused = self.money.paused + d
+		if d ~= 0 then
+			self:Log("rebase", now, { m = d })
+		end
+	end
+end
+
+function Session:Resume(now, counts, money, isDead)
+	if self.state ~= "paused" then
+		return false
+	end
+	self:Rebase(counts, money, now)
+	self.state = "recording"
+	self.pauseReason = nil
+	self.intervalAt = now
+	-- Resuming while dead records dead time without inventing a death.
+	self.isDead = isDead and true or false
+	self:Log("state", now, { state = "recording", dead = self.isDead or nil })
+	return true
+end
+
+-- counts/money: the observed closing balances, kept beside the expected ones so
+-- unexplained differences stay visible.
+function Session:Stop(now, counts, money)
+	if self.state == "stopped" then
+		return false
+	end
+	self:Fold(now)
+	self.state = "stopped"
+	self.stoppedAt = now
+	if self.isDead then
+		self:Log("alive", now, { why = "stopped" })
+	end
+	self.isDead = false
+	if counts or money then
+		self.closing = { at = now, counts = counts and ns.Copy(counts) or nil, money = money }
+	end
+	self:Log("state", now, { state = "stopped", money = money })
+	return true
+end
+
+-- Deaths: `died` comes from an observed death event; a state refresh (ghost
+-- release, login while dead) only sets the flag. Dead time runs until actual
+-- resurrection, so a corpse run is downtime.
+function Session:SetDead(isDead, now, died, cause, killer)
+	self:Fold(now)
+	if isDead and not self.isDead then
+		self.isDead = true
+		if died and self.state == "recording" then
+			local d = self.deaths
+			d.count = d.count + 1
+			cause = (cause == "pvp" or cause == "npc") and cause or "unknown"
+			d[cause] = d[cause] + 1
+			if #d.log < MAX_DEATH_LOG then
+				d.log[#d.log + 1] = { at = now, cause = cause, killer = killer }
+			end
+			self:Log("death", now, { cause = cause, killer = killer })
+			return true
+		end
+		self:Log("dead", now) -- already dead when observed: no new death
+	elseif not isDead and self.isDead then
+		self.isDead = false
+		self:Log("alive", now)
+	end
+	return false
+end
+
+-- meta: { at, link, profession, transform, ref, ev, conf, val }
+function Session:In(id, qty, source, meta)
+	if self.state ~= "recording" or not id or not qty or qty <= 0 then
+		return false
+	end
+	meta = meta or {}
+	local it = self:Item(id)
+	bounds(it)
+	it.inBy[source] = (it.inBy[source] or 0) + qty
+	if Session.FARM[source] then
+		it.fMax = it.fMax + qty
+	else
+		it.nMax = it.nMax + qty
+	end
+	lots(it)
+	it.lots[#it.lots + 1] = { src = source, q = qty, left = qty, val = meta.val, tr = meta.transform }
+	if meta.profession then
+		it.prof[meta.profession] = (it.prof[meta.profession] or 0) + qty
+	end
+	if meta.link and not it.link then
+		it.link = meta.link
+	end
+	if meta.transform then
+		local tr = self.transforms[meta.transform]
+		if tr then
+			tr.outputs[id] = (tr.outputs[id] or 0) + qty
+		end
+	end
+	local v = meta.val or {}
+	self:Log("in", meta.at, { id = id, q = qty, src = source, prof = meta.profession, link = meta.link, tr = meta.transform, ref = meta.ref, ev = meta.ev, conf = meta.conf,
+		ah = v.ah, ahAge = v.ahAge, vend = v.vend, fee = v.feeBps, feeSrc = v.feeSource, deMin = v.deMin, deMax = v.deMax, deExp = v.deExp })
+	return true
+end
+
+-- Moves an already booked acquisition to the source a later receipt proves.
+function Session:Reclassify(id, qty, from, to, meta)
+	local it = self.items[id]
+	if self.state ~= "recording" or not it or qty <= 0 or (it.inBy[from] or 0) < qty then
+		return false
+	end
+	meta = meta or {}
+	bounds(it)
+	it.inBy[from] = it.inBy[from] - qty
+	if it.inBy[from] == 0 then
+		it.inBy[from] = nil
+	end
+	it.inBy[to] = (it.inBy[to] or 0) + qty
+	-- The newest lots of the old source take the new one.
+	local left = qty
+	for i = #lots(it), 1, -1 do
+		local lot = it.lots[i]
+		if left <= 0 then
+			break
+		end
+		if lot.src == from then
+			if lot.q <= left then
+				lot.src, left = to, left - lot.q
+			else
+				local part = { src = to, q = left, left = math.min(left, lot.left), val = lot.val, tr = lot.tr }
+				lot.q, lot.left = lot.q - left, lot.left - part.left
+				it.lots[#it.lots + 1] = part
+				left = 0
+			end
+		end
+	end
+	if meta.transform then
+		for i = #it.lots, 1, -1 do
+			if it.lots[i].src == to and not it.lots[i].tr then
+				it.lots[i].tr = meta.transform
+				break
+			end
+		end
+	end
+	if Session.FARM[to] and not Session.FARM[from] then
+		it.fMax, it.nMax = it.fMax + qty, math.max(0, it.nMax - qty)
+	elseif Session.FARM[from] and not Session.FARM[to] then
+		it.nMax, it.fMax = it.nMax + qty, math.max(0, it.fMax - qty)
+	end
+	if meta.profession then
+		it.prof[meta.profession] = (it.prof[meta.profession] or 0) + qty
+	end
+	if meta.link and not it.link then
+		it.link = meta.link
+	end
+	if meta.transform then
+		local tr = self.transforms[meta.transform]
+		if tr then
+			tr.outputs[id] = (tr.outputs[id] or 0) + qty
+		end
+	end
+	self:Log("reclass", meta.at, { id = id, q = qty, from = from, src = to, prof = meta.profession, link = meta.link, tr = meta.transform, ref = meta.ref, ev = meta.ev, conf = meta.conf })
+	return true
+end
+
+-- Withdraws an earlier unexplained outflow that a later inventory increase
+-- shows never happened (a bag update that lagged its receipt).
+function Session:Unbook(id, qty, reason, now)
+	local it = self.items[id]
+	if self.state ~= "recording" or not it or qty <= 0 or (it.outBy[reason] or 0) < qty then
+		return false
+	end
+	bounds(it)
+	it.outBy[reason] = it.outBy[reason] - qty
+	if it.outBy[reason] == 0 then
+		it.outBy[reason] = nil
+	end
+	lots(it)
+	undraw(it, qty, reason)
+	-- Either kind of copy may have come back: both upper bounds stay valid.
+	it.fMax, it.nMax = it.fMax + qty, it.nMax + qty
+	self:ClampBounds(id)
+	self:Log("unbook", now, { id = id, q = qty, why = reason })
+	return true
+end
+
+-- meta: { at, link, transform, ev, conf }
+function Session:Out(id, qty, reason, meta)
+	if self.state ~= "recording" or not id or not qty or qty <= 0 then
+		return false
+	end
+	meta = meta or {}
+	local it = self:Item(id)
+	bounds(it)
+	local found
+	local tr = meta.transform and self.transforms[meta.transform]
+	if tr then
+		tr.input = tr.input or { itemID = id, link = meta.link, qty = 0 }
+		tr.input.qty = tr.input.qty + qty
+		-- A DE input counts as found loot only if enough farmed copies can still
+		-- be held; it is ambiguous when other copies could be held too.
+		if it.fMax >= qty then
+			tr.input.found = true
+			tr.input.ambiguous = it.nMax > 0 or nil
+			it.fMax = it.fMax - qty
+		else
+			tr.input.found = false
+			tr.input.ambiguous = it.fMax > 0 or nil
+			it.nMax = math.max(0, it.nMax - qty)
+		end
+		found = tr.input.found
+	end
+	it.outBy[reason] = (it.outBy[reason] or 0) + qty
+	lots(it)
+	draw(it, qty, reason, meta.transform)
+	self:ClampBounds(id)
+	self:Log("out", meta.at, { id = id, q = -qty, why = reason, link = meta.link, tr = meta.transform, found = found, ev = meta.ev, conf = meta.conf })
+	return true
+end
+
+-- An observed transformation (disenchant). Input and outputs are attached as
+-- their evidence arrives.
+function Session:Transform(kind, now, hint)
+	if self.state ~= "recording" then
+		return nil
+	end
+	local id = self.nextTransform
+	self.nextTransform = id + 1
+	self.transforms[id] = { id = id, kind = kind, at = now, outputs = {}, hint = hint }
+	self:Log("transform", now, { tr = id, kind = kind, id = hint and hint.itemID, link = hint and hint.link })
+	return id
+end
+
+function Session:Wallet()
+	return self.money.opening + self.money.paused + sum(self.money.inBy) - sum(self.money.outBy)
+end
+
+function Session:Money(delta, category, now)
+	if self.state ~= "recording" or delta == 0 then
+		return false
+	end
+	if delta > 0 then
+		self.money.inBy[category] = (self.money.inBy[category] or 0) + delta
+	else
+		self.money.outBy[category] = (self.money.outBy[category] or 0) - delta
+	end
+	self:Log("money", now, { m = delta, why = category })
+	return true
+end
+
+-- Moves an already booked positive amount to a better supported category.
+function Session:ReclassifyMoney(amount, from, to, now)
+	local m = self.money.inBy
+	if (m[from] or 0) >= amount and amount > 0 then
+		m[from] = m[from] - amount
+		if m[from] == 0 then
+			m[from] = nil
+		end
+		m[to] = (m[to] or 0) + amount
+		self:Log("money-reclass", now, { m = amount, from = from, why = to })
+		return true
+	end
+	return false
+end
+
+-- Named zone/area changes annotate the run and later events; the run's
+-- originating Zone/Area identity never changes.
+function Session:Locate(zone, area, now)
+	zone = not blank(zone) and zone or nil
+	area = not blank(area) and area or nil
+	local last = self.locations[#self.locations]
+	if last and last.zone == zone and last.area == area then
+		return false
+	end
+	if #self.locations >= MAX_LOCATIONS then
+		table.remove(self.locations, 2)
+	end
+	self.locations[#self.locations + 1] = { at = now, zone = zone, area = area }
+	self.where = { zone = zone, area = area }
+	self:Log("area", now)
+	return true
+end
+
+function Session:Rename(spot, now)
+	self.spot = not blank(spot) and spot or nil
+	self:Log("spot", now, { text = self.spot })
+end
+
+function Session:Note(text, now, tag)
+	self.notes[#self.notes + 1] = { at = now, text = text, tag = tag }
+	self:Log("note", now, { text = text, tag = tag })
+end
+
+function Session:Issue(text, now)
+	if #self.issues >= MAX_ISSUES then
+		table.remove(self.issues, 1)
+	end
+	self.issues[#self.issues + 1] = { at = now, text = text }
+end
+
+function Session:AreaName()
+	return self.area or Session.UNKNOWN_AREA
+end
+
+-- Grouping key for repeated visits: the originating Zone and Area pair.
+function Session:AreaKey()
+	return (self.zone or "") .. "\031" .. (self.area or "")
+end
+
+function Session:Label()
+	return self.spot or self.area or self.zone or "Unnamed area"
+end

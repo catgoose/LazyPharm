@@ -1,0 +1,961 @@
+local _, ns = ...
+
+-- The LazyPharm window: live recording state, the estimated net headline and a
+-- sectioned gain/loss report built from one Report model. Closing the window
+-- only hides it; recording continues.
+local UI = {}
+ns.UI = UI
+
+local Money, Report, Valuation, Session = ns.Money, ns.Report, ns.Valuation, ns.Session
+
+local frame, db
+local ROW_HEIGHT = 16
+local MAX_ROWS = 400
+local rows = {}
+local dirty = true
+
+-- Window geometry in the frame's own units, so it holds at any UI scale.
+local FULL_W, FULL_H = 760, 560
+local INSET_L, INSET_R = 14, 32 -- the vertical scrollbar sits in the right inset
+local VIEW_W = FULL_W - INSET_L - INSET_R
+local CONTROLS_Y = -100
+local TAB_Y, TAB_W, TAB_H, TAB_GAP, TAB_PER_ROW = -128, 180, 22, 4, 4
+local KV_LABEL = 220
+UI.LAYOUT = { width = FULL_W, height = FULL_H, view = VIEW_W, tabWidth = TAB_W, tabHeight = TAB_H }
+
+local function main()
+	return ns.Main
+end
+
+------------------------------------------------------------------------------
+-- Formatting
+------------------------------------------------------------------------------
+
+local function signed(n)
+	if n == nil then
+		return "?"
+	end
+	if n > 0 then
+		return "+" .. n
+	end
+	return tostring(n)
+end
+
+local function rate(x, signedRate)
+	if x == nil then
+		return Money.Colorize("warming", "unknown")
+	end
+	local v = math.floor(x * 10 + (x >= 0 and 0.5 or -0.5)) / 10
+	local s = (v == math.floor(v)) and ("%d"):format(v) or ("%.1f"):format(v)
+	if signedRate and v > 0 then
+		s = "+" .. s
+	end
+	return s
+end
+
+local function gold(v, signedValue)
+	if v == nil then
+		return Money.Colorize("?", "unknown")
+	end
+	return Money.Format(v, { sign = signedValue })
+end
+
+local function goldRate(v)
+	if v == nil then
+		return Money.Colorize("warming", "unknown")
+	end
+	return Money.Format(v, { sign = true }) .. "/h"
+end
+
+local function itemText(row)
+	local info = row.info
+	return (info and info.link) or row.link or row.name
+end
+
+local function breakdown(t, labels)
+	local parts = {}
+	for _, k in ipairs(ns.SortedKeys(t)) do
+		if t[k] > 0 then
+			parts[#parts + 1] = ("%s %d"):format(labels and labels[k] or k, t[k])
+		end
+	end
+	return #parts > 0 and table.concat(parts, ", ") or "none"
+end
+
+------------------------------------------------------------------------------
+-- Section renderers: each returns columns and lines of cells.
+------------------------------------------------------------------------------
+
+local KV = { { w = KV_LABEL }, { w = VIEW_W - KV_LABEL } }
+-- Label/value rows: the value takes all width right of the label column.
+local function kv(lines, label, value)
+	lines[#lines + 1] = { kv = true, label, value }
+end
+local function header(lines, text)
+	lines[#lines + 1] = { span = true, header = true, Money.Colorize(text, "risk") }
+end
+local function span(lines, text)
+	lines[#lines + 1] = { span = true, text }
+end
+
+local METRIC_COLS = { { w = 200, title = "Metric" }, { w = 120, title = "+ In" }, { w = 120, title = "- Out" }, { w = 130, title = "Net change" }, { w = 140, title = "Net per hour" } }
+
+-- The rolling table: wallet first, then items by gross acquisition.
+local function metricLines(R)
+	local lines = {}
+	local w = R.wallet
+	lines[#lines + 1] = {
+		"Gold in wallet",
+		gold(w.inTotal, true),
+		gold(-w.outTotal, true),
+		gold(w.change, true),
+		goldRate(R.walletPerHour),
+	}
+	for _, row in ipairs(R.rows) do
+		lines[#lines + 1] = {
+			itemText(row),
+			signed(row.inQty),
+			row.outQty > 0 and ("-" .. row.outQty) or "0",
+			signed(row.net),
+			rate(row.netPerHour, true),
+			itemID = row.itemID,
+			row = row,
+		}
+	end
+	return lines
+end
+
+local function coverageText(R)
+	local c = R.coverage
+	local parts = {}
+	if #c.unpriced > 0 then
+		parts[#parts + 1] = ("%d item(s) unpriced%s"):format(#c.unpriced, c.pending > 0 and (" (" .. c.pending .. " loading)") or "")
+	end
+	if #c.stale > 0 then
+		parts[#parts + 1] = ("%d stale or undated quote(s)"):format(#c.stale)
+	end
+	if c.unknownIn > 0 then
+		parts[#parts + 1] = ("%d unit(s) from unknown source"):format(c.unknownIn)
+	end
+	if c.unclassifiedOut > 0 then
+		parts[#parts + 1] = ("%d unit(s) left unexplained"):format(c.unclassifiedOut)
+	end
+	if R.wallet.unclassifiedIn + R.wallet.unclassifiedOut > 0 then
+		parts[#parts + 1] = "unclassified wallet movement"
+	end
+	if not ns.Prices.Available() and not R.frozen then
+		parts[#parts + 1] = "Auctionator not loaded"
+	end
+	if #parts == 0 then
+		return "Coverage: complete."
+	end
+	return "Coverage: " .. table.concat(parts, "; ") .. "."
+end
+
+local sections = {}
+
+function sections.overview(R)
+	local lines = {}
+	local s = R.session
+	kv(lines, "Zone", s.zone or Money.Colorize("unknown zone", "unknown"))
+	kv(lines, "Area", s.area or Money.Colorize(s:AreaName(), "unknown"))
+	if s.spot then
+		kv(lines, "Farm spot label", s.spot)
+	end
+	kv(lines, "Character", s.character or "?")
+	kv(lines, "Started", date and date("%Y-%m-%d %H:%M", s.startedAt) or tostring(s.startedAt))
+	kv(lines, "Active time", ns.Duration(R.active) .. (R.warming and " (rates warming up)" or ""))
+	kv(lines, "Estimated net value", gold(R.net, true) .. "  " .. goldRate(R.netPerHour) .. (R.complete and "" or Money.Colorize("  incomplete", "risk")))
+	kv(lines, "  Actual wallet change", gold(R.wallet.change, true) .. (R.wallet.transfers ~= 0 and ("  (transfers " .. gold(R.wallet.transfers, true) .. " excluded)") or ""))
+	kv(lines, "  Estimated inventory change", gold(R.inventory, true) .. ("  (AH %s, vendor %s)"):format(gold(R.ahPart, true), gold(R.vendorPart, true)))
+	local sc = R.scenarios
+	if #sc.gear > 0 then
+		kv(lines, "Sell intact / DE gear", gold(sc.intact, true) .. "  vs  " .. Valuation.ProceedsText(sc.deMin, sc.deMax) .. (sc.incomplete and Money.Colorize("  incomplete", "risk") or ""))
+	end
+	kv(lines, "Deaths", ("%d (PvP %d, NPC %d, unknown %d), dead %s"):format(R.deaths.count, R.deaths.pvp, R.deaths.npc, R.deaths.unknown, ns.Duration(R.dead)))
+	for _, g in ipairs(R.groups) do
+		if g.source ~= "loot" and g.source ~= "unknown" then
+			local top = g.rows[1]
+			kv(lines, g.label, ("%d unit(s) of %d item(s)%s"):format(g.total, #g.rows, top and (", e.g. " .. itemText(top.row) .. " " .. rate(top.perHour) .. "/h") or ""))
+		end
+	end
+	span(lines, coverageText(R))
+	if s.locations and #s.locations > 1 then
+		local last = s.locations[#s.locations]
+		span(lines, ("Visited %d named locations; now %s / %s."):format(#s.locations, last.zone or "?", last.area or Session.UNKNOWN_AREA))
+	end
+	header(lines, "Rolling tally")
+	local cols = METRIC_COLS
+	lines[#lines + 1] = { header = true, cols[1].title, cols[2].title, cols[3].title, cols[4].title, cols[5].title }
+	for _, l in ipairs(metricLines(R)) do
+		lines[#lines + 1] = l
+	end
+	return { columns = METRIC_COLS, lines = lines }
+end
+
+-- Wider than the window: the report scrolls sideways rather than clip prices.
+local ITEM_COLS = {
+	{ w = 180, title = "Item" }, { w = 44, title = "+In" }, { w = 44, title = "-Out" }, { w = 44, title = "Net" },
+	{ w = 64, title = "Gained/h" }, { w = 64, title = "Stacks/h" }, { w = 60, title = "Value at" },
+	{ w = 110, title = "AH unit" }, { w = 110, title = "Vendor unit" }, { w = 120, title = "Contribution" },
+}
+
+function sections.items(R)
+	local lines = { { header = true } }
+	for i, c in ipairs(ITEM_COLS) do
+		lines[1][i] = c.title
+	end
+	for _, row in ipairs(R.rows) do
+		lines[#lines + 1] = {
+			itemText(row),
+			signed(row.inQty),
+			row.outQty > 0 and ("-" .. row.outQty) or "0",
+			signed(row.net),
+			rate(row.gainedPerHour),
+			row.stackSize and rate(row.stacksPerHour) or Money.Colorize("unknown", "unknown"),
+			row.disposition or "?",
+			row.ahUnit and gold(row.ahUnit) or Money.Colorize(row.ahReason or "?", "unknown"),
+			row.vendorUnit and gold(row.vendorUnit) or "?",
+			row.contribution and gold(row.contribution, true) or Money.Colorize(row.valueReason or "unpriced", "unknown"),
+			itemID = row.itemID,
+			row = row,
+			toggle = true,
+		}
+	end
+	span(lines, "Click a row to value that item at AH or Vendor (remembered for future runs). Hover for sources and uses.")
+	span(lines, ("Selected-route components: AH %s (%s), vendor %s (%s). Actual vendor cash received: %s."):format(gold(R.ahPart, true), goldRate(R.ahPerHour),
+		gold(R.vendorPart, true), goldRate(R.vendorPerHour), gold(R.wallet.inBy["vendor-sale"] or 0)))
+	return { columns = ITEM_COLS, lines = lines }
+end
+
+local MAT_COLS = { { w = 200, title = "Item" }, { w = 90, title = "From source" }, { w = 90, title = "Gained/h" }, { w = 80, title = "Used/out" }, { w = 80, title = "Net" }, { w = 150, title = "Value" } }
+
+function sections.materials(R)
+	local lines = {}
+	if #R.groups == 0 then
+		span(lines, "No items received yet.")
+	end
+	for _, g in ipairs(R.groups) do
+		header(lines, ("%s — %d unit(s)"):format(g.label, g.total))
+		lines[#lines + 1] = { header = true, "Item", "From source", "Gained/h", "Used/out", "Net", "Value" }
+		for _, e in ipairs(g.rows) do
+			local row = e.row
+			lines[#lines + 1] = {
+				itemText(row),
+				tostring(e.qty),
+				rate(e.perHour),
+				tostring(row.outQty),
+				signed(row.net),
+				row.sourceValue and row.sourceValue[g.source] and gold(row.sourceValue[g.source]) or Money.Colorize(row.valueReason or "unpriced", "unknown"),
+				itemID = row.itemID,
+				row = row,
+			}
+			if e.prof and next(e.prof) then
+				span(lines, "    by profession: " .. breakdown(e.prof))
+			end
+		end
+	end
+	span(lines, "Sections overlap the item table: these are the same receipts grouped by source, not extra income.")
+	return { columns = MAT_COLS, lines = lines }
+end
+
+local DE_COLS = { { w = 260 }, { w = 100 }, { w = 330 } }
+
+function sections.disenchant(R)
+	local lines = {}
+	if #R.transforms == 0 then
+		span(lines, "No disenchants observed in this run.")
+	end
+	for _, t in ipairs(R.transforms) do
+		local inp = t.tr.input
+		local name = inp and ((main().ItemInfo(inp.itemID, inp.link) or {}).link or inp.link or ("item:" .. inp.itemID)) or "unidentified input"
+		header(lines, ("Disenchant #%d: %s — %s"):format(t.tr.id, name, t.confidence))
+		if inp then
+			lines[#lines + 1] = { "  Input", inp.found and "found this run" or "opening stock", "intact value " .. gold(t.inputValue) }
+		end
+		for _, o in ipairs(t.outputs) do
+			local info = main().ItemInfo(o.itemID)
+			lines[#lines + 1] = { "  Output " .. ((info and info.link) or ns.Rules.MaterialNames[o.itemID] or ("item:" .. o.itemID)), "x" .. o.qty, "actual value " .. gold(o.value) }
+		end
+		if t.model and t.model.netMin then
+			lines[#lines + 1] = { "  Modeled (reference)", "", Valuation.ProceedsText(t.model.netMin, t.model.netMax) .. " — " .. ns.Rules.SOURCE_NOTE }
+		end
+	end
+	span(lines, "Observed results are facts; modeled ranges are Classic reference brackets not verified on Forever.")
+	return { columns = DE_COLS, lines = lines }
+end
+
+local CON_COLS = { { w = 190, title = "Item" }, { w = 70, title = "Opening" }, { w = 70, title = "+In" }, { w = 70, title = "-Used" }, { w = 70, title = "Current" }, { w = 80, title = "Used/h" }, { w = 140, title = "Value spent" } }
+
+function sections.consumables(R)
+	local lines = { { header = true, "Item", "Opening", "+In", "-Used", "Current", "Used/h", "Value spent" } }
+	for _, c in ipairs(R.consumables) do
+		local row = c.row
+		lines[#lines + 1] = {
+			itemText(row),
+			tostring(row.opening),
+			signed(row.inQty),
+			c.used > 0 and ("-" .. c.used) or "0",
+			tostring(row.current),
+			rate(c.usePerHour),
+			c.spent and gold(c.spent) or (c.used > 0 and Money.Colorize(row.valueReason or "unpriced", "unknown") or "-"),
+			itemID = row.itemID,
+			row = row,
+		}
+	end
+	if #R.consumables == 0 then
+		span(lines, "No consumables received or used yet.")
+	end
+	span(lines, "Use is counted only when a deliberate use is followed by the matching inventory decrease.")
+	return { columns = CON_COLS, lines = lines }
+end
+
+local MONEY_LABEL = {
+	loot = "Coins looted",
+	["vendor-sale"] = "Vendor sales (actual cash)",
+	quest = "Quest rewards",
+	mail = "Mail (transfer)",
+	trade = "Trade (transfer)",
+	repair = "Repairs",
+	purchase = "Vendor purchases",
+	travel = "Flight paths",
+	training = "Training",
+	unclassified = "Unclassified",
+}
+
+function sections.gold(R)
+	local lines = {}
+	local w = R.wallet
+	header(lines, "Cash in (actual)")
+	for _, k in ipairs(ns.SortedKeys(w.inBy)) do
+		kv(lines, "  " .. (MONEY_LABEL[k] or k), gold(w.inBy[k]))
+	end
+	header(lines, "Cash out (actual)")
+	for _, k in ipairs(ns.SortedKeys(w.outBy)) do
+		kv(lines, "  " .. (MONEY_LABEL[k] or k), gold(w.outBy[k]))
+	end
+	kv(lines, "Wallet change", gold(w.change, true))
+	kv(lines, "Excluded transfers", gold(w.transfers, true))
+	kv(lines, "Estimated inventory change", gold(R.inventory, true))
+	kv(lines, "Estimated net value", gold(R.net, true) .. "  " .. goldRate(R.netPerHour))
+	span(lines, "Expenses are part of the wallet change once; the breakdown is not subtracted again. Item values are estimates, not sales.")
+	return { columns = KV, lines = lines }
+end
+
+local SC_COLS = { { w = 170 }, { w = 50 }, { w = 120 }, { w = 170 }, { w = 180 } }
+
+function sections.scenarios(R)
+	local sc = R.scenarios
+	local lines = {}
+	lines[#lines + 1] = { header = true, "Result", "", "Sell as found", "DE eligible gear", "Difference" }
+	lines[#lines + 1] = { "Net total", "", gold(sc.intact, true), Valuation.ProceedsText(sc.deMin, sc.deMax), Valuation.ProceedsText(sc.diffMin, sc.diffMax) }
+	lines[#lines + 1] = { "Net per hour", "", goldRate(sc.intactPerHour), sc.deMinPerHour and (Valuation.ProceedsText(sc.deMinPerHour, sc.deMaxPerHour) .. "/h") or "warming", "" }
+	if sc.deExp then
+		lines[#lines + 1] = { "DE expected value", "", "", gold(sc.deExp, true), "reference odds" }
+	end
+	span(lines, "What-if estimates for the same farmed gear, active time and recorded costs. Actual result: " .. gold(R.net, true) .. ".")
+	if sc.incomplete then
+		span(lines, Money.Colorize("Incomplete: some intact values, DE material prices or disposal links are missing.", "risk"))
+	end
+	if sc.excluded > 0 then
+		span(lines, ("%d gear item(s) have no supported DE reference and stay intact in both routes."):format(sc.excluded))
+	end
+	header(lines, "Farmed gear")
+	lines[#lines + 1] = { header = true, "Item", "Qty", "Intact", "DE range", "DE minus intact" }
+	for _, g in ipairs(sc.gear) do
+		lines[#lines + 1] = {
+			itemText(g.row),
+			tostring(g.qty),
+			g.intact and gold(g.intact) or Money.Colorize(g.reason or "?", "unknown"),
+			g.deMin and Valuation.ProceedsText(g.deMin, g.deMax) or Money.Colorize(g.deReason or "?", "unknown"),
+			g.diffMin and Valuation.ProceedsText(g.diffMin, g.diffMax) or "",
+			itemID = g.row.itemID,
+			row = g.row,
+		}
+	end
+	span(lines, ns.Rules.SOURCE_NOTE)
+	return { columns = SC_COLS, lines = lines }
+end
+
+function sections.deaths(R)
+	local lines = {}
+	local d = R.deaths
+	kv(lines, "Deaths", ("%d (PvP %d, NPC %d, unknown cause %d)"):format(d.count, d.pvp, d.npc, d.unknown))
+	kv(lines, "Dead / ghost time", ns.Duration(R.dead) .. (R.deadShare and ("  (%.0f%% of active time)"):format(R.deadShare * 100) or ""))
+	kv(lines, "Alive time", ns.Duration(R.alive))
+	kv(lines, "Net per hour (all active time)", goldRate(R.netPerHour))
+	kv(lines, "Net per alive hour (excludes death time)", R.netPerAliveHour and goldRate(R.netPerAliveHour) or "n/a")
+	span(lines, "The primary rate includes deaths and corpse runs. Alive time still includes travel and waiting.")
+	for _, e in ipairs(d.log) do
+		kv(lines, "  " .. (date and date("%H:%M:%S", e.at) or tostring(e.at)), e.cause .. (e.killer and (" — " .. e.killer) or ""))
+	end
+	local notes = R.session.notes
+	if #notes > 0 then
+		header(lines, "Notes")
+		for _, n in ipairs(notes) do
+			kv(lines, "  " .. (n.tag == "gank" and "Gank" or "Note"), n.text)
+		end
+	end
+	return { columns = KV, lines = lines }
+end
+
+------------------------------------------------------------------------------
+-- Zone / Area history: runs grouped by their originating pair
+------------------------------------------------------------------------------
+
+local AREA_COLS = {
+	{ w = 104, title = "Started" }, { w = 100, title = "Zone" }, { w = 120, title = "Area" }, { w = 90, title = "Spot" },
+	{ w = 64, title = "Active" }, { w = 110, title = "Est. net" }, { w = 100, title = "Net/h" }, { w = 26, title = "" },
+}
+
+local function areaLines()
+	local M = main()
+	local entries = {}
+	local cur = M.Current()
+	if cur then
+		entries[#entries + 1] = { session = cur }
+	end
+	for i, h in ipairs(M.History()) do
+		entries[#entries + 1] = { session = h, index = i }
+	end
+	local lines = {}
+	local groups = Report.AreaGroups(entries, M.Summary)
+	if #groups == 0 then
+		span(lines, "No runs recorded yet.")
+	end
+	for _, g in ipairs(groups) do
+		header(lines, ("%s / %s — %d run(s), %s active, est. net %s, %s%s"):format(g.zone or "unknown zone", g.area or Session.UNKNOWN_AREA, #g.runs,
+			ns.Duration(g.active), gold(g.net, true), goldRate(g.netPerHour), g.complete and "" or "  (incomplete)"))
+		lines[#lines + 1] = { header = true, "Started", "Zone", "Area", "Spot", "Active", "Est. net", "Net/h", "" }
+		for _, r in ipairs(g.runs) do
+			local s, sum = r.session, r.summary
+			lines[#lines + 1] = {
+				date and date("%Y-%m-%d %H:%M", s.startedAt) or tostring(s.startedAt),
+				s.zone or "?",
+				s:AreaName(),
+				s.spot or "",
+				ns.Duration(sum and sum.active or s.active),
+				sum and gold(sum.net, true) or "?",
+				sum and goldRate(sum.netPerHour) or "?",
+				r.index and "" or (s.state == "stopped" and "now" or "live"),
+				open = r.index or 0,
+			}
+		end
+	end
+	span(lines, "Grouped by the Zone and Area where each run started. Click a run to open its report.")
+	return { columns = AREA_COLS, lines = lines }
+end
+
+------------------------------------------------------------------------------
+-- Widgets
+------------------------------------------------------------------------------
+
+-- A one-line hover hint above owner.
+local function hint(owner, text)
+	owner:SetScript("OnEnter", function(self)
+		if GameTooltip then
+			GameTooltip:SetOwner(self, "ANCHOR_TOP")
+			GameTooltip:AddLine(text)
+			GameTooltip:Show()
+		end
+	end)
+	owner:SetScript("OnLeave", function()
+		if GameTooltip then
+			GameTooltip:Hide()
+		end
+	end)
+end
+
+local function button(parent, text, width, onClick)
+	local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+	b:SetSize(width, 20)
+	b:SetText(text)
+	b:SetScript("OnClick", onClick)
+	return b
+end
+
+local function tooltip(owner, row)
+	if not row or not GameTooltip then
+		return
+	end
+	GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
+	GameTooltip:AddLine(itemText(row))
+	GameTooltip:AddLine("Sources: " .. breakdown(row.inBy, Report.SOURCE_LABEL), 1, 1, 1, true)
+	GameTooltip:AddLine("Out: " .. breakdown(row.outBy), 1, 1, 1, true)
+	GameTooltip:AddLine(("Opening %d, current %d%s"):format(row.opening, row.current, row.paused ~= 0 and (", changed while paused " .. signed(row.paused)) or ""), 0.8, 0.8, 0.8)
+	GameTooltip:AddLine(("Gained/h %s, used/h %s, net/h %s"):format(rate(row.gainedPerHour), rate(row.usedPerHour), rate(row.netPerHour, true)), 0.8, 0.8, 0.8)
+	if row.ahUnit then
+		GameTooltip:AddLine(("AH %s each, %s total (%s, %s)%s"):format(gold(row.ahUnit), gold(row.ahTotal), row.ahProvider or "?", ns.Prices.AgeText(row.ahAgeDays),
+			row.ahPartial and "; some units had no quote" or ""), 0.8, 0.8, 0.8)
+	end
+	if row.vendorUnit then
+		GameTooltip:AddLine(("Vendor %s each, %s total"):format(gold(row.vendorUnit), gold(row.vendorTotal)), 0.8, 0.8, 0.8)
+	end
+	GameTooltip:AddLine(("Valued at %s%s"):format(row.disposition or "?", row.valueReason and (" — " .. row.valueReason) or ""), 0.8, 0.8, 0.8)
+	GameTooltip:Show()
+end
+
+-- Rows without an item tooltip still show their full text when a cell is cut.
+local function cellsTooltip(r)
+	if not GameTooltip then
+		return
+	end
+	local cut
+	for _, fs in ipairs(r.cells) do
+		if fs:IsShown() and fs.IsTruncated and fs:IsTruncated() then
+			cut = true
+		end
+	end
+	if not cut then
+		return
+	end
+	GameTooltip:SetOwner(r, "ANCHOR_RIGHT")
+	for _, fs in ipairs(r.cells) do
+		local t = fs:IsShown() and fs:GetText()
+		if t and t ~= "" then
+			GameTooltip:AddLine(t, 1, 1, 1, true)
+		end
+	end
+	GameTooltip:Show()
+end
+
+local function getRow(i)
+	local r = rows[i]
+	if r then
+		return r
+	end
+	r = CreateFrame("Button", nil, frame.content)
+	r:SetHeight(ROW_HEIGHT)
+	r:SetPoint("TOPLEFT", frame.content, "TOPLEFT", 0, -(i - 1) * ROW_HEIGHT)
+	r:SetPoint("RIGHT", frame.content, "RIGHT", 0, 0)
+	r.cells = {}
+	r:SetScript("OnEnter", function(self)
+		local row = self.data and self.data.row
+		if row then
+			tooltip(self, row)
+		else
+			cellsTooltip(self)
+		end
+	end)
+	r:SetScript("OnLeave", function()
+		if GameTooltip then
+			GameTooltip:Hide()
+		end
+	end)
+	r:SetScript("OnClick", function(self)
+		local d = self.data
+		if d and d.open then
+			UI.areas = false
+			UI.viewIndex = d.open > 0 and d.open or nil
+			UI.Refresh()
+			return
+		end
+		if d and d.toggle and d.itemID and not UI.viewIndex and not UI.frozen then
+			main().ToggleDisposition(d.itemID)
+			UI.Refresh()
+		end
+	end)
+	rows[i] = r
+	return r
+end
+
+local function cell(r, j)
+	local fs = r.cells[j]
+	if not fs then
+		fs = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+		fs:SetJustifyH("LEFT")
+		fs:SetWordWrap(false)
+		r.cells[j] = fs
+	end
+	return fs
+end
+
+local function place(fs, r, x, w, text)
+	fs:ClearAllPoints()
+	fs:SetPoint("LEFT", r, "LEFT", x, 0)
+	fs:SetWidth(w)
+	fs:SetText(text or "")
+	fs:Show()
+end
+
+-- Sideways scrolling, shown only for a table wider than the viewport.
+local function setOverflow(over, key)
+	local hs = frame.hscroll
+	if over > 0 then
+		local v = (key == frame.overflowKey) and math.min(hs:GetValue() or 0, over) or 0
+		hs:SetMinMaxValues(0, over)
+		hs:SetValue(v)
+		frame.scroll:SetHorizontalScroll(v)
+		hs:Show()
+	else
+		hs:Hide()
+		hs:SetMinMaxValues(0, 0)
+		hs:SetValue(0)
+		frame.scroll:SetHorizontalScroll(0)
+	end
+	frame.overflowKey = key
+end
+
+local function paint(model, key)
+	local tableW = 0
+	for _, c in ipairs(model.columns) do
+		tableW = tableW + c.w
+	end
+	local width = math.max(VIEW_W, tableW)
+	frame.content:SetWidth(width)
+	setOverflow(width - VIEW_W, key)
+	local n = 0
+	for i, line in ipairs(model.lines) do
+		if i > MAX_ROWS then
+			break
+		end
+		n = i
+		local r = getRow(i)
+		r.data = line
+		local x = 0
+		for j = 1, math.max(#model.columns, #r.cells, 2) do
+			local fs = cell(r, j)
+			local col = model.columns[j]
+			if line.span then
+				if j == 1 then
+					place(fs, r, 0, width, line[1])
+				else
+					fs:Hide()
+				end
+			elseif line.kv then
+				if j == 1 then
+					place(fs, r, 0, KV_LABEL - 4, line[1])
+				elseif j == 2 then
+					place(fs, r, KV_LABEL, width - KV_LABEL, line[2])
+				else
+					fs:Hide()
+				end
+			elseif col then
+				place(fs, r, x, col.w - 4, line[j])
+				x = x + col.w
+			else
+				fs:Hide()
+			end
+			if fs.SetFontObject then
+				fs:SetFontObject(line.header and "GameFontNormalSmall" or "GameFontHighlightSmall")
+			end
+		end
+		r:Show()
+	end
+	for i = n + 1, #rows do
+		rows[i]:Hide()
+		rows[i].data = nil
+	end
+	frame.content:SetHeight(math.max(1, n * ROW_HEIGHT))
+end
+
+------------------------------------------------------------------------------
+-- Window
+------------------------------------------------------------------------------
+
+local function selected()
+	local M = main()
+	if UI.viewIndex then
+		return M.History()[UI.viewIndex]
+	end
+	return M.Current()
+end
+
+local function savePosition()
+	local point, _, relPoint, x, y = frame:GetPoint()
+	db.ui.point = { point, relPoint, x, y }
+end
+
+local STATE_TEXT = {
+	recording = Money.Colorize("● RECORDING", "gain"),
+	paused = Money.Colorize("|| PAUSED", "risk"),
+	stopped = Money.Colorize("■ STOPPED (final report)", "neutral"),
+}
+
+-- Short tab labels; the full section title is the tooltip and window title.
+local TAB_LABEL = {
+	overview = "Overview",
+	items = "Items",
+	materials = "Materials",
+	disenchant = "Disenchanting",
+	consumables = "Consumables",
+	gold = "Gold",
+	scenarios = "Intact vs DE",
+	deaths = "Deaths",
+}
+
+local function create()
+	frame = CreateFrame("Frame", "LazyPharmFrame", UIParent, "BasicFrameTemplateWithInset")
+	frame:SetSize(FULL_W, FULL_H)
+	frame:SetFrameStrata("HIGH")
+	frame:SetMovable(true)
+	frame:SetClampedToScreen(true)
+	frame:EnableMouse(true)
+	frame:RegisterForDrag("LeftButton")
+	frame:SetScript("OnDragStart", frame.StartMoving)
+	frame:SetScript("OnDragStop", function(self)
+		self:StopMovingOrSizing()
+		savePosition()
+	end)
+	frame:SetScript("OnHide", function()
+		local s = main().Current()
+		if s and s.state == "recording" then
+			ns.Print("Report closed; still recording. /lph shows the session panel, /lph pause or stop ends recording.")
+		end
+	end)
+	local p = db.ui.point
+	if p then
+		frame:SetPoint(p[1], UIParent, p[2] or p[1], p[3] or 0, p[4] or 0)
+	else
+		frame:SetPoint("CENTER")
+	end
+	-- Escape closes this frame only; Blizzard's registry entries are kept.
+	tinsert(UISpecialFrames, "LazyPharmFrame")
+	local title = frame.TitleText or frame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+	title:SetText("LazyPharm")
+	if not frame.TitleText then
+		title:SetPoint("TOP", 0, -5)
+	end
+	frame.title = title
+
+	frame.lines = {}
+	for i = 1, 4 do
+		local fs = frame:CreateFontString(nil, "OVERLAY", i == 2 and "GameFontNormal" or "GameFontHighlightSmall")
+		fs:SetPoint("TOPLEFT", frame, "TOPLEFT", INSET_L, -28 - (i - 1) * 17)
+		fs:SetPoint("RIGHT", frame, "RIGHT", -INSET_L, 0)
+		fs:SetJustifyH("LEFT")
+		fs:SetWordWrap(false)
+		frame.lines[i] = fs
+	end
+
+	-- Session controls, then history navigation, on one row above the tabs.
+	frame.primary = button(frame, "Start", 80, function()
+		local M = main()
+		local s = M.Current()
+		local ok, msg
+		if s and s.state == "recording" then
+			ok, msg = M.Pause()
+		elseif s and s.state == "paused" then
+			ok, msg = M.Resume()
+		else
+			ok, msg = M.Start()
+		end
+		UI.viewIndex = nil
+		if msg then
+			ns.Print(msg)
+		end
+		UI.Refresh()
+		ns.Panel.Refresh()
+	end)
+	frame.primary:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, CONTROLS_Y)
+	frame.stop = button(frame, "Stop", 60, function()
+		local _, msg = main().Stop()
+		if msg then
+			ns.Print(msg)
+		end
+		UI.viewIndex = nil
+		UI.Refresh()
+		ns.Panel.Refresh()
+	end)
+	frame.stop:SetPoint("LEFT", frame.primary, "RIGHT", 4, 0)
+	frame.panelButton = button(frame, "Small panel", 96, function()
+		frame:Hide()
+		ns.Panel.Show()
+	end)
+	frame.panelButton:SetPoint("LEFT", frame.stop, "RIGHT", 4, 0)
+	frame.older = button(frame, "< Older", 70, function()
+		UI.ViewHistory((UI.viewIndex or 0) + 1)
+	end)
+	frame.older:SetPoint("LEFT", frame.panelButton, "RIGHT", 24, 0)
+	frame.live = button(frame, "Latest", 64, function()
+		UI.viewIndex = nil
+		UI.areas = false
+		UI.Refresh()
+	end)
+	frame.live:SetPoint("LEFT", frame.older, "RIGHT", 4, 0)
+	frame.newer = button(frame, "Newer >", 70, function()
+		local i = (UI.viewIndex or 1) - 1
+		UI.viewIndex = i >= 1 and i or nil
+		UI.Refresh()
+	end)
+	frame.newer:SetPoint("LEFT", frame.live, "RIGHT", 4, 0)
+	frame.areasButton = button(frame, "Areas", 64, function()
+		UI.ShowAreas(not UI.areas)
+	end)
+	frame.areasButton:SetPoint("LEFT", frame.newer, "RIGHT", 4, 0)
+
+	-- Report sections: two rows of four.
+	frame.tabs = {}
+	for i, sec in ipairs(Report.SECTIONS) do
+		local b = button(frame, TAB_LABEL[sec.key] or sec.title, TAB_W, function()
+			db.ui.section = sec.key
+			UI.areas = false
+			UI.Refresh()
+		end)
+		b:SetHeight(TAB_H)
+		local col, row = (i - 1) % TAB_PER_ROW, math.floor((i - 1) / TAB_PER_ROW)
+		b:SetPoint("TOPLEFT", frame, "TOPLEFT", 12 + col * (TAB_W + TAB_GAP), TAB_Y - row * (TAB_H + 2))
+		hint(b, sec.title)
+		frame.tabs[sec.key] = b
+	end
+	local tabRows = math.ceil(#Report.SECTIONS / TAB_PER_ROW)
+	local scrollTop = TAB_Y - tabRows * (TAB_H + 2) - 6
+
+	frame.scroll = CreateFrame("ScrollFrame", "LazyPharmScroll", frame, "UIPanelScrollFrameTemplate")
+	frame.scroll:SetPoint("TOPLEFT", frame, "TOPLEFT", INSET_L, scrollTop)
+	frame.scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -INSET_R, 48)
+	frame.content = CreateFrame("Frame", nil, frame.scroll)
+	frame.content:SetSize(VIEW_W, 1)
+	frame.scroll:SetScrollChild(frame.content)
+
+	local hs = CreateFrame("Slider", "LazyPharmHScroll", frame)
+	hs:SetOrientation("HORIZONTAL")
+	hs:SetHeight(14)
+	hs:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", INSET_L, 30)
+	hs:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -INSET_R, 30)
+	local track = hs:CreateTexture(nil, "BACKGROUND")
+	track:SetAllPoints(hs)
+	track:SetColorTexture(0, 0, 0, 0.5)
+	hs:SetThumbTexture("Interface\\Buttons\\UI-SliderBar-Button-Horizontal")
+	hs:SetMinMaxValues(0, 0)
+	hs:SetValueStep(1)
+	hs:SetValue(0)
+	hs:EnableMouseWheel(true)
+	hs:SetScript("OnValueChanged", function(_, v)
+		frame.scroll:SetHorizontalScroll(v)
+	end)
+	hs:SetScript("OnMouseWheel", function(self, delta)
+		self:SetValue((self:GetValue() or 0) - delta * 40)
+	end)
+	hint(hs, "Scroll sideways for more columns")
+	hs:Hide()
+	frame.hscroll = hs
+
+	frame.footer = frame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+	frame.footer:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", INSET_L, 10)
+	frame.footer:SetPoint("RIGHT", frame, "RIGHT", -INSET_L, 0)
+	frame.footer:SetJustifyH("LEFT")
+	frame.footer:SetWordWrap(false)
+	frame.footer:SetText("Closing this window does not stop recording. Estimates are not completed sales.")
+
+	frame:Hide()
+end
+
+function UI.Init(database)
+	db = database
+	create()
+	ns.On("changed", function()
+		dirty = true
+	end)
+	ns.On("tick", function()
+		if frame:IsShown() then
+			local s = selected()
+			if dirty or (s and s.state == "recording" and not UI.areas) then
+				UI.Refresh()
+			end
+		end
+	end)
+end
+
+function UI.IsShown()
+	return frame and frame:IsShown()
+end
+
+function UI.Show()
+	if frame then
+		frame:Show()
+		UI.Refresh()
+	end
+end
+
+-- The full report of the current run, whatever history view was open before.
+-- It never changes which run records.
+function UI.OpenReport()
+	UI.viewIndex = nil
+	UI.areas = false
+	UI.Show()
+end
+
+function UI.ShowAreas(on)
+	UI.areas = on and true or false
+	UI.Refresh()
+end
+
+-- Viewing history never changes which run receives observations.
+function UI.ViewHistory(i)
+	UI.areas = false
+	local n = #main().History()
+	if n == 0 then
+		UI.viewIndex = nil
+	else
+		UI.viewIndex = math.max(1, math.min(i, n))
+	end
+	UI.Refresh()
+end
+
+local function headerLines(s, R)
+	local M = main()
+	local where = UI.viewIndex and Money.Colorize(("Viewing history %d of %d — new observations still go to the latest run"):format(UI.viewIndex, #M.History()), "risk") or ""
+	if not s then
+		frame.lines[1]:SetText("No run yet. Press Start (or /lph start <farm spot>) to begin recording.")
+		frame.lines[2]:SetText("")
+		frame.lines[3]:SetText("Recording starts off; nothing is tracked until you start.")
+		frame.lines[4]:SetText(where)
+		return
+	end
+	frame.lines[1]:SetText(("%s  %s / %s%s  %s"):format(STATE_TEXT[s.state] or s.state, s.zone or "unknown zone", s:AreaName(), s.spot and (" [" .. s.spot .. "]") or "", ns.Duration(R.active)))
+	frame.lines[2]:SetText(("Estimated net value %s   %s%s"):format(gold(R.net, true), goldRate(R.netPerHour), R.complete and "" or Money.Colorize("  (incomplete)", "risk")))
+	frame.lines[3]:SetText(("Wallet (actual) %s · inventory (est.) %s · deaths %d, dead %s"):format(gold(R.wallet.change, true), gold(R.inventory, true), R.deaths.count, ns.Duration(R.dead)))
+	frame.lines[4]:SetText(where ~= "" and where or coverageText(R))
+end
+
+local function sectionKey()
+	local key = db.ui.section
+	return sections[key] and key or "overview"
+end
+
+function UI.Refresh()
+	if not frame or not frame:IsShown() then
+		return
+	end
+	dirty = false
+	local M = main()
+	local s = selected()
+	local cur = M.Current()
+	frame.primary:SetText((cur and cur.state == "recording") and "Pause" or ((cur and cur.state == "paused") and "Resume" or "Start"))
+	frame.stop:SetEnabled(cur ~= nil and cur.state ~= "stopped")
+	local key = sectionKey()
+	for k, b in pairs(frame.tabs) do
+		if k == key and not UI.areas then
+			b:LockHighlight()
+		else
+			b:UnlockHighlight()
+		end
+	end
+	local secTitle
+	for _, sec in ipairs(Report.SECTIONS) do
+		if sec.key == key then
+			secTitle = sec.title
+		end
+	end
+	frame.title:SetText("LazyPharm — " .. (UI.areas and "Zone / Area history" or secTitle))
+	local R = s and M.Build(s)
+	if R then
+		R.frozen = s.state == "stopped"
+	end
+	UI.frozen = R and R.frozen
+	headerLines(s, R)
+	if not R then
+		paint({ columns = KV, lines = {} }, "none")
+		return
+	end
+	if UI.areas then
+		paint(areaLines(), "areas")
+		return
+	end
+	paint(sections[key](R), key)
+end
+
+UI.Sections = sections
+-- Shared with the session panel so both show the same figures the same way.
+UI.Format = { gold = gold, goldRate = goldRate, rate = rate, coverage = coverageText }
