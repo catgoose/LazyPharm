@@ -211,8 +211,16 @@ a downloadable build artifact containing:
 - **LazyPharm.zip** — the addon package to install or upload to CurseForge.
 - **LazyPharm-sync.zip** — the optional external SQLite companion.
 
-To make a versioned release, update `## Version` in `LazyPharm.toc`, publish
-the change, and create a matching tag such as `v0.1.0` in this public repository.
+To make a versioned release, update `## Version` in `LazyPharm.toc` and publish
+the change. Open **Actions → Package and release → Run workflow**, select
+`main`, leave **Publish a GitHub release using the TOC version** checked, and run
+the workflow. CI tests and packages the addon, creates the matching tag (such as
+`v0.1.0`) at that tested commit, and publishes both ZIPs on the Releases page.
+Uncheck the option to build downloadable artifacts without publishing a release.
+An existing version tag must point to the same commit; bump the TOC version
+before publishing a newer build.
+
+You can also create a matching tag in this public repository yourself.
 Pushing the tag creates a GitHub release with both verified ZIPs attached.
 Publishing a release through GitHub's website also builds and attaches the ZIPs.
 The tag must match the TOC version; tags like `v0.2.0-beta.1` create prereleases.

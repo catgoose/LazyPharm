@@ -9,6 +9,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish a GitHub release using the TOC version
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -37,6 +42,7 @@ jobs:
         id: version
         env:
           EVENT_TAG: ${{ github.event.release.tag_name }}
+          MANUAL_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
         shell: bash
         run: |
           set -euo pipefail
@@ -48,6 +54,12 @@ jobs:
           tag="${EVENT_TAG:-}"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             tag="$GITHUB_REF_NAME"
+          elif [[ "$MANUAL_RELEASE" == true ]]; then
+            if [[ "$GITHUB_REF_NAME" != main ]]; then
+              echo 'Run manual releases from main or a matching version tag.' >&2
+              exit 1
+            fi
+            tag="v$version"
           fi
           if [[ -n "$tag" && "$tag" != "v$version" ]]; then
             echo "Release tag $tag must match the TOC version v$version." >&2
@@ -93,12 +105,27 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
           BUILD_COMMIT: ${{ needs.build.outputs.commit }}
+          CAN_CREATE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
         shell: bash
         run: |
           set -euo pipefail
+          # Manual releases create the version tag at the commit that passed CI.
+          tag_ref="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" \
+            --jq '.[] | select(.ref == "refs/tags/" + env.RELEASE_TAG) | .ref')"
+          if [[ -z "$tag_ref" ]]; then
+            if [[ "$CAN_CREATE_TAG" != true ]]; then
+              echo "Release tag $RELEASE_TAG is missing." >&2
+              exit 1
+            fi
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$BUILD_COMMIT" >/dev/null
+          fi
           # Never replace a release's assets with a build from another commit.
           tag_commit="$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)"
-          test "$tag_commit" = "$BUILD_COMMIT"
+          if [[ "$tag_commit" != "$BUILD_COMMIT" ]]; then
+            echo "$RELEASE_TAG already points to another commit; bump the TOC version for a new release." >&2
+            exit 1
+          fi
           if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist/LazyPharm.zip dist/LazyPharm-sync.zip \
               --repo "$GH_REPO" --clobber
@@ -111,3 +138,4 @@ jobs:
               --repo "$GH_REPO" --verify-tag --title "LazyPharm $RELEASE_TAG" \
               --generate-notes "${release_options[@]}"
           fi
+          echo "Download the ZIPs from https://github.com/$GH_REPO/releases/tag/$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
