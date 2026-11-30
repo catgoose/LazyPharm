@@ -59,11 +59,9 @@ each group's total active time and estimated net per hour. Repeated
 groups, and an area with the same name in another zone stays separate. Click a
 run to open its report. Looking at an old report never sends new loot to it.
 
-LazyPharm never deletes runs on its own, because it cannot tell whether the
-SQLite archive has copied them yet. `/lph status` shows how many runs and raw
-events are saved. `/lph prune <keep>` deletes all but the newest `<keep>`
-stopped runs from the game's saved data. Runs the archive already holds stay
-there.
+LazyPharm never deletes runs on its own. `/lph status` shows how many runs and
+raw events are saved. `/lph prune <keep>` permanently deletes all but the newest
+`<keep>` stopped runs from the game's saved data.
 
 ## What is counted
 
@@ -174,16 +172,6 @@ and the materials section. Do not add section totals together.
   Forever**. Mutually exclusive outcomes are never added together. An expected value
   is shown only when the odds are known. Otherwise you get a low-to-high range.
 
-## Session history in SQLite (optional)
-
-`tools/lazypharm_sync.py` is a small companion program that runs outside the
-game. It watches `LazyPharm.lua` in your SavedVariables folder and copies every
-run's raw events and totals into a local SQLite database after each `/reload`
-or logout. The database keeps runs that the addon has stopped keeping. The addon
-works without it. See [tools/README.md](tools/README.md) for its paths,
-commands, tables and backups. It is packaged separately as
-`dist/LazyPharm-sync.zip`.
-
 ## Install
 
 1. Download **LazyPharm.zip** from [Releases](https://github.com/catgoose/LazyPharm/releases).
@@ -198,31 +186,29 @@ commands, tables and backups. It is packaged separately as
 
 ```bash
 cd LazyPharm                  # or open a terminal at the standalone repository root
-bash tests/check.sh           # syntax, TOC, unit, smoke and SQLite importer tests
-bash build.sh                 # dist/LazyPharm.zip and dist/LazyPharm-sync.zip, verified
+bash tests/check.sh           # syntax, TOC, unit and smoke tests
+bash build.sh                 # dist/LazyPharm.zip, verified
 ```
 
 ## Automated packages and releases
 
-CI runs the Lua and SQLite checks and the same `build.sh` used for manual
-packaging. Every push to `main`, pull request and manual workflow run produces
-a downloadable build artifact containing:
-
-- **LazyPharm.zip** — the addon package to install or upload to CurseForge.
-- **LazyPharm-sync.zip** — the optional external SQLite companion.
+CI runs the Lua checks and the same `build.sh` used for manual packaging.
+Every push to `main`, pull request and manual workflow run produces a
+downloadable build artifact containing **LazyPharm.zip**, the addon package to
+install or upload to CurseForge.
 
 To make a versioned release, update `## Version` in `LazyPharm.toc` and publish
 the change. Open **Actions → Package and release → Run workflow**, select
 `main`, leave **Publish a GitHub release using the TOC version** checked, and run
 the workflow. CI tests and packages the addon, creates the matching tag (such as
-`v0.1.0`) at that tested commit, and publishes both ZIPs on the Releases page.
+`v0.1.0`) at that tested commit, and publishes the ZIP on the Releases page.
 Uncheck the option to build downloadable artifacts without publishing a release.
 An existing version tag must point to the same commit; bump the TOC version
 before publishing a newer build.
 
 You can also create a matching tag in this public repository yourself.
-Pushing the tag creates a GitHub release with both verified ZIPs attached.
-Publishing a release through GitHub's website also builds and attaches the ZIPs.
+Pushing the tag creates a GitHub release with the verified ZIP attached.
+Publishing a release through GitHub's website also builds and attaches the ZIP.
 The tag must match the TOC version; tags like `v0.2.0-beta.1` create prereleases.
 
 The addon source is synchronized from `LazyPharm/` in the maintainer's

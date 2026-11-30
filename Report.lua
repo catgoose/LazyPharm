@@ -666,7 +666,7 @@ end
 ------------------------------------------------------------------------------
 
 -- The headline numbers saved with a run (frozen at Stop, refreshed as a live
--- estimate on logout) so history and the external archive need not reprice.
+-- estimate on logout) so history need not reprice.
 function Report.Summary(R, live)
 	local c = R.coverage
 	local sc = R.scenarios

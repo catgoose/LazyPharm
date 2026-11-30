@@ -322,7 +322,7 @@ function Main.Prune(keep)
 	end
 	local n = Store.Prune(char, keep)
 	changed()
-	return true, ("Removed %d older stopped run(s) from in-game history; %d kept. Runs already imported stay in the SQLite archive."):format(n, #char.history)
+	return true, ("Removed %d older stopped run(s) from history; %d kept."):format(n, #char.history)
 end
 
 function Main.Usage()
@@ -483,7 +483,7 @@ function handlers.PLAYER_LOGIN()
 end
 
 -- The last chance to write before SavedVariables are saved: fold the final
--- active interval and keep a live estimate for the archive and history list.
+-- active interval and keep a live estimate for the history list.
 function handlers.PLAYER_LOGOUT()
 	local s = Main.Current()
 	if not s or readOnly then

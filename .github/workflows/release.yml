@@ -69,17 +69,15 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "artifact=LazyPharm-$version-${commit:0:7}" >> "$GITHUB_OUTPUT"
-      - name: Test addon and SQLite companion
+      - name: Test addon
         run: bash tests/check.sh
-      - name: Build verified ZIPs
+      - name: Build verified ZIP
         run: bash build.sh
-      - name: Save downloadable packages
+      - name: Save downloadable package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.version.outputs.artifact }}
-          path: |
-            dist/LazyPharm.zip
-            dist/LazyPharm-sync.zip
+          path: dist/LazyPharm.zip
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -94,12 +92,12 @@ jobs:
       actions: read
       contents: write
     steps:
-      - name: Download verified packages
+      - name: Download verified package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.build.outputs.artifact }}
           path: dist
-      - name: Attach packages to GitHub release
+      - name: Attach package to GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -127,15 +125,15 @@ jobs:
             exit 1
           fi
           if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist/LazyPharm.zip dist/LazyPharm-sync.zip \
+            gh release upload "$RELEASE_TAG" dist/LazyPharm.zip \
               --repo "$GH_REPO" --clobber
           else
             release_options=()
             if [[ "$RELEASE_TAG" == *-* ]]; then
               release_options+=(--prerelease)
             fi
-            gh release create "$RELEASE_TAG" dist/LazyPharm.zip dist/LazyPharm-sync.zip \
+            gh release create "$RELEASE_TAG" dist/LazyPharm.zip \
               --repo "$GH_REPO" --verify-tag --title "LazyPharm $RELEASE_TAG" \
               --generate-notes "${release_options[@]}"
           fi
-          echo "Download the ZIPs from https://github.com/$GH_REPO/releases/tag/$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
+          echo "Download the ZIP from https://github.com/$GH_REPO/releases/tag/$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"

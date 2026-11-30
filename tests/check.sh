@@ -8,7 +8,7 @@ LUAC="$(command -v luac5.1 || command -v luac)"
 LUA="$(command -v lua5.1 || command -v lua)"
 
 echo "== syntax"
-for f in "$addon"/*.lua "$addon"/tests/*.lua "$addon"/tools/tests/*.lua; do
+for f in "$addon"/*.lua "$addon"/tests/*.lua; do
 	"$LUAC" -p "$f"
 done
 
@@ -34,8 +34,4 @@ echo "== smoke test"
 for combat_mode in restricted unknown broken callback; do
 	"$LUA" "$addon/tests/smoke.lua" "$combat_mode"
 done
-echo "== SQLite importer tests"
-export PYTHONDONTWRITEBYTECODE=1
-python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$addon/tools/lazypharm_sync.py"
-timeout 60 python3 -m unittest discover -s "$addon/tools/tests" -t "$addon/tools/tests"
 echo "all checks passed"

@@ -12,7 +12,7 @@ local _, ns = ...
 --
 -- Besides the aggregates, every booked fact is appended to `events` with a
 -- per-session sequence number. The aggregates are what the in-game report
--- reads; the events are the raw facts an external archive imports.
+-- reads; the events are the raw facts behind them.
 local Session = {}
 Session.__index = Session
 ns.Session = Session

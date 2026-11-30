@@ -2,8 +2,7 @@
 # Packages LazyPharm/dist/LazyPharm.zip with a single top-level
 # LazyPharm/ folder holding only the TOC-listed runtime files and the README,
 # then verifies the archive against the source bytes.
-# Development files (tests/, tools/) are never in the addon package; the
-# SQLite companion is packaged separately as dist/LazyPharm-sync.zip.
+# Development files (tests/) are never in the addon package.
 set -euo pipefail
 
 addon="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -37,19 +36,3 @@ for f in "${files[@]}"; do
 	unzip -p "$out" "LazyPharm/$f" | cmp -s - "$addon/$f" || { echo "content mismatch: $f"; exit 1; }
 done
 echo "built $out (${#files[@]} files, verified)"
-
-# The SQLite importer/watcher is a separate companion, never loaded in game.
-sync="$addon/dist/LazyPharm-sync.zip"
-sync_files=(lazypharm_sync.py README.md)
-rm -rf "$stage/LazyPharm-sync" && mkdir -p "$stage/LazyPharm-sync"
-for f in "${sync_files[@]}"; do
-	cp "$addon/tools/$f" "$stage/LazyPharm-sync/$f"
-done
-rm -f "$sync"
-(cd "$stage" && zip -q -X -r "$sync" LazyPharm-sync)
-unzip -tq "$sync" >/dev/null
-[[ $(unzip -Z1 "$sync" | wc -l) -eq $((${#sync_files[@]} + 1)) ]] || { echo "unexpected sync entries"; exit 1; }
-for f in "${sync_files[@]}"; do
-	unzip -p "$sync" "LazyPharm-sync/$f" | cmp -s - "$addon/tools/$f" || { echo "content mismatch: tools/$f"; exit 1; }
-done
-echo "built $sync (${#sync_files[@]} files, verified)"

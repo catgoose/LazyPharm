@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: LazyPharm
 ## Notes: Farming runs: a rolling tally of everything gained and lost, per-item rates, and an end-of-run report.
-## Version: 0.1.0
+## Version: 0.1.1
 ## Author: catgoose
 ## OptionalDeps: Auctionator
 ## SavedVariables: LazyPharmDB

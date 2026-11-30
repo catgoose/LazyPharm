@@ -8,9 +8,8 @@ local _, ns = ...
 --                   unreadable = { saved runs this build cannot load, kept as-is } }
 -- A newer schema than this build understands is never modified.
 --
--- History is never trimmed automatically: the addon cannot know whether the
--- external SQLite importer has archived a run yet. Only an explicit
--- `/lph prune <keep>` removes older stopped runs.
+-- History is never trimmed automatically. Only an explicit `/lph prune <keep>`
+-- removes older stopped runs.
 local Store = {}
 ns.Store = Store
 
