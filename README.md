@@ -186,11 +186,11 @@ commands, tables and backups. It is packaged separately as
 
 ## Install
 
-1. Download this repository with **Code → Download ZIP**, or clone it.
-2. Rename the extracted `LazyPharm-main` folder to `LazyPharm` and copy it into
-   `World of Warcraft\_forever_\Interface\AddOns\`. You should end up with
-   `AddOns\LazyPharm\LazyPharm.toc`. If you built `dist/LazyPharm.zip`, you can
-   extract that package into AddOns instead.
+1. Download **LazyPharm.zip** from [Releases](https://github.com/catgoose/LazyPharm/releases).
+   Development builds are also available from completed **Package and release**
+   runs under [Actions](https://github.com/catgoose/LazyPharm/actions/workflows/release.yml).
+2. Extract the addon ZIP into `World of Warcraft\_forever_\Interface\AddOns\`.
+   You should end up with `AddOns\LazyPharm\LazyPharm.toc`.
 3. Optionally install and enable **Auctionator** for AH values.
 4. Start the game and check that LazyPharm is enabled in the AddOns list.
 
@@ -201,3 +201,23 @@ cd LazyPharm                  # or open a terminal at the standalone repository 
 bash tests/check.sh           # syntax, TOC, unit, smoke and SQLite importer tests
 bash build.sh                 # dist/LazyPharm.zip and dist/LazyPharm-sync.zip, verified
 ```
+
+## Automated packages and releases
+
+CI runs the Lua and SQLite checks and the same `build.sh` used for manual
+packaging. Every push to `main`, pull request and manual workflow run produces
+a downloadable build artifact containing:
+
+- **LazyPharm.zip** — the addon package to install or upload to CurseForge.
+- **LazyPharm-sync.zip** — the optional external SQLite companion.
+
+To make a versioned release, update `## Version` in `LazyPharm.toc`, publish
+the change, and create a matching tag such as `v0.1.0` in this public repository.
+Pushing the tag creates a GitHub release with both verified ZIPs attached.
+Publishing a release through GitHub's website also builds and attaches the ZIPs.
+The tag must match the TOC version; tags like `v0.2.0-beta.1` create prereleases.
+
+The addon source is synchronized from `LazyPharm/` in the maintainer's
+LazyAddons repository. Keep this workflow under that source folder too, so the
+sync preserves it. Version tags are created in **catgoose/LazyPharm** after its
+`main` branch receives the source update.
