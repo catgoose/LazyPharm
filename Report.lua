@@ -8,14 +8,16 @@ local _, ns = ...
 --   info(itemID, link) -> { name, quality, stackSize, sellPrice, classID,
 --                           subclassID, itemLevel, equipLoc, bindType } | nil,
 --   quote(itemID, link) -> { unit, ageDays, provider } | nil,
---   disposition(itemID, info) -> "AH" | "Vendor", explicit,
+--   disposition(itemID, info) -> "AH" | "Vendor", explicit  (runs recorded
+--                                 before best-route valuation only),
 --   feeBps, feeSource, maxAgeDays,
 -- }
 --
 -- Estimated net value = recorded wallet change - net cash transfers + the
--- valued per-item resource change (in - out, transfers excluded). Each item has
--- one unit basis (its selected AH or Vendor value) for both of its sides, so a
--- found-and-used potion nets to zero and opening stock is never revalued.
+-- valued per-item resource change (in - out, transfers excluded). Each copy
+-- keeps the unit value of the lot it came from (see Report.LotValue) for both
+-- of its sides, so a found-and-used potion nets to zero and opening stock is
+-- never revalued.
 local Report = {}
 ns.Report = Report
 
@@ -49,12 +51,11 @@ Report.SOURCE_LABEL = {
 }
 Report.MATERIAL_GROUPS = { "skinning", "mining", "herbalism", "fishing", "disenchant", "crafting", "loot", "unknown" }
 
-local BOUND = { [1] = true, [4] = true } -- bind on pickup, quest item
+local BOUND = Valuation.BOUND
 
 local function isGear(info)
 	return info and (info.classID == 2 or info.classID == 4)
 end
-Report.IsGear = isGear
 
 -- Default valuation destination: poor-quality trash and items that cannot be
 -- auctioned but sell to a vendor go to Vendor; everything else to AH.
@@ -79,27 +80,63 @@ local function statusReason(st)
 	return st == "stale" and "stale quote" or (st == "unknown-age" and "quote age unknown" or nil)
 end
 
--- Unit value of one valuation lot (see Session) on the item's selected basis.
--- A lot priced at pickup keeps that quote and that fee; a quote missing at
--- pickup stays missing. Only a lot without pickup values (opening stock, or
--- nil for a draw with no lot) uses env's current or frozen quote.
--- Returns value (copper, may be fractional after the cut), status, reason.
-function Report.LotValue(id, link, lot, info, disp, env)
+-- Best-route inputs from the facts captured with a lot (see Session valuation
+-- lots), completed only by static item data that was not loaded at pickup.
+local function pickupFacts(val, info, env)
+	return {
+		info = info,
+		vend = val.vend,
+		ah = val.ah and { unit = val.ah, ageDays = val.ahAge } or nil,
+		feeBps = val.feeBps,
+		maxAgeDays = env.maxAgeDays,
+		deOn = val.deOn,
+		deModel = val.deModel,
+		de = val.deMin and { netMin = val.deMin, netMax = val.deMax, netExp = val.deExp, status = val.deSt } or nil,
+	}
+end
+
+local function bestValue(b)
+	if not b.route then
+		return nil, "incomplete", b.why, nil, b.gap
+	end
+	return b.unit, b.st or "ok", b.why or statusReason(b.st), b.route, b.gap
+end
+
+-- Unit value of one valuation lot (see Session).
+-- * A lot captured with best-route valuation (`val.best`) keeps the route and
+--   unit chosen at pickup; one picked up before its item data loaded is decided
+--   from its own pickup facts. A missing pickup price stays missing.
+-- * Without pickup values (opening or paused stock, or nil for a draw with no
+--   lot) a best-route run takes the best vendor/AH value from env's current or
+--   frozen quote. Disenchanting is never assumed for stock that was not picked up.
+-- * Runs recorded before best-route valuation keep their AH/Vendor basis `disp`.
+-- Returns value (copper, may be fractional after the cut), status, reason,
+-- route, gap (routes that could not be evaluated).
+function Report.LotValue(id, link, lot, info, disp, env, best)
 	local val = lot and lot.val
+	if val and val.best then
+		if val.route then
+			return val.unit, val.st or "ok", val.why or statusReason(val.st), val.route, val.gap
+		end
+		return bestValue(Valuation.Best(pickupFacts(val, info, env)))
+	end
+	if not val and best then
+		return bestValue(Valuation.Best({ info = info, ah = env.quote(id, link), feeBps = env.feeBps, maxAgeDays = env.maxAgeDays }))
+	end
 	if disp == "Vendor" then
 		local v = (val and val.vend) or info.sellPrice
 		if type(v) ~= "number" then
-			return nil, "pending", "vendor price unknown"
+			return nil, "pending", "vendor price unknown", disp
 		end
-		return v, "ok", v == 0 and "no vendor value" or nil
+		return v, "ok", v == 0 and "no vendor value" or nil, disp
 	end
 	if BOUND[info.bindType] then
-		return nil, "incomplete", "bound: not auctionable"
+		return nil, "incomplete", "bound: not auctionable", disp
 	end
 	local q, fee
 	if val then
 		if not val.ah then
-			return nil, "incomplete", "no AH quote at pickup"
+			return nil, "incomplete", "no AH quote at pickup", disp
 		end
 		q, fee = { unit = val.ah, ageDays = val.ahAge }, val.feeBps or env.feeBps
 	else
@@ -107,12 +144,24 @@ function Report.LotValue(id, link, lot, info, disp, env)
 	end
 	local st = quoteStatus(q, env)
 	if st == "incomplete" then
-		return nil, "incomplete", "no AH quote"
+		return nil, "incomplete", "no AH quote", disp
 	end
 	if fee == nil then
-		return nil, "no-fee", "AH cut unknown"
+		return nil, "no-fee", "AH cut unknown", disp
 	end
-	return Money.Net(q.unit, fee), st, statusReason(st)
+	return Money.Net(q.unit, fee), st, statusReason(st), disp
+end
+
+-- Unit value of a lot as an intact sale (vendor or AH), for the intact/DE
+-- comparison: a lot valued by its DE route at pickup is re-decided without it.
+local function intactValue(id, link, lot, info, disp, env, best)
+	local val = lot and lot.val
+	if val and val.best and val.route == "DE" then
+		local f = pickupFacts(val, info, env)
+		f.deOn = false
+		return bestValue(Valuation.Best(f))
+	end
+	return Report.LotValue(id, link, lot, info, disp, env, best)
 end
 
 local function transferQty(t)
@@ -164,12 +213,13 @@ local function itemRow(s, id, it, env, active)
 	if not info then
 		row.valueStatus, row.valueReason = "pending", "item data pending"
 		if row.resourceNet == 0 then
-			row.contribution = 0
+			row.contribution, row.parts = 0, {}
 		end
 		return row
 	end
+	local best = s.valuation == "best"
 	local disp = env.disposition(id, info)
-	row.disposition, row.basis = disp, disp
+	row.disposition = disp
 	row.vendorUnit = info.sellPrice
 	row.vendorTotal = info.sellPrice and info.sellPrice * row.gained
 	local lots = Session.Lots(it)
@@ -179,8 +229,8 @@ local function itemRow(s, id, it, env, active)
 		local key = i or 0
 		local u = units[key]
 		if u == nil then
-			local v, st, why = Report.LotValue(id, it.link, i and lots[i], info, disp, env)
-			u = { v = v, st = st, why = why }
+			local v, st, why, route, gap = Report.LotValue(id, it.link, i and lots[i], info, disp, env, best)
+			u = { v = v, st = st, why = why, route = route, gap = gap }
 			units[key] = u
 		end
 		return u
@@ -192,8 +242,9 @@ local function itemRow(s, id, it, env, active)
 		return why ~= "paused" and not Session.TRANSFER[why]
 	end
 	-- Value of a set of quantities per lot ({[index or 0] = n}); nil if any
-	-- nonzero part is unpriced, with that part's reason.
-	local function value(parts)
+	-- nonzero part is unpriced, with that part's reason. `byRoute`, if given,
+	-- collects the value per valuation route.
+	local function value(parts, byRoute)
 		local total = 0
 		for key, n in pairs(parts) do
 			if n ~= 0 then
@@ -203,6 +254,9 @@ local function itemRow(s, id, it, env, active)
 				end
 				total = total + n * u.v
 				status = Valuation.WorseStatus(status, u.st)
+				if byRoute and u.route then
+					byRoute[u.route] = (byRoute[u.route] or 0) + n * u.v
+				end
 			end
 		end
 		return total
@@ -235,9 +289,34 @@ local function itemRow(s, id, it, env, active)
 			sold[key] = (sold[key] or 0) + d.n
 		end
 	end
-	row.contribution, row.unpricedReason = value(net)
+	local parts = {}
+	row.contribution, row.unpricedReason = value(net, parts)
 	row.valueStatus = row.contribution and status or "incomplete"
 	row.valueReason = row.unpricedReason or statusReason(status)
+	if row.contribution then
+		row.parts = parts
+	end
+	-- Route each gained unit was valued by, and routes that could not be evaluated.
+	local routes, gaps = {}, {}
+	for i, lot in ipairs(lots) do
+		if gain(lot) then
+			local u = unit(i)
+			if u.route then
+				routes[u.route] = (routes[u.route] or 0) + lot.q
+			end
+			if u.v and u.gap then
+				gaps[u.gap] = true
+			end
+			if u.st == "ok" and u.why and not row.valueReason then
+				row.valueReason = u.why -- e.g. a DE range valued at its low end
+			end
+		end
+	end
+	row.routes = routes
+	local keys = ns.SortedKeys(next(routes) and routes or parts)
+	row.basis = #keys == 1 and keys[1] or (#keys > 1 and "Mixed") or (not best and disp) or nil
+	local gapKeys = ns.SortedKeys(gaps)
+	row.gap = #gapKeys > 0 and table.concat(gapKeys, ", ") or nil
 	row.consumedValue = value(consumed)
 	row.inputValue = {}
 	for tr, parts in pairs(byTr) do
@@ -256,15 +335,18 @@ local function itemRow(s, id, it, env, active)
 			row.outputValue[lot.tr] = (v and prev ~= false) and ((prev or 0) + v) or false
 		end
 	end
-	-- Farmed copies, for the intact/DE comparison: value as found, the DE model
-	-- captured with each pickup, and the effect of selling them.
-	local f = { qty = 0, intact = 0, deMin = 0, deMax = 0, deExp = 0, expOK = true }
+	-- Farmed copies, for the intact/DE comparison: their recorded value, their
+	-- value as an intact sale, the DE model captured with each pickup, and the
+	-- effect of selling them.
+	local f = { qty = 0, recorded = 0, intact = 0, deMin = 0, deMax = 0, deExp = 0, expOK = true }
 	for _, i in ipairs(farmLots) do
 		local lot = lots[i]
 		f.qty = f.qty + lot.q
 		local u = unit(i)
-		f.intact = (f.intact and u.v) and f.intact + lot.q * u.v or nil
-		f.reason = f.reason or (not u.v and u.why) or nil
+		f.recorded = (f.recorded and u.v) and f.recorded + lot.q * u.v or nil
+		local iv, _, iwhy = intactValue(id, it.link, lot, info, disp, env, best)
+		f.intact = (f.intact and iv) and f.intact + lot.q * iv or nil
+		f.reason = f.reason or (not iv and iwhy) or nil
 		local val = lot.val
 		if val and val.deMin then
 			f.deMin, f.deMax = f.deMin and f.deMin + lot.q * val.deMin, f.deMax and f.deMax + lot.q * val.deMax
@@ -348,7 +430,27 @@ local function deEstimate(id, info, env)
 	local res = Valuation.Disenchant(rule, quotes, { feeBps = env.feeBps, feeSource = env.feeSource, maxAgeDays = env.maxAgeDays })
 	return res
 end
-Report.DEEstimate = deEstimate
+
+-- The valuation facts of one acquisition and the best route chosen from them
+-- (see Session valuation lots and Valuation.Best). info and quote are what the
+-- client knew at pickup; env supplies the fee, age limit and material quotes.
+-- deOn: whether disenchanting may be the chosen route for this pickup.
+function Report.PickupValue(id, info, quote, env, deOn)
+	local v = { ah = quote and quote.unit, ahAge = quote and quote.ageDays, vend = info and info.sellPrice, feeBps = env.feeBps, feeSource = env.feeSource,
+		best = true, deOn = deOn and true or false }
+	if info and isGear(info) then
+		local res = deEstimate(id, info, env)
+		v.deModel = res ~= nil or nil
+		if res and res.netMin then
+			v.deMin, v.deMax, v.deExp, v.deSt = res.netMin, res.netMax, res.netExp, res.status
+		end
+	end
+	if info then
+		local b = Valuation.Best(pickupFacts(v, info, env))
+		v.route, v.unit, v.st, v.why, v.gap, v.deBasis = b.route or false, b.unit, b.st, b.why, b.gap, b.deBasis
+	end
+	return v
+end
 
 function Report.Build(s, env)
 	local now = env.now
@@ -364,10 +466,10 @@ function Report.Build(s, env)
 		warming = active < 60,
 		rows = {},
 		byID = {},
-		coverage = { unpriced = {}, stale = {}, pending = 0 },
+		coverage = { unpriced = {}, stale = {}, pending = 0, gaps = {} },
 	}
 	local cov = R.coverage
-	local vendorPart, ahPart, inventory = 0, 0, 0
+	local vendorPart, ahPart, dePart, inventory = 0, 0, 0, 0
 	for _, id in ipairs(ns.SortedKeys(s.items)) do
 		local it = s.items[id]
 		if sum(it.inBy) > 0 or sum(it.outBy) > 0 then
@@ -376,13 +478,14 @@ function Report.Build(s, env)
 			R.byID[id] = row
 			if row.contribution then
 				inventory = inventory + row.contribution
-				if row.basis == "Vendor" then
-					vendorPart = vendorPart + row.contribution
-				elseif row.basis == "AH" then
-					ahPart = ahPart + row.contribution
-				end
+				vendorPart = vendorPart + (row.parts.Vendor or 0)
+				ahPart = ahPart + (row.parts.AH or 0)
+				dePart = dePart + (row.parts.DE or 0)
 				if row.valueStatus == "stale" or row.valueStatus == "unknown-age" then
 					cov.stale[#cov.stale + 1] = id
+				end
+				if row.gap then
+					cov.gaps[#cov.gaps + 1] = id
 				end
 			else
 				cov.unpriced[#cov.unpriced + 1] = id
@@ -407,7 +510,7 @@ function Report.Build(s, env)
 	R.wallet.unclassifiedIn = m.inBy.unclassified or 0
 	R.wallet.unclassifiedOut = m.outBy.unclassified or 0
 	R.inventory = inventory
-	R.vendorPart, R.ahPart = vendorPart, ahPart
+	R.vendorPart, R.ahPart, R.dePart = vendorPart, ahPart, dePart
 	R.net = R.wallet.change - R.wallet.transfers + inventory
 	R.complete = #cov.unpriced == 0
 	R.netPerHour = ns.PerHour(R.net, active)
@@ -530,6 +633,10 @@ function Report.Scenarios(R, s, env)
 				effects = effects + f.soldEffect
 			else
 				S.incomplete = true
+			end
+			-- Copies valued by their DE route at pickup are held intact here.
+			if f.recorded and f.intact then
+				effects = effects + f.recorded - f.intact
 			end
 			g.intact = f.intact
 			if not g.intact then
@@ -662,7 +769,7 @@ function Report.SnapshotEnv(snap, now)
 end
 
 ------------------------------------------------------------------------------
--- Compact summaries and Zone/Area history
+-- Compact summaries and session history
 ------------------------------------------------------------------------------
 
 -- The headline numbers saved with a run (frozen at Stop, refreshed as a live
@@ -682,6 +789,7 @@ function Report.Summary(R, live)
 		inventory = R.inventory,
 		ahPart = R.ahPart,
 		vendorPart = R.vendorPart,
+		dePart = R.dePart,
 		complete = R.complete,
 		unpriced = #c.unpriced,
 		stale = #c.stale,
@@ -695,46 +803,21 @@ function Report.Summary(R, live)
 	}
 end
 
--- Groups runs by their originating Zone and Area pair (the caller passes one
--- character's runs). Same-named areas in different zones stay separate, and so
--- do different areas of one zone. Each entry is { session, summary, index }
--- where index is the history position (nil for the current run).
--- summarize(session) -> summary or nil.
-function Report.AreaGroups(entries, summarize)
-	local groups, byKey = {}, {}
+-- Session history: every Start-to-Stop run is its own entry, newest first,
+-- wherever it was recorded. Each entry is { session, index } where index is the
+-- history position (nil for the current run). summarize(session) -> summary or nil.
+-- Returns { session, summary, index } in chronological order, newest first.
+function Report.Sessions(entries, summarize)
+	local list = {}
 	for _, e in ipairs(entries) do
-		local s = e.session
-		local key = s:AreaKey()
-		local g = byKey[key]
-		if not g then
-			g = { key = key, zone = s.zone, area = s.area, runs = {}, active = 0, net = 0, complete = true, deaths = 0 }
-			byKey[key] = g
-			groups[#groups + 1] = g
-		end
-		local sum = summarize(s)
-		g.runs[#g.runs + 1] = { session = s, summary = sum, index = e.index }
-		if sum then
-			g.active = g.active + (sum.active or 0)
-			g.deaths = g.deaths + (sum.deaths or 0)
-			if sum.net then
-				g.net = g.net + sum.net
-			end
-			if not sum.complete then
-				g.complete = false
-			end
-		else
-			g.complete = false
-		end
+		list[#list + 1] = { session = e.session, summary = summarize(e.session), index = e.index }
 	end
-	for _, g in ipairs(groups) do
-		g.netPerHour = ns.PerHour(g.net, g.active)
-		table.sort(g.runs, function(a, b)
-			return (a.session.startedAt or 0) > (b.session.startedAt or 0)
-		end)
-		g.latest = g.runs[1].session.startedAt or 0
-	end
-	table.sort(groups, function(a, b)
-		return a.latest > b.latest
+	table.sort(list, function(a, b)
+		local ta, tb = a.session.startedAt or 0, b.session.startedAt or 0
+		if ta ~= tb then
+			return ta > tb
+		end
+		return tostring(a.session.id) > tostring(b.session.id)
 	end)
-	return groups
+	return list
 end

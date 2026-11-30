@@ -1,7 +1,7 @@
 local _, ns = ...
 
--- The small session panel: recording state, the estimated net per hour and the
--- top material acquisition rates of the current run, with Start/Stop and a
+-- The small session panel: recording state, the estimated net per hour and
+-- total, the top acquired-item rates of the current session, Start/Stop and a
 -- button for the full report. It reads the same Report model as the report.
 local Panel = {}
 ns.Panel = Panel
@@ -10,42 +10,33 @@ local Money, Report, F = ns.Money, ns.Report, ns.UI.Format
 
 local frame, db
 local dirty = true
-local WIDTH, HEIGHT = 300, 172
-local MAT_LINES = 3
+local WIDTH, HEIGHT = 300, 186
+local ITEM_LINES = 3
+local LIST_Y = -70 -- list header; item lines follow
 
 local function main()
 	return ns.Main
 end
 
 ------------------------------------------------------------------------------
--- Material acquisition rates
+-- Acquired-item rates
 ------------------------------------------------------------------------------
 
--- Sources that are farm yields. Purchases, transfers, crafting and unknown
--- receipts are not acquisitions of farmed material.
-local YIELD = { loot = true, skinning = true, mining = true, herbalism = true, fishing = true, disenchant = true }
-local PROFESSION = { skinning = true, mining = true, herbalism = true, fishing = true, disenchant = true }
-local TRADE_GOODS = 7
+-- Sources of items gained this session, of any item class. Purchases and
+-- transfers (mail, bank, trade) are not gains; opening and paused stock never
+-- reach inBy. Unknown-source gains are listed under that honest label.
+local ACQUIRED = { loot = true, skinning = true, mining = true, herbalism = true, fishing = true, disenchant = true, crafting = true, unknown = true }
 
-local function isMaterial(row)
-	for src in pairs(PROFESSION) do
-		if (row.inBy[src] or 0) > 0 then
-			return true
-		end
-	end
-	return ns.Rules.MaterialNames[row.itemID] ~= nil or (row.info and row.info.classID == TRADE_GOODS) or false
-end
-
--- Gross units acquired per active hour for each material of report R, one entry
--- per item, highest rate first. Later use or sale does not lower the rate.
-function Panel.Materials(R)
+-- Gross units acquired per active hour for each item of report R, one entry
+-- per item, highest quantity first. Later use or sale does not lower the rate.
+function Panel.Items(R)
 	local out = {}
 	for _, row in ipairs(R.rows) do
 		local qty = 0
-		for src in pairs(YIELD) do
+		for src in pairs(ACQUIRED) do
 			qty = qty + (row.inBy[src] or 0)
 		end
-		if qty > 0 and isMaterial(row) then
+		if qty > 0 then
 			local perHour = ns.PerHour(qty, R.active)
 			out[#out + 1] = {
 				itemID = row.itemID,
@@ -203,10 +194,15 @@ local function create()
 	hover(head)
 	frame.head = head
 
-	frame.mats = {}
-	for i = 1, MAT_LINES do
+	frame.listLabel = text(frame, "GameFontNormalSmall", 10, LIST_Y, 120)
+	frame.listLabel:SetText("Top items")
+	frame.listRate = text(frame, "GameFontNormalSmall", WIDTH - 10 - 120, LIST_Y, 120, "RIGHT")
+	frame.listRate:SetText("Acquired/h")
+
+	frame.items = {}
+	for i = 1, ITEM_LINES do
 		local m = CreateFrame("Frame", nil, frame)
-		m:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, -70 - (i - 1) * 17)
+		m:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, LIST_Y - 16 - (i - 1) * 17)
 		m:SetSize(WIDTH - 20, 16)
 		m.icon = m:CreateTexture(nil, "ARTWORK")
 		m.icon:SetSize(14, 14)
@@ -214,10 +210,10 @@ local function create()
 		m.name = text(m, "GameFontHighlight", 18, -2, WIDTH - 20 - 18 - 70)
 		m.rate = text(m, "GameFontHighlight", WIDTH - 20 - 70, -2, 70, "RIGHT")
 		hover(m)
-		frame.mats[i] = m
+		frame.items[i] = m
 	end
 	local more = CreateFrame("Frame", nil, frame)
-	more:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, -70 - MAT_LINES * 17)
+	more:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, LIST_Y - 16 - ITEM_LINES * 17)
 	more:SetSize(WIDTH - 20, 14)
 	more.text = text(more, "GameFontDisableSmall", 18, -1, WIDTH - 20 - 18)
 	hover(more)
@@ -253,14 +249,14 @@ end
 -- Refresh
 ------------------------------------------------------------------------------
 
-local function materialTip(e)
+local function itemTip(e)
 	local tip = { e.name, ("Acquired %d (%s/h)"):format(e.qty, F.rate(e.perHour)) }
 	if e.stacksPerHour then
 		tip[#tip + 1] = ("%s stacks/h (stack of %d)"):format(F.rate(e.stacksPerHour), e.stackSize)
 	end
 	local parts = {}
 	for _, src in ipairs(ns.SortedKeys(e.row.inBy)) do
-		if YIELD[src] and e.row.inBy[src] > 0 then
+		if ACQUIRED[src] and e.row.inBy[src] > 0 then
 			parts[#parts + 1] = ("%s %d"):format(Report.SOURCE_LABEL[src] or src, e.row.inBy[src])
 		end
 	end
@@ -268,9 +264,9 @@ local function materialTip(e)
 	return tip
 end
 
-local function showMaterials(R)
-	local list = R and Panel.Materials(R) or {}
-	for i, m in ipairs(frame.mats) do
+local function showItems(R)
+	local list = R and Panel.Items(R) or {}
+	for i, m in ipairs(frame.items) do
 		local e = list[i]
 		if e then
 			local tex = icon(e.itemID)
@@ -278,11 +274,11 @@ local function showMaterials(R)
 			m.icon:SetShown(tex ~= nil)
 			m.name:SetText(e.name)
 			m.rate:SetText(e.perHour and (F.rate(e.perHour) .. "/h") or F.rate(nil))
-			m.tip = materialTip(e)
+			m.tip = itemTip(e)
 			m:Show()
 		elseif i == 1 and R then
 			m.icon:Hide()
-			m.name:SetText(Money.Colorize("No materials yet", "unknown"))
+			m.name:SetText(Money.Colorize("No items yet", "unknown"))
 			m.rate:SetText("")
 			m.tip = nil
 			m:Show()
@@ -291,11 +287,11 @@ local function showMaterials(R)
 			m:Hide()
 		end
 	end
-	local extra = #list - MAT_LINES
+	local extra = #list - ITEM_LINES
 	if extra > 0 then
 		frame.more.text:SetText(("+%d more"):format(extra))
 		local tip = {}
-		for i = MAT_LINES + 1, #list do
+		for i = ITEM_LINES + 1, #list do
 			tip[#tip + 1] = ("%s %s/h"):format(list[i].name, F.rate(list[i].perHour))
 		end
 		frame.more.tip = tip
@@ -318,11 +314,11 @@ function Panel.Refresh()
 	frame.stop:SetEnabled(cur ~= nil and cur.state ~= "stopped")
 	if not R then
 		frame.state:SetText("Idle")
-		frame.headLabel:SetText("No run yet")
+		frame.headLabel:SetText("No session yet")
 		frame.headValue:SetText("")
-		frame.sub:SetText("Press Start to record this session.")
+		frame.sub:SetText("Press Start; it records until you Stop.")
 		frame.head.tip = nil
-		showMaterials(nil)
+		showItems(nil)
 		return
 	end
 	frame.state:SetText(("%s  %s"):format(STATE[cur.state] or cur.state, ns.Duration(R.active)))
@@ -335,12 +331,12 @@ function Panel.Refresh()
 	if not R.complete then
 		notes[#notes + 1] = Money.Colorize("* incomplete", "risk")
 	end
-	frame.sub:SetText(("Net %s%s"):format(F.gold(R.net, true), #notes > 0 and ("  " .. table.concat(notes, ", ")) or ""))
+	frame.sub:SetText(("Total %s%s"):format(F.gold(R.net, true), #notes > 0 and ("  " .. table.concat(notes, ", ")) or ""))
 	frame.head.tip = {
-		"Estimated net value per active hour, including recorded costs; same figure as the full report.",
+		"Estimated net value per active hour and in total this session: cash gained or spent plus items at their best vendor, AH or (for an enchanter) disenchant value, minus items used. An estimate, not completed sales; same figures as the full report.",
 		F.coverage(R),
 	}
-	showMaterials(R)
+	showItems(R)
 end
 
 -- Showing again only refreshes; it never starts, stops or resets a run.

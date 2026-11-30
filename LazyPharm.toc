@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: LazyPharm
-## Notes: Farming runs: a rolling tally of everything gained and lost, per-item rates, and an end-of-run report.
-## Version: 0.1.1
+## Notes: Live estimated gold per hour from Start to Stop, wherever you farm: net value, per-item rates and a session report.
+## Version: 0.1.2
 ## Author: catgoose
 ## OptionalDeps: Auctionator
 ## SavedVariables: LazyPharmDB

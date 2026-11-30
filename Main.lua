@@ -97,19 +97,27 @@ function Main.Env(session)
 	}
 end
 
--- Values captured at the moment of each acquisition (see Session valuation lots).
-function Main.AcquisitionValue(id, link)
-	local info = Main.ItemInfo(id, link)
-	local q = Prices.Quote(id, link)
-	local st = db and db.settings or Store.DEFAULT_SETTINGS
-	local v = { ah = q and q.unit, ahAge = q and q.ageDays, vend = info and info.sellPrice, feeBps = st.feeBps, feeSource = st.feeSource }
-	if info and Report.IsGear(info) then
-		local res = Report.DEEstimate(id, info, Main.Env())
-		if res and res.netMin then
-			v.deMin, v.deMax, v.deExp = res.netMin, res.netMax, res.netExp
-		end
+local DISENCHANT_SPELL = 13262
+
+-- Whether this character knows Disenchant (not whether it is castable now).
+-- Asks only the first spell-known API present; anything but a readable true
+-- (missing API, error, secret or non-boolean) counts as not known.
+function Main.CanDisenchant()
+	local api = (C_SpellBook and C_SpellBook.IsSpellKnown) or IsPlayerSpell or IsSpellKnown
+	if not api then
+		return false
 	end
-	return v
+	local ok, known = pcall(api, DISENCHANT_SPELL)
+	if not ok or (issecretvalue and issecretvalue(known)) then
+		return false
+	end
+	return known == true
+end
+
+-- Values captured at the moment of each acquisition (see Report.PickupValue).
+-- Disenchanting is considered when the character knows it at pickup time.
+function Main.AcquisitionValue(id, link)
+	return Report.PickupValue(id, Main.ItemInfo(id, link), Prices.Quote(id, link), Main.Env(), Main.CanDisenchant())
 end
 obs.valuer = Main.AcquisitionValue
 
@@ -218,7 +226,7 @@ function Main.Start(spot)
 	obs:Reset()
 	lastMoney = GetMoney()
 	changed()
-	return true, ("Recording %s — %s / %s."):format(s:Label(), s.zone or "unknown zone", s:AreaName())
+	return true, ("Recording %s. Travel freely; it records until you stop."):format(s:Label())
 end
 
 function Main.Pause(reason)
@@ -262,11 +270,11 @@ end
 function Main.Rename(spot)
 	local s = Main.Current()
 	if not s or not spot or spot == "" then
-		return false, "Usage: /lph spot <name>"
+		return false, "Usage: /lph name <session name>"
 	end
 	s:Rename(spot, now())
 	changed()
-	return true, "Farm spot named " .. spot .. "."
+	return true, "Session named " .. spot .. "."
 end
 
 function Main.Note(text, tag)
@@ -277,21 +285,6 @@ function Main.Note(text, tag)
 	s:Note(text, now(), tag)
 	changed()
 	return true, "Note added."
-end
-
-function Main.SetDisposition(id, d)
-	if not db then
-		return false
-	end
-	db.dispositions[id] = d
-	changed()
-	return true
-end
-
-function Main.ToggleDisposition(id)
-	local info = Main.ItemInfo(id)
-	local d = Main.Disposition(id, info)
-	return Main.SetDisposition(id, d == "AH" and "Vendor" or "AH")
 end
 
 function Main.Build(session)
@@ -338,7 +331,7 @@ local SPELLS = {
 	mining = { 2575, 2576, 3564, 10248 },
 	herbalism = { 2366, 2368, 3570, 11993 },
 	fishing = { 7620, 7731, 7732, 18248 },
-	disenchant = { 13262 },
+	disenchant = { DISENCHANT_SPELL },
 }
 local FALLBACK_NAMES = { skinning = "Skinning", mining = "Mining", herbalism = "Herb Gathering", fishing = "Fishing", disenchant = "Disenchant" }
 local spellKind, nameKind = {}, {}
@@ -848,23 +841,14 @@ end
 -- Slash commands
 ------------------------------------------------------------------------------
 
-local function itemArg(text)
-	local id = ns.ItemID(text)
-	if not id and text ~= "" and C_Item and C_Item.GetItemInfoInstant then
-		id = C_Item.GetItemInfoInstant(text)
-	end
-	return id
-end
-
 local HELP = {
 	"/lph - show the session panel; its Full report button opens the report (closing either never stops recording)",
-	"/lph start [farm spot] | pause | resume | stop",
-	"/lph spot <name> - name the farm spot of the current run",
+	"/lph start [name] | pause | resume | stop - one session from Start to Stop, wherever you go",
+	"/lph name <name> - name the current session",
 	"/lph note <text>, /lph gank <text> - add an incident note",
-	"/lph vendor <item> | ah <item> - value an item at vendor or AH (remembered)",
 	"/lph fee <percent> - AH cut used for estimates (default 5%, assumed)",
 	"/lph age <days> - Auctionator quotes older than this are stale",
-	"/lph history - stopped runs; /lph areas - runs grouped by Zone / Area",
+	"/lph history - list of sessions, newest first",
 	"/lph status - state, estimate and saved-data size",
 	"/lph prune <keep> - delete all but the newest <keep> stopped runs from saved data",
 }
@@ -895,20 +879,14 @@ SlashCmdList.LAZYPHARM = function(msg)
 	elseif cmd == "stop" then
 		report(Main.Stop())
 		ns.UI.Show()
-	elseif cmd == "spot" then
+	elseif cmd == "name" or cmd == "spot" then
 		report(Main.Rename(rest))
 	elseif cmd == "note" then
 		report(Main.Note(rest))
 	elseif cmd == "gank" then
 		report(Main.Note(rest ~= "" and rest or "Ganked", "gank"))
 	elseif cmd == "vendor" or cmd == "ah" then
-		local id = itemArg(rest)
-		if not id then
-			Print("Unknown item: " .. rest)
-		else
-			Main.SetDisposition(id, cmd == "ah" and "AH" or "Vendor")
-			Print(("Item %d valued at %s."):format(id, cmd == "ah" and "AH" or "vendor"))
-		end
+		Print("Items are valued automatically at their best vendor or AH return (and disenchanting, if this character knows Disenchant); per-item overrides are retired.")
 	elseif cmd == "fee" then
 		local pct = tonumber(rest)
 		if pct and pct >= 0 and pct <= 50 then
@@ -927,12 +905,9 @@ SlashCmdList.LAZYPHARM = function(msg)
 		else
 			Print("Usage: /lph age <days>")
 		end
-	elseif cmd == "history" then
+	elseif cmd == "history" or cmd == "sessions" or cmd == "areas" then
 		ns.UI.Show()
-		ns.UI.ViewHistory(1)
-	elseif cmd == "areas" then
-		ns.UI.Show()
-		ns.UI.ShowAreas(true)
+		ns.UI.ShowSessions(true)
 	elseif cmd == "prune" then
 		local keep = tonumber(rest)
 		if not keep or keep < 0 or keep ~= math.floor(keep) then
@@ -943,7 +918,7 @@ SlashCmdList.LAZYPHARM = function(msg)
 	elseif cmd == "status" then
 		local s = Main.Current()
 		if not s then
-			Print("No run. /lph start [farm spot] to begin recording.")
+			Print("No session. /lph start [name] to begin recording.")
 		else
 			local R = Main.Build(s)
 			Print(("%s: %s, %s active, estimated net %s (%s/h)%s."):format(s:Label(), s.state, ns.Duration(R.active), Money.Format(R.net),

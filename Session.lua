@@ -57,6 +57,8 @@ function Session.New(meta, now, opening, money)
 		realm = meta.realm,
 		faction = meta.faction,
 		state = "recording",
+		-- Acquisitions are valued by their best route at pickup (see Report.LotValue).
+		valuation = "best",
 		spot = not blank(meta.spot) and meta.spot or nil,
 		zone = zone,
 		area = area,
@@ -162,7 +164,10 @@ end
 --          src: the acquisition source, or "opening" / "paused" for stock that
 --               was held but not gained during the run
 --          val: { ah = raw AH unit or nil (no quote at pickup), ahAge, vend,
---                 feeBps, feeSource, deMin, deMax, deExp } captured at pickup;
+--                 feeBps, feeSource, deMin, deMax, deExp, deSt, deModel,
+--                 best, deOn, route, unit, st, why, gap, deBasis } captured at
+--               pickup (route .. deBasis: the chosen best route, see
+--               Valuation.Best; route is nil if item data was still loading);
 --               nil when nothing was captured (opening stock), in which case
 --               the report uses the current (or frozen Stop) quote
 --   draw = { lot = index or nil, n, why, tr }
@@ -424,7 +429,8 @@ function Session:In(id, qty, source, meta)
 	end
 	local v = meta.val or {}
 	self:Log("in", meta.at, { id = id, q = qty, src = source, prof = meta.profession, link = meta.link, tr = meta.transform, ref = meta.ref, ev = meta.ev, conf = meta.conf,
-		ah = v.ah, ahAge = v.ahAge, vend = v.vend, fee = v.feeBps, feeSrc = v.feeSource, deMin = v.deMin, deMax = v.deMax, deExp = v.deExp })
+		ah = v.ah, ahAge = v.ahAge, vend = v.vend, fee = v.feeBps, feeSrc = v.feeSource, deMin = v.deMin, deMax = v.deMax, deExp = v.deExp,
+		best = v.best, deOn = v.deOn, route = v.route, unit = v.unit, vst = v.st, gap = v.gap, deBasis = v.deBasis })
 	return true
 end
 
@@ -588,8 +594,8 @@ function Session:ReclassifyMoney(amount, from, to, now)
 	return false
 end
 
--- Named zone/area changes annotate the run and later events; the run's
--- originating Zone/Area identity never changes.
+-- Named zone/area changes annotate the run and later events. Location is
+-- metadata only: a run is identified by its Start, never by where it is.
 function Session:Locate(zone, area, now)
 	zone = not blank(zone) and zone or nil
 	area = not blank(area) and area or nil
@@ -627,11 +633,11 @@ function Session:AreaName()
 	return self.area or Session.UNKNOWN_AREA
 end
 
--- Grouping key for repeated visits: the originating Zone and Area pair.
-function Session:AreaKey()
-	return (self.zone or "") .. "\031" .. (self.area or "")
-end
-
+-- The optional session name, else the start date and time.
 function Session:Label()
-	return self.spot or self.area or self.zone or "Unnamed area"
+	if self.spot then
+		return self.spot
+	end
+	local fmt = date or (os and os.date)
+	return "Session " .. (fmt and self.startedAt and fmt("%Y-%m-%d %H:%M", self.startedAt) or "?")
 end

@@ -1,9 +1,13 @@
 # LazyPharm
 
-Records a farming run for an area you choose. While it records, it keeps a rolling
-tally of everything you gain and lose: gold, loot, skinning, mining, herbalism,
-fishing, crafting, disenchant materials and consumables. When you stop, you get an
-end-of-run report with totals and rates per active hour.
+Shows your estimated gold per hour while you farm. Press **Start**, go wherever
+you like, and press **Stop** when you are done. In between, LazyPharm keeps a
+rolling estimate of the value you gained and spent: gold, mob loot, gathered and
+fished items, crafted items, disenchant materials and the consumables you used.
+It works with any professions or none, and needs no setup.
+
+The figure is an estimate, not completed sales. When you stop, you get a report
+with totals and rates per active hour.
 
 LazyPharm stands alone. Auctionator is optional and only adds AH values. LazyPharm
 does not need LazyProphets or LazyXPBar.
@@ -15,23 +19,22 @@ First version, not yet verified in game.
 - `/lph` or `/lazypharm` shows the small session panel. Running it again does
   nothing else: it never starts, stops or resets a run. Closing the panel or the
   full report only hides it; recording continues.
-- `/lph start [farm spot]` starts recording. Recording is off until you start it.
-  The run stores the **Zone** and **Area** (subzone) you are in as separate
-  fields, for example `Hyjal` and `Summit of Eternity`. If the game reports no
-  subzone, the area is shown as `Unknown area` and recording still starts. The
-  farm spot name is an optional extra label. `/lph spot <name>` renames it later
-  and never changes the recorded Zone or Area.
+- `/lph start [name]` starts a session. Recording is off until you start it. A
+  session runs from Start to Stop wherever you go: changing zones or subzones
+  never splits, restarts or resets it. The name is optional; without one the
+  session is labeled by its start date and time. `/lph name <name>` names it
+  later.
 - `/lph pause`, `/lph resume` and `/lph stop`. Time and flows while paused are left
   out. Resume takes a fresh look at your bags and wallet, so anything you did during
   the break is not counted. Stop freezes the final report and its prices.
-- Starting again while a run is recording or paused does nothing. After a stop,
-  `/lph start` begins a new run and moves the stopped one to history.
+- Starting again while a session is recording or paused does nothing. After a
+  stop, `/lph start` begins a new session and moves the stopped one to history,
+  even if you are still in the same place.
 - After a `/reload` or a login, a recording run is paused at the last moment it was
   saved, so offline time never counts. Use `/lph resume` to continue.
-- Walking into another subzone does not pause or rename the run. Each recorded
-  gain, loss and event keeps the zone and area you were in at that moment, and
-  the report lists the places you visited. Leaving the area does not pause
-  recording.
+- Each recorded gain, loss and event also keeps the zone and area you were in at
+  that moment, and the report notes where the session started and how many
+  places it visited. That is background detail only.
 - `/lph note <text>` and `/lph gank <text>` add incident notes.
 
 ## Session panel
@@ -40,24 +43,29 @@ The panel is a small window you can drag by its header. It remembers where you
 put it and whether it was open. It shows:
 
 - the state (Idle, Recording, Paused or Stopped) and the active time;
-- **Est. net/h**, the same estimate as the full report, with the net total below
-  it. A `*` marks an incomplete estimate; hover for what is missing;
-- up to three materials by units acquired per hour, such as `Thick Leather 27/h`.
-  Rates count what you looted, skinned, mined, gathered, fished or disenchanted,
-  even if you used or sold it later. Purchases and transfers are not counted.
-  Hover a material for stacks per hour and its sources. `+N more` lists the rest.
+- **Est. net/h**, the same estimate as the full report, with the session's
+  estimated **Total** below it. A `*` marks an incomplete estimate; hover for
+  what is missing;
+- **Top items**: up to three items by units acquired per hour, such as
+  `Thick Leather 27/h`. Any item counts: mob loot, gathered or fished items,
+  disenchant materials and things you created. Rates are gross: an item you
+  used or sold later still counts as acquired. Purchases, mail, bank and trade
+  are not counted. An item whose source LazyPharm could not establish still
+  counts, shown as **Unknown source** in its hover. Hover an item for stacks per
+  hour and its sources.
+  `+N more` lists the rest.
 
 **Start** begins a run (**Resume** when paused) and is unavailable while
 recording. **Stop** freezes the run and keeps the panel open with the final
 figures. **Full report** opens the full report of the current run.
 
-Completed runs are kept per character until you delete them. Use **< Older**,
-**Newer >** and **Latest** in the full report, or `/lph history`. **Areas** (or
-`/lph areas`) lists runs grouped by the Zone and Area where they started, with
-each group's total active time and estimated net per hour. Repeated
-`Hyjal / Summit of Eternity` runs share a group, other Hyjal areas get their own
-groups, and an area with the same name in another zone stays separate. Click a
-run to open its report. Looking at an old report never sends new loot to it.
+Completed sessions are kept per character until you delete them. **Sessions**
+in the full report (or `/lph history`) lists every session, newest first, with
+its start time, name, active time, estimated total and gold per hour. Two
+sessions in the same place stay separate. Click one to open its report, or step
+through reports with **< Older**, **Newer >** and **Latest**. Looking at an old
+report never sends new loot to it. The old `/lph areas` command opens the same
+list.
 
 LazyPharm never deletes runs on its own. `/lph status` shows how many runs and
 raw events are saved. `/lph prune <keep>` permanently deletes all but the newest
@@ -116,14 +124,14 @@ of buttons choose the section. Hover a section button for its full name. Tables
 too wide for the window, such as **Items**, scroll sideways with the bar under
 the table. Hover a cut-off name to read it in full. The sections are:
 
-1. **Overview**: farm spot, date, net value, actual wallet change, the estimated
-   inventory change, yields by profession, deaths, coverage notes, and the rolling
-   table (**Metric / + In / - Out / Net change / Net per hour**).
+1. **Overview**: session name, date, net value, actual wallet change, the
+   estimated inventory change, yields by source, deaths, coverage notes, where
+   the session started, and the rolling table (**Metric / + In / - Out / Net
+   change / Net per hour**).
 2. **Items**: every item with in, out and net; gained/hour; stacks/hour (from
-   the item's real stack size, or `unknown`); valuation destination; AH and vendor
-   unit prices; and its value contribution. Click a row to switch that item
-   between AH and Vendor. LazyPharm remembers the choice. Hover a row for its
-   sources and uses.
+   the item's real stack size, or `unknown`); the route it was valued at
+   (Vendor, AH, DE or Mixed); AH and vendor unit prices; and its value
+   contribution. Hover a row for its sources and uses.
 3. **Materials**: yields grouped by Skinning, Mining, Herbalism,
    Fishing, Disenchanting, Crafting, Ordinary loot and Unknown source.
 4. **Disenchanting**: each observed disenchant, with its input, actual outputs and
@@ -150,27 +158,46 @@ and the materials section. Do not add section totals together.
   its purchase price. Repairs come out once. Selling an item swaps its value for the
   actual cash. Disenchanting swaps the item's value for the materials' value. Items
   you already had at the start are never revalued.
-- **Prices are taken when you pick an item up.** Each receipt keeps the
-  Auctionator quote, the AH cut setting, the vendor price and, for gear, the
-  modeled DE value from that moment. Two pickups at 1g and 3g are worth 4g,
-  whatever the quote or cut is later. A pickup with no AH quote stays unpriced
-  and never borrows a later one. Uses and sales take the copies you gained
-  during the run first, oldest first, at their own pickup values. Only stock you
-  already had at the start, when you use more than you gained, takes the current
-  quote. A stopped report keeps everything as it was.
-- **AH or Vendor**: poor-quality items and bound items that sell to a vendor default
-  to Vendor; everything else defaults to AH. AH values use Auctionator's last scan
-  price at pickup less a **5% AH cut, which is an assumption** (`/lph fee <percent>` changes
-  it). Vendor values use the item's sell-to-vendor price. A missing or bound AH price
-  is shown as unpriced and never falls back to the vendor price. Quotes older than
-  3 days (`/lph age <days>`) are marked stale.
-- If an item has no price, the estimate is marked **incomplete**. Quantities and
-  rates are always shown.
+- **Best value when you pick an item up.** Each pickup is valued at the best of
+  selling it to a vendor or selling it on the AH after the AH cut. If this
+  character knows Disenchant (has Enchanting), disenchanting it and selling the
+  materials after the cut is a third choice; otherwise only vendor and AH are
+  compared. Only one choice counts; they are never added. A higher vendor or AH
+  value still wins for an enchanter. Herbs, ore and other non-gear items have no
+  disenchant value, and bound items cannot be sold on the AH. There is no
+  setting: each pickup checks the character at that moment.
+- **Learning or dropping Enchanting** affects items you pick up from then on,
+  not items already counted. Materials you actually get from disenchanting
+  always count, whatever the character's professions.
+- **Disenchant values** use the expected value when the odds are known (one
+  shard from a blue item, for example). For most green items only a range is
+  known, so the low end of the range is used and the item says so.
+- **Prices are fixed when you pick an item up.** Each receipt keeps the chosen
+  value together with the Auctionator quote, the AH cut setting, the vendor
+  price and, for gear, the modeled DE value from that moment. Two pickups at 1g
+  and 3g are worth 4g, whatever the quote, cut or professions are later. Uses and
+  sales take the copies you gained during the session first, oldest first, at
+  their own pickup values. Only stock you already had at the start, when you
+  use more than you gained, takes the best current vendor or AH value. A
+  stopped report keeps everything as it was.
+- AH values use Auctionator's last scan price less a **5% AH cut, which is an
+  assumption** (`/lph fee <percent>` changes it). Vendor values use the item's
+  sell-to-vendor price. Quotes older than 3 days (`/lph age <days>`) are marked
+  stale.
+- **Missing prices**: a choice without data is skipped, never valued at zero.
+  Without Auctionator, items are valued at their vendor price, and the report
+  notes that an AH price might have been higher. An item with no usable price
+  at all, such as a shard with no AH quote, leaves the estimate marked
+  **incomplete**. Quantities and rates are always shown.
+- Per-item AH/Vendor choices from earlier versions are retired: they only keep
+  the values of sessions recorded before this version.
 - Item values are estimates, not completed sales. The actual cash you received is
   shown separately.
 - The disenchant model uses Classic reference brackets, which are **not verified on
   Forever**. Mutually exclusive outcomes are never added together. An expected value
   is shown only when the odds are known. Otherwise you get a low-to-high range.
+  The **Intact vs DE** section stays a separate what-if: it compares selling all
+  found gear intact with disenchanting it, whatever route each pickup chose.
 
 ## Install
 

@@ -162,6 +162,12 @@ local function widget(name)
 	function w:SetEnabled(v)
 		self._enabled = v
 	end
+	function w:SetChecked(v)
+		self._checked = v and true or false
+	end
+	function w:GetChecked()
+		return self._checked == true
+	end
 	function w:RegisterEvent(e)
 		if e == "COMBAT_LOG_EVENT_UNFILTERED" and not combatAvailable then
 			-- A protected-action popup is a side effect, not a catchable error.
@@ -268,8 +274,9 @@ end
 _G.UnitIsDeadOrGhost = function()
 	return dead
 end
+local zoneName = "Feralas"
 _G.GetRealZoneText = function()
-	return "Feralas"
+	return zoneName
 end
 local subzone = "Camp Mojache"
 _G.GetSubZoneText = function()
@@ -283,7 +290,7 @@ _G.SpellIsTargeting = function()
 end
 _G.GetSpellInfo = function(id)
 	local names = { [8613] = "Skinning", [13262] = "Disenchant", [2575] = "Mining" }
-	return names[id]
+	return names[id] or (id == 3170 and "Brew Potion" or nil)
 end
 _G.GetInventoryItemID = function(_, slot)
 	return equipped[slot]
@@ -304,7 +311,10 @@ local ITEMS = {
 	[3385] = { "Mana Potion", 1, 40, 5, "", 100, 0, 0, nil },
 	[5000] = { "Broken Fang", 0, 30, 10, "", 300, 15, 0, nil },
 	[15000] = { "Green Sword", 2, 58, 1, "INVTYPE_WEAPON", 2000, 2, 7, 2 },
+	[15001] = { "Blue Sword", 3, 52, 1, "INVTYPE_WEAPON", 3000, 2, 7, 2 },
 	[14344] = { "Large Brilliant Shard", 3, 55, 20, "", 0, 7, 0, nil },
+	[2772] = { "Iron Ore", 1, 30, 20, "", 150, 7, 0, nil },
+	[3818] = { "Fadeleaf", 1, 32, 20, "", 50, 7, 0, nil },
 }
 local function link(id)
 	return ("|cffffffff|Hitem:%d::::::::60:::::|h[%s]|h|r"):format(id, ITEMS[id] and ITEMS[id][1] or "?")
@@ -449,14 +459,15 @@ local P = LazyPharmPanel
 check(P and not P:IsShown() and LazyPharmDB.ui.panel.shown == false, "session panel hidden before first /lph")
 slash("")
 check(P:IsShown() and not LazyPharmFrame:IsShown(), "/lph opens the small panel, not the report")
-check(M.Current() == nil and P.state:GetText() == "Idle" and P.headLabel:GetText() == "No run yet", "panel idle before any run")
-check(P.headValue:GetText() == "" and not P.mats[1]:IsShown(), "no invented earnings or materials without a run")
+check(M.Current() == nil and P.state:GetText() == "Idle" and P.headLabel:GetText() == "No session yet", "panel idle before any run")
+check(P.headValue:GetText() == "" and not P.items[1]:IsShown(), "no invented earnings or items without a run")
+check(LazyPharmDB.settings.disenchant == nil and rawget(P, "disenchant") == nil and _G.LazyPharmPanelDisenchant == nil, "no Disenchant checkbox or setting")
 check(P.start:IsEnabled() and not P.stop:IsEnabled(), "Start available, Stop unavailable without a run")
 slash("show")
 slash("")
 check(P:IsShown() and M.Current() == nil and LazyPharmDB.ui.panel.shown == true, "repeated /lph is safe and records nothing")
 UI.Show()
-check(LazyPharmFrame.lines[1]:GetText():find("No run"), "recording starts off")
+check(LazyPharmFrame.lines[1]:GetText():find("No session"), "recording starts off")
 LazyPharmFrame:Hide()
 slash("start Ogre Camp")
 local s = M.Current()
@@ -468,7 +479,7 @@ check(not P.start:IsEnabled() and P.stop:IsEnabled(), "Start unavailable while r
 P.start._scripts.OnClick(P.start)
 check(M.Current() == s and s.state == "recording" and #M.History() == 0, "panel Start while recording changes nothing")
 check(P.state:GetText():find("Recording") and P.headValue:GetText():find("warming"), "zero active time shows warming, not a rate")
-check(P.mats[1]:IsShown() and P.mats[1].name:GetText():find("No materials yet"), "no materials yet")
+check(P.items[1]:IsShown() and P.items[1].name:GetText():find("No items yet"), "no items yet")
 
 -- Skinning: cast, loot window from a creature, receipt line.
 fire("UNIT_SPELLCAST_SUCCEEDED", "player", "cast-1", 8613)
@@ -521,6 +532,16 @@ local tr = s.transforms[1]
 check(tr and tr.input and tr.input.itemID == 15000 and tr.input.found, "DE input linked and found")
 check(tr and tr.outputs[14344] == 1, "DE output linked")
 check(s.items[14344].inBy.disenchant == 1, "shard from disenchanting")
+check(M.CanDisenchant() == false, "no spell-known API: Disenchant not assumed known")
+do
+	local lootedSword
+	for _, e in ipairs(s.events) do
+		if e.k == "in" and e.id == 15000 then
+			lootedSword = e
+		end
+	end
+	check(lootedSword and lootedSword.deOn == false, "sword looted without capability detection is valued intact")
+end
 
 -- Death by a player, ghost release, resurrection.
 combat = { 0, "SWING_DAMAGE", false, "Player-2-0002", "Rogue", 0x548, 0, "Player-1-0001" }
@@ -538,10 +559,17 @@ check(combatAvailable and s.deaths.pvp == 1 or not combatAvailable and s.deaths.
 	"killer attribution is unknown without permitted combat-log access")
 check(s.dead >= 59 and s.dead <= 61, "dead time through the corpse run")
 
--- Location change keeps identity.
+-- Crossing subzones and zones keeps one session and one time denominator.
+local id0, active0 = s.id, s:ActiveSeconds(clock)
 subzone = "Lower Wilds"
 fire("ZONE_CHANGED")
-check(s:Label() == "Ogre Camp" and #s.locations == 2, "location annotated")
+zoneName, subzone = "Thousand Needles", "Freewind Post"
+fire("ZONE_CHANGED_NEW_AREA")
+tick(2)
+check(M.Current() == s and s.id == id0 and s:Label() == "Ogre Camp" and #s.locations == 3, "location annotated, same session")
+check(s:ActiveSeconds(clock) == active0 + 2 and s.state == "recording", "travel neither resets nor splits time")
+zoneName, subzone = "Feralas", "Camp Mojache"
+fire("ZONE_CHANGED_NEW_AREA")
 
 -- Vendor trash and repair.
 fire("MERCHANT_SHOW")
@@ -555,7 +583,7 @@ fire("MERCHANT_CLOSED")
 check(s.items[5000].outBy["vendor-sale"] == 4, "trash sale classified")
 check(s.money.inBy["vendor-sale"] == 1200, "vendor cash")
 
--- Session panel: the report's figures, gross material acquisition rates.
+-- Session panel: the report's figures, gross acquired-item rates.
 tick(1)
 Panel.Refresh()
 do
@@ -563,17 +591,24 @@ do
 	local R = M.Build(s)
 	check(P.headValue:GetText():find(F.goldRate(R.netPerHour), 1, true) == 1, "panel net/h is the report's net/h")
 	check(P.sub:GetText():find(F.gold(R.net, true), 1, true), "panel net total is the report's")
-	check(P.mats[1].name:GetText() == "Thick Leather" and P.mats[1].rate:GetText() == F.rate(R.byID[4304].gainedPerHour) .. "/h", "panel leather rate matches the report")
-	check(P.mats[2].name:GetText() == "Large Brilliant Shard" and not P.mats[3]:IsShown() and not P.more:IsShown(), "DE material listed; gear, potions and trash are not")
-	local tip = P.mats[1].tip
-	check(tip and tip[3] and tip[3]:find("stacks/h %(stack of 20%)") and tip[4] == "From Skinning 5", "material hover: stacks/h and sources")
-	for _, fs in ipairs({ P.title, P.state, P.headLabel, P.headValue, P.sub, P.mats[1].name, P.mats[1].rate, P.mats[2].name }) do
+	check(P.items[1].name:GetText() == "Thick Leather" and P.items[1].rate:GetText() == F.rate(R.byID[4304].gainedPerHour) .. "/h", "panel leather rate matches the report")
+	check(P.items[2].name:GetText() == "Green Sword" and P.items[3].name:GetText() == "Large Brilliant Shard" and not P.more:IsShown(),
+		"looted gear and DE material listed; opening potions and sold trash are not gains")
+	check(P.listLabel:GetText() == "Top items" and P.listRate:GetText() == "Acquired/h", "neutral list labels")
+	check(P.sub:GetText():find("^Total "), "estimated total shown under the rate")
+	local tip = P.items[1].tip
+	check(tip and tip[3] and tip[3]:find("stacks/h %(stack of 20%)") and tip[4] == "From Skinning 5", "item hover: stacks/h and sources")
+	for _, fs in ipairs({ P.title, P.state, P.headLabel, P.headValue, P.sub, P.items[1].name, P.items[1].rate, P.items[2].name, P.listLabel, P.listRate }) do
 		check(not fs:IsTruncated(), "panel text fits: " .. tostring(fs:GetText()))
 	end
 	for _, b in ipairs({ P.start, P.stop, P.popout }) do
 		check(measure(b:GetText(), "GameFontNormal") <= b._w - 12, "panel button text fits: " .. b:GetText())
 	end
-	check(P._w == 300 and P._h < 200, "panel stays small")
+	check(P._w == 300 and P._h <= 190, "panel stays small without the checkbox row")
+	-- The overflow line ends above the buttons.
+	local moreBottom = P.more._point[5] - P.more._h
+	local buttonTop = -(P._h - P.start._point[5] - P.start._h)
+	check(moreBottom > buttonTop, "item list and overflow clear the buttons")
 end
 
 -- Material ranking over a synthetic report: gross farm yields only, one entry
@@ -590,19 +625,22 @@ do
 		row(3, "Charlie", { mail = 4, trade = 1 }, 7),
 		row(4, "Delta", { loot = 5 }, 7),
 		row(5, "item:5", { mining = 2 }, nil),
-		row(6, "Fang", { loot = 9 }, 15),
+		row(6, "Fang", { loot = 9 }, 15, { ["vendor-sale"] = 9 }),
 		row(7, "Golf", { herbalism = 1 }, 0),
-		row(8, "Hotel", { crafting = 3 }, 7),
+		row(8, "Hotel", { crafting = 3 }, 2),
+		row(9, "India", { unknown = 4 }, 4),
+		row(10, "Juliet", { fishing = 2, disenchant = 1 }, 7),
 	}
-	local list = Panel.Materials(R)
+	local list = Panel.Items(R)
 	local names = {}
 	for i, e in ipairs(list) do
 		names[i] = e.name .. "=" .. e.qty
 	end
-	check(table.concat(names, ",") == "Alpha=5,Delta=5,item:5=2,Golf=1", "material ranking: " .. table.concat(names, ","))
-	check(list[1].perHour == 5, "found-then-used material keeps its gross rate")
+	check(table.concat(names, ",") == "Fang=9,Alpha=5,Delta=5,India=4,Hotel=3,Juliet=3,item:5=2,Golf=1", "item ranking: " .. table.concat(names, ","))
+	check(list[1].perHour == 9 and list[2].perHour == 5, "sold and used items keep their gross rates")
+	check(list[7].stacksPerHour == nil and list[7].name == "item:5", "missing item data keeps its quantity")
 	R.active = 0
-	check(Panel.Materials(R)[1].perHour == nil, "no rate without active time")
+	check(Panel.Items(R)[1].perHour == nil, "no rate without active time")
 	R.active = 3600
 	local realBuild = M.Build
 	M.Build = function()
@@ -610,8 +648,9 @@ do
 	end
 	Panel.Refresh()
 	M.Build = realBuild
-	check(P.mats[3].name:GetText() == "item:5" and P.mats[3].rate:GetText() == "2/h", "unknown name keeps its quantity")
-	check(P.more:IsShown() and P.more.text:GetText() == "+1 more" and P.more.tip[1] == "Golf 1/h", "+N more beyond three")
+	check(P.items[1].name:GetText() == "Fang" and P.items[1].rate:GetText() == "9/h", "ordinary mob loot listed")
+	check(P.more:IsShown() and P.more.text:GetText() == "+5 more" and P.more.tip[1] == "India 4/h", "+N more beyond three")
+	P.items[1].tip = nil
 	Panel.Refresh()
 end
 
@@ -627,18 +666,20 @@ UI.Refresh()
 local R = M.Build(s)
 check(R.byID[4304].gained == 5 and R.byID[4304].stacksPerHour, "item rates available")
 check(R.net ~= nil and R.netPerHour ~= nil, "net headline")
--- Row click toggles disposition, hover shows breakdown.
+-- Hover shows the breakdown; clicking an item no longer forces a route.
 local clicked
 for _, w in ipairs(frames) do
 	local d = rawget(w, "data")
-	if d and d.toggle and d.itemID == 4304 then
+	if d and d.itemID == 4304 and w._shown then
 		w._scripts.OnEnter(w)
 		w._scripts.OnClick(w)
 		clicked = true
 		break
 	end
 end
-check(clicked and LazyPharmDB.dispositions[4304] == "Vendor", "row click overrides valuation destination")
+check(clicked and LazyPharmDB.dispositions[4304] == nil, "row click does not override the best route")
+slash("vendor 4304")
+check(LazyPharmDB.dispositions[4304] == nil and printed[#printed]:find("automatically"), "retired override command explains automatic valuation")
 LazyPharmFrame._point = { "TOPLEFT", nil, "TOPLEFT", 100, -50 }
 LazyPharmFrame._scripts.OnDragStop(LazyPharmFrame)
 check(LazyPharmDB.ui.point and LazyPharmDB.ui.point[3] == 100, "position persisted")
@@ -664,7 +705,7 @@ local function layoutChecks(label)
 	check(nrows == 2, label .. "tabs in two rows")
 	check(F.primary._point[5] - F.primary._h >= -128 + 0 and F.primary._point[5] - F.primary._h > lowest + 2 * 22, label .. "session controls above the tabs")
 	check(F.scroll._points.TOPLEFT[5] < lowest, label .. "report content starts below the tabs")
-	local controls = { F.primary, F.stop, F.panelButton, F.older, F.live, F.newer, F.areasButton }
+	local controls = { F.primary, F.stop, F.panelButton, F.older, F.live, F.newer, F.sessionsButton }
 	local x = F.primary._point[4]
 	for i, b in ipairs(controls) do
 		if i > 1 then
@@ -712,9 +753,9 @@ local function layoutChecks(label)
 		end
 	end
 	check(seen == 4, label .. "overview values present")
-	UI.ShowAreas(true)
-	check(F.content._w == L.view and not F.hscroll:IsShown(), label .. "areas table fits the window")
-	UI.ShowAreas(false)
+	UI.ShowSessions(true)
+	check(F.content._w == L.view and not F.hscroll:IsShown(), label .. "sessions table fits the window")
+	UI.ShowSessions(false)
 end
 function rows_of(F)
 	local out = {}
@@ -799,23 +840,26 @@ slash("help")
 P.start._scripts.OnClick(P.start)
 local s2 = M.Current()
 check(s2 ~= s and s2.state == "recording" and M.History()[1] == s, "stopped run archived")
+check(s2.id ~= s.id and s2.zone == s.zone and s2.area == s.area, "Stop then Start at the same spot is a separate session")
+check(s2:Label():find("^Session %d%d%d%d%-%d%d%-%d%d %d%d:%d%d$"), "an unnamed session is labeled by its start time")
 UI.ViewHistory(1)
 check(UI.viewIndex == 1, "viewing history")
 chatLoot("You receive loot: " .. link(4304) .. ".")
 check(s2.items[4304] and s2.items[4304].inBy.unknown == 1 and s.items[4304].inBy.unknown == nil, "observations go to the latest run")
 Panel.Refresh()
-check(P.state:GetText():find("Recording") and P.mats[1].name:GetText():find("No materials yet"), "panel shows the current run while the report shows history")
+check(P.state:GetText():find("Recording") and P.items[1].name:GetText() == "Thick Leather" and P.items[1].tip[#P.items[1].tip] == "From Unknown source 1",
+	"panel shows the current run while the report shows history; unknown sources are labeled")
 LazyPharmFrame.live._scripts.OnClick()
 check(UI.viewIndex == nil, "back to latest")
 
 -- Pop-out: the full report of the current run; recording facts unchanged.
 UI.ViewHistory(1)
-UI.ShowAreas(true)
+UI.ShowSessions(true)
 LazyPharmFrame:Hide()
 local events0 = #s2.events
 P.popout._scripts.OnClick(P.popout)
 check(LazyPharmFrame:IsShown() and LazyPharmFrame._w == 760 and LazyPharmFrame._h == 560, "pop-out opens the full-size report")
-check(UI.viewIndex == nil and not UI.areas and LazyPharmFrame.lines[1]:GetText():find("RECORDING"), "pop-out shows the current run")
+check(UI.viewIndex == nil and not UI.sessions and LazyPharmFrame.lines[1]:GetText():find("RECORDING"), "pop-out shows the current run")
 check(M.Current() == s2 and s2.state == "recording" and #s2.events == events0 and P:IsShown(), "pop-out changes no recording state")
 LazyPharmFrame:Hide()
 check(s2.state == "recording" and P:IsShown(), "closing the report keeps recording and the panel")
@@ -826,10 +870,27 @@ slash("")
 P._point = { "TOPLEFT", UIParent, "BOTTOMLEFT", 333, 444 }
 P.handle._scripts.OnDragStop(P.handle)
 
--- Zone / Area history view: grouped runs, click opens a stopped report.
-check(s.zone == "Feralas" and s.area == "Camp Mojache" and s.spot == "Ogre Camp", "separate Zone, Area and spot fields")
+-- Session history: a flat list, newest first; click opens a stopped report.
+check(s.zone == "Feralas" and s.area == "Camp Mojache" and s.spot == "Ogre Camp", "location stays metadata beside the session name")
+slash("history")
+check(UI.sessions == true and LazyPharmFrame.title:GetText():find("Sessions"), "history lists sessions")
+do
+	local listed = {}
+	for _, r in ipairs(rows_of(LazyPharmFrame)) do
+		if r.data.open then
+			listed[#listed + 1] = r.data
+		end
+	end
+	check(#listed == 2 and listed[1].open == 0 and listed[2].open == 1 and listed[2][2] == "Ogre Camp", "one row per session, current first")
+	for _, r in ipairs(rows_of(LazyPharmFrame)) do
+		for _, fs in ipairs(r.cells) do
+			check(not (fs:IsShown() and tostring(fs:GetText()):find("Camp Mojache")), "no Zone/Area grouping in the list")
+		end
+	end
+end
+UI.ShowSessions(false)
 slash("areas")
-check(UI.areas == true, "areas view")
+check(UI.sessions == true, "old /lph areas opens the session list")
 local opened
 for _, w in ipairs(frames) do
 	local d = rawget(w, "data")
@@ -839,11 +900,12 @@ for _, w in ipairs(frames) do
 		break
 	end
 end
-check(opened and UI.viewIndex == 1 and not UI.areas, "area row opens that run")
-LazyPharmFrame.areasButton._scripts.OnClick()
-check(UI.areas == true, "areas button")
+check(opened and UI.viewIndex == 1 and not UI.sessions, "session row opens that run")
+check(LazyPharmFrame.lines[1]:GetText():find("Ogre Camp") and not LazyPharmFrame.lines[1]:GetText():find("Camp Mojache"), "report heading names the session, not the area")
+LazyPharmFrame.sessionsButton._scripts.OnClick()
+check(UI.sessions == true, "sessions button")
 LazyPharmFrame.live._scripts.OnClick()
-check(not UI.areas and UI.viewIndex == nil, "latest leaves the areas view")
+check(not UI.sessions and UI.viewIndex == nil, "latest leaves the session list")
 check(s.summary and not s.summary.live and s.summary.net == M.Build(s).net, "stopped run keeps its frozen summary")
 
 -- A cut-off name in a table without an item tooltip shows in full on hover.
@@ -852,15 +914,15 @@ do
 	local oldSpot = s2.spot
 	s2.spot = long
 	UI.Show()
-	UI.ShowAreas(true)
+	UI.ShowSessions(true)
 	local tipLines, hovered = {}, false
 	local addLine = GameTooltip.AddLine
 	GameTooltip.AddLine = function(_, t)
 		tipLines[#tipLines + 1] = t
 	end
 	for _, r in ipairs(rows_of(LazyPharmFrame)) do
-		if r.data[4] == long then
-			check(r.cells[4]:IsTruncated(), "long spot name is cut in its column")
+		if r.data[2] == long then
+			check(r.cells[2]:IsTruncated(), "long session name is cut in its column")
 			r._scripts.OnEnter(r)
 			hovered = true
 		end
@@ -872,8 +934,82 @@ do
 	end
 	check(hovered and full, "hover shows the full text")
 	s2.spot = oldSpot
-	UI.ShowAreas(false)
+	UI.ShowSessions(false)
 	LazyPharmFrame:Hide()
+end
+
+-- Disenchant capability: read from the character's spells at each pickup.
+do
+	local sword = link(15001) -- no intact AH quote; its shard is worth more than the vendor price
+	local byID = Auctionator.API.v1.GetAuctionPriceByItemID
+	Auctionator.API.v1.GetAuctionPriceByItemID = function(_, id)
+		return id == 14343 and 15000 or 1
+	end
+	local SPELL_APIS = { "C_SpellBook", "IsPlayerSpell", "IsSpellKnown", "issecretvalue", "GetSpellInfo" }
+	local function de(fakes, id)
+		local saved = {}
+		for _, k in ipairs(SPELL_APIS) do
+			saved[k], _G[k] = _G[k], fakes[k]
+		end
+		local ok, v = pcall(M.AcquisitionValue, id or 15001, id and link(id) or sword)
+		for _, k in ipairs(SPELL_APIS) do
+			_G[k] = saved[k]
+		end
+		check(ok, "acquisition value never errors on spell-known queries")
+		return ok and v
+	end
+	local function knows(answer)
+		return function(id)
+			return id == 13262 and answer
+		end
+	end
+	local off = de({})
+	local on = de({ C_SpellBook = { IsSpellKnown = knows(true) } })
+	check(off.deOn == false and on.deOn == true, "modern spell-known API enables DE valuation")
+	check(off.route == "Vendor" and on.route == "DE" and on.unit > off.unit, "enchanter picks a higher DE return; non-enchanter keeps vendor")
+	local green = de({ IsPlayerSpell = knows(true) }, 15000)
+	check(green.deOn and green.deModel and green.route == "AH", "enchanter still sells intact when the AH return is higher")
+	check(de({ IsPlayerSpell = knows(true) }).deOn and de({ IsSpellKnown = knows(true) }).deOn, "legacy spell-known APIs")
+	check(not de({ C_SpellBook = { IsSpellKnown = knows(false) }, IsPlayerSpell = knows(true) }).deOn, "a readable false is not overridden by another API")
+	check(not de({ C_SpellBook = { IsSpellKnown = function() error("restricted") end } }).deOn, "erroring query: no DE")
+	check(not de({ IsPlayerSpell = knows(1) }).deOn, "non-boolean answer: no DE")
+	check(not de({ IsPlayerSpell = knows(true), issecretvalue = function() return true end }).deOn, "secret answer: no DE")
+	check(not de({ GetSpellInfo = GetSpellInfo }).deOn, "a resolvable spell name is not proof")
+	-- A stale account-wide flag never overrides the character.
+	LazyPharmDB.settings.disenchant = true
+	check(not de({}).deOn, "old disenchant=true does not enable DE for a non-enchanter")
+	LazyPharmDB.settings.disenchant = false
+	check(de({ IsPlayerSpell = knows(true) }).deOn, "old disenchant=false does not disable DE for an enchanter")
+	LazyPharmDB.settings.disenchant = true -- left for the reload check below
+
+	-- Learning and unlearning between pickups: new pickups change, old ones stay.
+	local function lootSword()
+		chatLoot("You receive loot: " .. sword .. ".")
+		setBag(15001, 1, 4, 1)
+		fire("BAG_UPDATE_DELAYED")
+		setBag(15001, 0, 4, 1)
+		fire("BAG_UPDATE_DELAYED")
+		local last
+		for _, e in ipairs(s2.events) do
+			if e.k == "in" and e.id == 15001 then
+				last = e
+			end
+		end
+		return last
+	end
+	local a = lootSword()
+	_G.IsPlayerSpell = knows(true)
+	local before = M.Build(s2).net
+	local b = lootSword()
+	_G.IsPlayerSpell = nil
+	local c = lootSword()
+	check(a and b and c and a.deOn == false and b.deOn == true and c.deOn == false, "learning/unlearning affects later pickups only")
+	check(b.route == "DE" and a.route == "Vendor" and c.route == "Vendor", "each pickup keeps its own route")
+	_G.IsPlayerSpell = knows(true)
+	local seen = M.Build(s2)
+	_G.IsPlayerSpell = nil
+	check(M.Build(s2).net == seen.net and seen.net ~= before, "later capability changes do not reprice recorded pickups")
+	Auctionator.API.v1.GetAuctionPriceByItemID = byID
 end
 
 -- Reload: the recording run pauses at its last saved moment.
@@ -895,6 +1031,8 @@ check(P:IsShown() and P._point[1] == "TOPLEFT" and P._point[3] == "BOTTOMLEFT" a
 check(not LazyPharmFrame:IsShown(), "reload does not open the report")
 Panel.Refresh()
 check(P.state:GetText():find("Paused") and P.start:GetText() == "Resume", "reloaded panel shows the paused run")
+check(LazyPharmDB.settings.disenchant == nil, "retired Disenchant flag dropped on reload")
+check(not M.AcquisitionValue(15001, link(15001)).deOn, "after reload the current character's spells decide, not an old flag")
 do
 	local prefs = { schema = 2, ui = { compact = true, section = "items", point = { "TOPLEFT", "TOPLEFT", 5, -5 }, keep = 1,
 		panel = { shown = "yes", point = { "NOWHERE", "TOPLEFT", 1, 2 } } } }
@@ -908,15 +1046,18 @@ do
 	check(bad.ui.point == nil and type(bad.ui.panel) == "table", "unusable positions ignored")
 end
 
--- Missing Auctionator: factual flows still work.
+-- Missing Auctionator: factual flows still work; vendor values stand in.
 _G.Auctionator = nil
 slash("resume")
 chatLoot("You receive loot: " .. link(3385) .. ".")
 setBag(3385, 10, 0, 1)
+chatLoot("You receive loot: " .. link(14344) .. ".")
+setBag(14344, 1, 3, 1)
 fire("BAG_UPDATE_DELAYED")
 local R3 = M.Build(again)
 check(R3.byID[3385].gained == 1, "quantities without Auctionator")
-check(not R3.complete, "AH values incomplete without Auctionator")
+check(R3.byID[3385].contribution == 100 and R3.byID[3385].basis == "Vendor" and R3.byID[3385].gap == "AH", "vendor value used, AH marked not evaluated")
+check(R3.byID[14344].contribution == nil and not R3.complete, "no vendor value and no AH quote: incomplete, not zero")
 Panel.Refresh()
 check(P.headValue:GetText():find("*", 1, true) and P.sub:GetText():find("incomplete") and P.head.tip[2]:find("unpriced"), "panel marks an incomplete estimate and explains it on hover")
 UI.Show()
@@ -976,6 +1117,42 @@ check(hist.items[3385].outBy.consumed == before + 1 and hist.items[3385].inBy.lo
 C_Container.UseContainerItem(0, 1)
 tick(10)
 check(hist.items[3385].outBy.consumed == before + 1 and not hist.items[3385].outBy.unclassified, "failed use counts zero")
+
+-- Another gatherer and a craft with optional profession APIs absent and no
+-- AH quotes: quantities, vendor values and the reagent loss still count.
+check(GetTradeSkillLine == nil and GetCraftDisplaySkillLine == nil, "profession APIs absent")
+do
+	local o0 = hist.items[2772]
+	tick(1)
+	fire("UNIT_SPELLCAST_SUCCEEDED", "player", "cast-mine", 2575)
+	lootSlots = { { id = 2772, qty = 3, guid = "GameObject-0-1-2-3-1735-1" }, { id = 3818, qty = 2, guid = "GameObject-0-1-2-3-1735-1" } }
+	fire("LOOT_OPENED")
+	chatLoot("You receive loot: " .. link(2772) .. "x3.")
+	chatLoot("You receive loot: " .. link(3818) .. "x2.")
+	fire("LOOT_CLOSED")
+	setBag(2772, 3, 3, 2)
+	setBag(3818, 2, 3, 3)
+	fire("BAG_UPDATE_DELAYED")
+	check(o0 == nil and hist.items[2772].inBy.mining == 3 and hist.items[3818].inBy.mining == 2, "mining yields counted")
+	fire("TRADE_SKILL_SHOW")
+	fire("UNIT_SPELLCAST_SUCCEEDED", "player", "cast-brew", 3170)
+	chatLoot("You create: " .. link(3385) .. ".")
+	setBag(3818, 0, 3, 3)
+	setBag(3385, 11, 0, 1)
+	fire("BAG_UPDATE_DELAYED")
+	tick(4)
+	fire("TRADE_SKILL_CLOSE")
+	check(hist.items[3385].inBy.crafting == 1 and hist.items[3818].outBy["craft-input"] == 2, "created item and reagent loss recorded")
+	local R = M.Build(hist)
+	check(R.byID[2772].contribution == 3 * 150 and R.byID[3818].contribution == 0, "gathered ore at vendor value; used herbs net to zero")
+	check(R.byID[3385].routes.Vendor == 2, "potions valued at vendor without a quote")
+	Panel.Refresh()
+	local shown = {}
+	for _, m in ipairs(P.items) do
+		shown[m.name:GetText()] = true
+	end
+	check(shown["Iron Ore"] and shown["Mana Potion"], "gathered and created items on the panel")
+end
 
 -- A newer saved schema disables recording without touching data.
 LazyPharmDB = { schema = 3, keep = true }

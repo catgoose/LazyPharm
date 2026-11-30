@@ -134,6 +134,9 @@ local function coverageText(R)
 	if #c.stale > 0 then
 		parts[#parts + 1] = ("%d stale or undated quote(s)"):format(#c.stale)
 	end
+	if #c.gaps > 0 then
+		parts[#parts + 1] = ("%d item(s) valued without an AH or DE price that might be higher"):format(#c.gaps)
+	end
 	if c.unknownIn > 0 then
 		parts[#parts + 1] = ("%d unit(s) from unknown source"):format(c.unknownIn)
 	end
@@ -157,17 +160,13 @@ local sections = {}
 function sections.overview(R)
 	local lines = {}
 	local s = R.session
-	kv(lines, "Zone", s.zone or Money.Colorize("unknown zone", "unknown"))
-	kv(lines, "Area", s.area or Money.Colorize(s:AreaName(), "unknown"))
-	if s.spot then
-		kv(lines, "Farm spot label", s.spot)
-	end
+	kv(lines, "Session", s:Label())
 	kv(lines, "Character", s.character or "?")
 	kv(lines, "Started", date and date("%Y-%m-%d %H:%M", s.startedAt) or tostring(s.startedAt))
 	kv(lines, "Active time", ns.Duration(R.active) .. (R.warming and " (rates warming up)" or ""))
 	kv(lines, "Estimated net value", gold(R.net, true) .. "  " .. goldRate(R.netPerHour) .. (R.complete and "" or Money.Colorize("  incomplete", "risk")))
 	kv(lines, "  Actual wallet change", gold(R.wallet.change, true) .. (R.wallet.transfers ~= 0 and ("  (transfers " .. gold(R.wallet.transfers, true) .. " excluded)") or ""))
-	kv(lines, "  Estimated inventory change", gold(R.inventory, true) .. ("  (AH %s, vendor %s)"):format(gold(R.ahPart, true), gold(R.vendorPart, true)))
+	kv(lines, "  Estimated inventory change", gold(R.inventory, true) .. ("  (vendor %s, AH %s, DE %s)"):format(gold(R.vendorPart, true), gold(R.ahPart, true), gold(R.dePart, true)))
 	local sc = R.scenarios
 	if #sc.gear > 0 then
 		kv(lines, "Sell intact / DE gear", gold(sc.intact, true) .. "  vs  " .. Valuation.ProceedsText(sc.deMin, sc.deMax) .. (sc.incomplete and Money.Colorize("  incomplete", "risk") or ""))
@@ -180,9 +179,10 @@ function sections.overview(R)
 		end
 	end
 	span(lines, coverageText(R))
-	if s.locations and #s.locations > 1 then
-		local last = s.locations[#s.locations]
-		span(lines, ("Visited %d named locations; now %s / %s."):format(#s.locations, last.zone or "?", last.area or Session.UNKNOWN_AREA))
+	local first, last = s.locations and s.locations[1], s.locations and s.locations[#s.locations]
+	if first then
+		span(lines, ("Started in %s / %s%s."):format(first.zone or "unknown zone", first.area or Session.UNKNOWN_AREA,
+			#s.locations > 1 and ("; %d named locations visited, last %s / %s"):format(#s.locations, last.zone or "unknown zone", last.area or Session.UNKNOWN_AREA) or ""))
 	end
 	header(lines, "Rolling tally")
 	local cols = METRIC_COLS
@@ -213,18 +213,17 @@ function sections.items(R)
 			signed(row.net),
 			rate(row.gainedPerHour),
 			row.stackSize and rate(row.stacksPerHour) or Money.Colorize("unknown", "unknown"),
-			row.disposition or "?",
+			row.basis or "?",
 			row.ahUnit and gold(row.ahUnit) or Money.Colorize(row.ahReason or "?", "unknown"),
 			row.vendorUnit and gold(row.vendorUnit) or "?",
 			row.contribution and gold(row.contribution, true) or Money.Colorize(row.valueReason or "unpriced", "unknown"),
 			itemID = row.itemID,
 			row = row,
-			toggle = true,
 		}
 	end
-	span(lines, "Click a row to value that item at AH or Vendor (remembered for future runs). Hover for sources and uses.")
-	span(lines, ("Selected-route components: AH %s (%s), vendor %s (%s). Actual vendor cash received: %s."):format(gold(R.ahPart, true), goldRate(R.ahPerHour),
-		gold(R.vendorPart, true), goldRate(R.vendorPerHour), gold(R.wallet.inBy["vendor-sale"] or 0)))
+	span(lines, "Each pickup is valued at its best vendor, AH or (if the character knew Disenchant) disenchant return when picked up. Hover for sources and uses.")
+	span(lines, ("Selected-route components: vendor %s (%s), AH %s (%s), DE %s. Actual vendor cash received: %s."):format(gold(R.vendorPart, true), goldRate(R.vendorPerHour),
+		gold(R.ahPart, true), goldRate(R.ahPerHour), gold(R.dePart, true), gold(R.wallet.inBy["vendor-sale"] or 0)))
 	return { columns = ITEM_COLS, lines = lines }
 end
 
@@ -271,7 +270,7 @@ function sections.disenchant(R)
 		local name = inp and ((main().ItemInfo(inp.itemID, inp.link) or {}).link or inp.link or ("item:" .. inp.itemID)) or "unidentified input"
 		header(lines, ("Disenchant #%d: %s — %s"):format(t.tr.id, name, t.confidence))
 		if inp then
-			lines[#lines + 1] = { "  Input", inp.found and "found this run" or "opening stock", "intact value " .. gold(t.inputValue) }
+			lines[#lines + 1] = { "  Input", inp.found and "found this run" or "opening stock", "recorded value " .. gold(t.inputValue) }
 		end
 		for _, o in ipairs(t.outputs) do
 			local info = main().ItemInfo(o.itemID)
@@ -400,15 +399,15 @@ function sections.deaths(R)
 end
 
 ------------------------------------------------------------------------------
--- Zone / Area history: runs grouped by their originating pair
+-- Session history: every Start-to-Stop run, newest first
 ------------------------------------------------------------------------------
 
-local AREA_COLS = {
-	{ w = 104, title = "Started" }, { w = 100, title = "Zone" }, { w = 120, title = "Area" }, { w = 90, title = "Spot" },
-	{ w = 64, title = "Active" }, { w = 110, title = "Est. net" }, { w = 100, title = "Net/h" }, { w = 26, title = "" },
+local SESSION_COLS = {
+	{ w = 110, title = "Started" }, { w = 210, title = "Session" }, { w = 74, title = "Active" },
+	{ w = 120, title = "Est. net" }, { w = 120, title = "Net/h" }, { w = 80, title = "" },
 }
 
-local function areaLines()
+local function sessionLines()
 	local M = main()
 	local entries = {}
 	local cur = M.Current()
@@ -418,32 +417,25 @@ local function areaLines()
 	for i, h in ipairs(M.History()) do
 		entries[#entries + 1] = { session = h, index = i }
 	end
-	local lines = {}
-	local groups = Report.AreaGroups(entries, M.Summary)
-	if #groups == 0 then
-		span(lines, "No runs recorded yet.")
+	local lines = { { header = true, "Started", "Session", "Active", "Est. net", "Net/h", "" } }
+	local list = Report.Sessions(entries, M.Summary)
+	if #list == 0 then
+		span(lines, "No sessions recorded yet.")
 	end
-	for _, g in ipairs(groups) do
-		header(lines, ("%s / %s — %d run(s), %s active, est. net %s, %s%s"):format(g.zone or "unknown zone", g.area or Session.UNKNOWN_AREA, #g.runs,
-			ns.Duration(g.active), gold(g.net, true), goldRate(g.netPerHour), g.complete and "" or "  (incomplete)"))
-		lines[#lines + 1] = { header = true, "Started", "Zone", "Area", "Spot", "Active", "Est. net", "Net/h", "" }
-		for _, r in ipairs(g.runs) do
-			local s, sum = r.session, r.summary
-			lines[#lines + 1] = {
-				date and date("%Y-%m-%d %H:%M", s.startedAt) or tostring(s.startedAt),
-				s.zone or "?",
-				s:AreaName(),
-				s.spot or "",
-				ns.Duration(sum and sum.active or s.active),
-				sum and gold(sum.net, true) or "?",
-				sum and goldRate(sum.netPerHour) or "?",
-				r.index and "" or (s.state == "stopped" and "now" or "live"),
-				open = r.index or 0,
-			}
-		end
+	for _, r in ipairs(list) do
+		local s, sum = r.session, r.summary
+		lines[#lines + 1] = {
+			date and date("%Y-%m-%d %H:%M", s.startedAt) or tostring(s.startedAt),
+			s.spot or "",
+			ns.Duration(sum and sum.active or s.active),
+			sum and gold(sum.net, true) or "?",
+			sum and goldRate(sum.netPerHour) or "?",
+			r.index and ((sum and not sum.complete) and Money.Colorize("incomplete", "risk") or "") or (s.state == "stopped" and "latest" or s.state),
+			open = r.index or 0,
+		}
 	end
-	span(lines, "Grouped by the Zone and Area where each run started. Click a run to open its report.")
-	return { columns = AREA_COLS, lines = lines }
+	span(lines, "Each Start to Stop is one session, wherever it went. Click a session to open its report.")
+	return { columns = SESSION_COLS, lines = lines }
 end
 
 ------------------------------------------------------------------------------
@@ -491,7 +483,10 @@ local function tooltip(owner, row)
 	if row.vendorUnit then
 		GameTooltip:AddLine(("Vendor %s each, %s total"):format(gold(row.vendorUnit), gold(row.vendorTotal)), 0.8, 0.8, 0.8)
 	end
-	GameTooltip:AddLine(("Valued at %s%s"):format(row.disposition or "?", row.valueReason and (" — " .. row.valueReason) or ""), 0.8, 0.8, 0.8)
+	GameTooltip:AddLine(("Valued at %s%s"):format(row.basis or "?", row.valueReason and (" — " .. row.valueReason) or ""), 0.8, 0.8, 0.8)
+	if row.gap then
+		GameTooltip:AddLine(("Not evaluated: %s price missing; that route might be worth more"):format(row.gap), 0.8, 0.8, 0.8, true)
+	end
 	GameTooltip:Show()
 end
 
@@ -545,13 +540,8 @@ local function getRow(i)
 	r:SetScript("OnClick", function(self)
 		local d = self.data
 		if d and d.open then
-			UI.areas = false
+			UI.sessions = false
 			UI.viewIndex = d.open > 0 and d.open or nil
-			UI.Refresh()
-			return
-		end
-		if d and d.toggle and d.itemID and not UI.viewIndex and not UI.frozen then
-			main().ToggleDisposition(d.itemID)
 			UI.Refresh()
 		end
 	end)
@@ -769,7 +759,7 @@ local function create()
 	frame.older:SetPoint("LEFT", frame.panelButton, "RIGHT", 24, 0)
 	frame.live = button(frame, "Latest", 64, function()
 		UI.viewIndex = nil
-		UI.areas = false
+		UI.sessions = false
 		UI.Refresh()
 	end)
 	frame.live:SetPoint("LEFT", frame.older, "RIGHT", 4, 0)
@@ -779,17 +769,17 @@ local function create()
 		UI.Refresh()
 	end)
 	frame.newer:SetPoint("LEFT", frame.live, "RIGHT", 4, 0)
-	frame.areasButton = button(frame, "Areas", 64, function()
-		UI.ShowAreas(not UI.areas)
+	frame.sessionsButton = button(frame, "Sessions", 80, function()
+		UI.ShowSessions(not UI.sessions)
 	end)
-	frame.areasButton:SetPoint("LEFT", frame.newer, "RIGHT", 4, 0)
+	frame.sessionsButton:SetPoint("LEFT", frame.newer, "RIGHT", 4, 0)
 
 	-- Report sections: two rows of four.
 	frame.tabs = {}
 	for i, sec in ipairs(Report.SECTIONS) do
 		local b = button(frame, TAB_LABEL[sec.key] or sec.title, TAB_W, function()
 			db.ui.section = sec.key
-			UI.areas = false
+			UI.sessions = false
 			UI.Refresh()
 		end)
 		b:SetHeight(TAB_H)
@@ -850,7 +840,7 @@ function UI.Init(database)
 	ns.On("tick", function()
 		if frame:IsShown() then
 			local s = selected()
-			if dirty or (s and s.state == "recording" and not UI.areas) then
+			if dirty or (s and s.state == "recording" and not UI.sessions) then
 				UI.Refresh()
 			end
 		end
@@ -872,18 +862,19 @@ end
 -- It never changes which run records.
 function UI.OpenReport()
 	UI.viewIndex = nil
-	UI.areas = false
+	UI.sessions = false
 	UI.Show()
 end
 
-function UI.ShowAreas(on)
-	UI.areas = on and true or false
+-- The flat session history list.
+function UI.ShowSessions(on)
+	UI.sessions = on and true or false
 	UI.Refresh()
 end
 
 -- Viewing history never changes which run receives observations.
 function UI.ViewHistory(i)
-	UI.areas = false
+	UI.sessions = false
 	local n = #main().History()
 	if n == 0 then
 		UI.viewIndex = nil
@@ -897,13 +888,13 @@ local function headerLines(s, R)
 	local M = main()
 	local where = UI.viewIndex and Money.Colorize(("Viewing history %d of %d — new observations still go to the latest run"):format(UI.viewIndex, #M.History()), "risk") or ""
 	if not s then
-		frame.lines[1]:SetText("No run yet. Press Start (or /lph start <farm spot>) to begin recording.")
+		frame.lines[1]:SetText("No session yet. Press Start (or /lph start [name]) to begin recording.")
 		frame.lines[2]:SetText("")
-		frame.lines[3]:SetText("Recording starts off; nothing is tracked until you start.")
+		frame.lines[3]:SetText("Recording starts off; once started it follows you anywhere until you stop.")
 		frame.lines[4]:SetText(where)
 		return
 	end
-	frame.lines[1]:SetText(("%s  %s / %s%s  %s"):format(STATE_TEXT[s.state] or s.state, s.zone or "unknown zone", s:AreaName(), s.spot and (" [" .. s.spot .. "]") or "", ns.Duration(R.active)))
+	frame.lines[1]:SetText(("%s  %s  %s"):format(STATE_TEXT[s.state] or s.state, s:Label(), ns.Duration(R.active)))
 	frame.lines[2]:SetText(("Estimated net value %s   %s%s"):format(gold(R.net, true), goldRate(R.netPerHour), R.complete and "" or Money.Colorize("  (incomplete)", "risk")))
 	frame.lines[3]:SetText(("Wallet (actual) %s · inventory (est.) %s · deaths %d, dead %s"):format(gold(R.wallet.change, true), gold(R.inventory, true), R.deaths.count, ns.Duration(R.dead)))
 	frame.lines[4]:SetText(where ~= "" and where or coverageText(R))
@@ -926,7 +917,7 @@ function UI.Refresh()
 	frame.stop:SetEnabled(cur ~= nil and cur.state ~= "stopped")
 	local key = sectionKey()
 	for k, b in pairs(frame.tabs) do
-		if k == key and not UI.areas then
+		if k == key and not UI.sessions then
 			b:LockHighlight()
 		else
 			b:UnlockHighlight()
@@ -938,19 +929,18 @@ function UI.Refresh()
 			secTitle = sec.title
 		end
 	end
-	frame.title:SetText("LazyPharm — " .. (UI.areas and "Zone / Area history" or secTitle))
+	frame.title:SetText("LazyPharm — " .. (UI.sessions and "Sessions" or secTitle))
 	local R = s and M.Build(s)
 	if R then
 		R.frozen = s.state == "stopped"
 	end
-	UI.frozen = R and R.frozen
 	headerLines(s, R)
 	if not R then
 		paint({ columns = KV, lines = {} }, "none")
 		return
 	end
-	if UI.areas then
-		paint(areaLines(), "areas")
+	if UI.sessions then
+		paint(sessionLines(), "sessions")
 		return
 	end
 	paint(sections[key](R), key)

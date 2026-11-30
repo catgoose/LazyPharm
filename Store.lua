@@ -1,8 +1,9 @@
 local _, ns = ...
 
 -- Saved data: one account-wide LazyPharmDB.
---   settings      AH cut and price age limits
---   dispositions  [itemID] = "AH" | "Vendor" overrides, remembered across runs
+--   settings      AH cut and price age limit
+--   dispositions  [itemID] = "AH" | "Vendor": retired overrides, kept for runs
+--                 recorded before best-route valuation
 --   ui            report position and open section; panel = { shown, point }
 --   chars[key]    { current = session, history = { stopped sessions, newest first },
 --                   unreadable = { saved runs this build cannot load, kept as-is } }
@@ -37,6 +38,7 @@ local function normalizeSettings(s)
 	if type(s.maxAgeDays) ~= "number" or s.maxAgeDays < 0 then
 		s.maxAgeDays = Store.DEFAULT_SETTINGS.maxAgeDays
 	end
+	s.disenchant = nil -- retired checkbox; DE eligibility follows the character's spells
 	return s
 end
 

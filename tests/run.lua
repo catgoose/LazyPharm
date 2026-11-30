@@ -37,7 +37,11 @@ end
 
 -- Items used by the fixtures.
 local POTION, LEATHER, ORE, HERB, FISH, SHARD, SWORD, TRASH, CLOTH, BREAD, BOUND = 3385, 4304, 2772, 3818, 6362, M.LARGE_BRILLIANT, 15000, 5000, 4338, 4540, 9000
+local RING, STONE, GEM = 9100, 2836, 1705
 local INFO = {
+	[RING] = { name = "Blue Ring", quality = 3, stackSize = 1, sellPrice = 800, classID = 4, subclassID = 0, itemLevel = 50, equipLoc = "INVTYPE_FINGER" },
+	[STONE] = { name = "Coarse Stone", quality = 1, stackSize = 20, sellPrice = 15, classID = 7 },
+	[GEM] = { name = "Lesser Moonstone", quality = 2, stackSize = 20, sellPrice = 400, classID = 7 },
 	[POTION] = { name = "Mana Potion", quality = 1, stackSize = 5, sellPrice = 100, classID = 0 },
 	[LEATHER] = { name = "Thick Leather", quality = 1, stackSize = 20, sellPrice = 150, classID = 7 },
 	[ORE] = { name = "Iron Ore", quality = 1, stackSize = 20, sellPrice = 150, classID = 7 },
@@ -312,7 +316,8 @@ test("mining, herbalism, fishing and crafting keep separate sources", function()
 		total = total + g.total
 	end
 	eq(total, 10, "group subtotals equal receipts (no double counting)")
-	eq(#R.coverage.unpriced, 3, "absent prices leave nonzero rows unpriced (herbs net to zero)")
+	eq(#R.coverage.unpriced, 0, "vendor values price every row when AH quotes are absent")
+	eq(#R.coverage.gaps, 4, "and say an AH price might have been higher")
 	eq(R.byID[ORE].gained, 4, "quantities survive missing prices")
 end)
 
@@ -520,11 +525,12 @@ test("quote changes do not invent value from opening stock", function()
 	eq(R2.net, 0, "repricing opening stock adds nothing")
 end)
 
-test("AH and vendor destinations, overrides, and no silent vendor fallback", function()
+test("runs recorded before best-route valuation keep AH and vendor destinations and overrides", function()
 	eq(Report.DefaultDisposition(INFO[TRASH]), "Vendor", "trash defaults to vendor")
 	eq(Report.DefaultDisposition(INFO[LEATHER]), "AH", "materials default to AH")
 	eq(Report.DefaultDisposition(INFO[BOUND]), "Vendor", "bound vendor-sellable defaults to vendor")
 	local s, o = fresh()
+	s.valuation = nil -- as saved by an earlier build
 	loot(o, s, LEATHER, 10, "a")
 	loot(o, s, TRASH, 2, "b")
 	local R = Report.Build(s, env({}))
@@ -949,16 +955,15 @@ test("observations carry the named zone and area of the moment", function()
 	local u = Session.New({ zone = "Hyjal", area = "" }, 0, {}, 0)
 	eq(u.area, nil, "empty subzone is an unknown area")
 	eq(u:AreaName(), Session.UNKNOWN_AREA, "honest fallback")
-	eq(u:Label(), "Hyjal", "label falls back to zone")
+	eq(u:Label(), "Session " .. os.date("%Y-%m-%d %H:%M", 0), "unnamed session label is its start time, not a location")
 end)
 
-test("history groups runs by Zone and Area pairs", function()
+test("history lists every Start-to-Stop session separately, newest first", function()
 	local runs = {
 		{ "Hyjal", "Summit of Eternity", 3600, 10000 },
-		{ "Hyjal", "Summit of Eternity", 1800, 8000 },
-		{ "Hyjal", "Nordrassil", 3600, 1000 },
-		{ "Winterspring", "Summit of Eternity", 3600, 500 },
-		{ "Hyjal", nil, 600, 0 },
+		{ "Hyjal", "Summit of Eternity", 1800, 8000 }, -- same place, separate session
+		{ "Winterspring", nil, 3600, 500 },
+		{ nil, nil, 600, 0 },
 	}
 	local entries = {}
 	for i, r in ipairs(runs) do
@@ -969,23 +974,16 @@ test("history groups runs by Zone and Area pairs", function()
 		s.summary = Report.Summary(Report.Build(s, env({})))
 		entries[#entries + 1] = { session = s, index = i }
 	end
-	local groups = Report.AreaGroups(entries, function(s)
+	local list = Report.Sessions(entries, function(s)
 		return s.summary
 	end)
-	eq(#groups, 4, "four distinct Zone/Area pairs")
-	local byKey = {}
-	for _, g in ipairs(groups) do
-		byKey[(g.zone or "") .. "/" .. (g.area or "")] = g
-	end
-	local summit = byKey["Hyjal/Summit of Eternity"]
-	eq(#summit.runs, 2, "repeated Summit of Eternity runs grouped, spot label notwithstanding")
-	eq(summit.active, 5400, "group active time")
-	eq(summit.net, 18000, "group estimated net")
-	near(summit.netPerHour, 12000, "group net per hour")
-	eq(#byKey["Hyjal/Nordrassil"].runs, 1, "other Hyjal area separate")
-	eq(#byKey["Winterspring/Summit of Eternity"].runs, 1, "same-named area in another zone separate")
-	eq(#byKey["Hyjal/"].runs, 1, "unknown area is its own group")
-	eq(summit.runs[1].session.startedAt, 20000, "newest run first")
+	eq(#list, 4, "one entry per session; same-place sessions are not merged")
+	eq(list[1].session.startedAt, 40000, "newest first")
+	eq(list[4].session.startedAt, 10000, "oldest last")
+	eq(list[3].session.spot, "Ridge", "optional name kept")
+	eq(list[3].summary.net, 8000, "each session keeps its own total")
+	check(list[3].session.id ~= list[4].session.id, "distinct identities")
+	eq(list[1].index, 4, "history position kept for opening the report")
 end)
 
 test("saved schema 1 runs upgrade; unreadable runs are kept", function()
@@ -1267,6 +1265,204 @@ test("a merchant opened after a mail send leaves the mail label", function()
 	eq(s2.items[CLOTH].outBy.unclassified, 7, "mixed evidence stays unexplained")
 	local last = s2.events[#s2.events]
 	eq(last.conf, "ambiguous", "and says why")
+end)
+
+------------------------------------------------------------------------------
+-- 14. Best-route valuation and Start-to-Stop sessions
+------------------------------------------------------------------------------
+
+-- The live valuer (Main.AcquisitionValue) with test lookups: quotes and the
+-- character's Disenchant knowledge are read at each pickup.
+local function bestValuer(quotes, opts)
+	return function(id)
+		local e = env(quotes)
+		return Report.PickupValue(id, INFO[id], e.quote(id), e, opts.deOn)
+	end
+end
+
+test("best route: vendor, AH after the cut, DE expected value or range low end", function()
+	local B = ns.Valuation.Best
+	local function q(unit)
+		return { unit = unit, ageDays = 0 }
+	end
+	local b = B({ info = INFO[LEATHER], ah = q(100), feeBps = 500, maxAgeDays = 3 })
+	eq(b.route, "Vendor", "vendor 150 beats AH 95 after the cut")
+	eq(b.unit, 150, "vendor unit")
+	b = B({ info = INFO[LEATHER], ah = q(1000), feeBps = 500, maxAgeDays = 3 })
+	eq(b.route, "AH", "AH wins after the cut")
+	eq(b.unit, 950, "AH net of the cut")
+	b = B({ info = INFO[LEATHER], feeBps = 500, maxAgeDays = 3 })
+	eq(b.route, "Vendor", "missing AH quote: the known vendor value")
+	eq(b.gap, "AH", "and says the AH could not be evaluated")
+	b = B({ info = INFO[LEATHER], ah = q(1000), maxAgeDays = 3 })
+	eq(b.route .. "/" .. b.gap, "Vendor/AH", "unknown AH cut: the AH route is unavailable, not unreduced")
+	local sword = { info = INFO[SWORD], ah = q(6000), feeBps = 500, maxAgeDays = 3, deModel = true }
+	sword.de = { netExp = 8000, netMin = 1000, netMax = 12000, status = "fee-assumed" }
+	b = B(sword)
+	eq(b.route, "AH", "without Disenchant known, DE never participates")
+	sword.deOn = true
+	b = B(sword)
+	eq(b.route .. "/" .. b.unit .. "/" .. b.deBasis, "DE/8000/expected", "expected DE value wins for an enchanter")
+	eq(b.st, "ok", "assumed fee alone is not a stale quote")
+	sword.de = { netMin = 7000, netMax = 12000 }
+	b = B(sword)
+	eq(b.route .. "/" .. b.unit .. "/" .. b.deBasis, "DE/7000/range", "range-only DE uses its low end, never the best roll")
+	eq(b.why, "DE range low end", "and says so")
+	sword.de = { netMin = 1000, netMax = 3000 }
+	eq(B(sword).route, "AH", "a higher intact AH return still wins for an enchanter")
+	sword.de = nil
+	b = B(sword)
+	eq(b.route .. "/" .. b.gap, "AH/DE", "missing DE material prices: DE unavailable, not zero")
+	b = B({ info = INFO[HERB], ah = q(500), feeBps = 500, maxAgeDays = 3, deOn = true })
+	check(b.route == "AH" and b.gap == nil, "materials have no DE route and no DE gap")
+	local bound = { info = INFO[BOUND], ah = q(99999), feeBps = 500, maxAgeDays = 3, deModel = true, de = { netMin = 800, netMax = 900 } }
+	eq(B(bound).route, "Vendor", "bound gear cannot be sold intact on the AH")
+	bound.deOn = true
+	eq(B(bound).route, "DE", "bound gear can still be disenchanted")
+	b = B({ info = INFO[SHARD], feeBps = 500, maxAgeDays = 3 })
+	check(b.route == nil and b.unit == nil and b.why:find("no AH quote"), "no vendor value and no quote: unpriced, not zero")
+	b = B({ ah = q(1000), feeBps = 500, maxAgeDays = 3 })
+	eq(b.route, "AH", "a quote prices an item whose data is still loading")
+	b = B({ feeBps = 500, maxAgeDays = 3 })
+	check(b.route == nil and b.why:find("item data pending"), "nothing known: pending")
+end)
+
+test("pickups freeze their route and value; learning Disenchant applies to later pickups", function()
+	local quotes = { [LEATHER] = 1000, [SWORD] = 3000, [M.ILLUSION_DUST] = 4000, [M.GREATER_ETERNAL] = 8000, [M.LARGE_BRILLIANT] = 10000 }
+	local opts = { deOn = false }
+	local s, o = fresh()
+	o.valuer = bestValuer(quotes, opts)
+	loot(o, s, LEATHER, 2, "l", 1)
+	loot(o, s, SWORD, 1, "s1", 2)
+	opts.deOn = true
+	loot(o, s, SWORD, 1, "s2", 3)
+	local lots = s.items[SWORD].lots
+	check(lots[1].val.route == "AH" and lots[1].val.deOn == false, "pickup without Disenchant valued intact")
+	check(lots[2].val.route == "DE" and lots[2].val.deOn == true and lots[2].val.deBasis == "range", "pickup with Disenchant valued by DE range")
+	eq(lots[2].val.unit, Money.Net(4000, 500), "DE low end: one Illusion Dust after the cut")
+	local function value()
+		return Report.Build(s, env(quotes, { [LEATHER] = "Vendor", [SWORD] = "Vendor" }))
+	end
+	local R = value()
+	eq(R.byID[LEATHER].contribution, 2 * 950, "legacy Vendor override cannot force a lower route")
+	eq(R.byID[SWORD].contribution, Money.Net(3000, 500) + Money.Net(4000, 500), "each copy keeps its own route")
+	eq(R.byID[SWORD].basis, "Mixed", "mixed routes are labeled")
+	near(R.dePart, Money.Net(4000, 500), "DE component")
+	local before = R.net
+	quotes[LEATHER], quotes[SWORD], quotes[M.ILLUSION_DUST] = 1, 1, 1
+	opts.deOn = false
+	eq(value().net, before, "later scans and unlearning Disenchant do not reprice earlier pickups")
+	eq(Report.Build(s, env(quotes, nil, { feeBps = 3000 })).net, before, "nor does a later fee")
+	-- The chosen route travels with the raw receipt events.
+	local routed = 0
+	for _, e in ipairs(s.events) do
+		if e.k == "in" and e.id == SWORD then
+			routed = routed + 1
+			check(e.best and e.route and e.unit and e.deOn ~= nil, "receipt event carries the chosen route")
+		end
+	end
+	eq(routed, 2, "both sword receipts")
+end)
+
+test("DE-valued gear disenchanted or sold to a vendor is counted once", function()
+	local quotes = { [SWORD] = 3000, [M.ILLUSION_DUST] = 4000, [M.GREATER_ETERNAL] = 8000, [M.LARGE_BRILLIANT] = 10000 }
+	local opts = { deOn = true }
+	local s, o = fresh({}, 0)
+	o.valuer = bestValuer(quotes, opts)
+	lootWindow(o, { { itemID = SWORD, qty = 2, sourceGUID = "Creature-7" } }, 1)
+	loot(o, s, SWORD, 2, "g", 1)
+	o:LootClosed(2)
+	o:Reconcile(s, { [SWORD] = 2 }, 2)
+	opts.deOn = false -- actual DE materials count whatever the character knows
+	disenchant(o, s, SWORD, 10, { [SHARD] = 1 }, "d")
+	o:Reconcile(s, { [SWORD] = 1, [SHARD] = 1 }, 12)
+	settle(o, s, { [SHARD] = 1 }, 20, { merchant = true })
+	s:Money(2000, o:ClassifyMoney(2000, 20, { merchant = true }), 20)
+	eq(s.items[SHARD].inBy.disenchant, 1, "actual DE material counted without Disenchant valuation")
+	eq(s.items[SWORD].outBy["vendor-sale"], 1, "one sword sold")
+	local R = Report.Build(s, env(quotes))
+	near(R.net, 2000 + Money.Net(10000, 500), "net: vendor cash plus the actual shard; the swords' modeled value is gone")
+	eq(R.byID[SWORD].contribution, 0, "sword value replaced, not added")
+	local g = R.scenarios.gear[1]
+	eq(g.intact, 2 * Money.Net(3000, 500), "the comparison still values the swords intact")
+	near(R.scenarios.intact, R.net - (Money.Net(10000, 500) - Money.Net(4000, 500)) - (2000 - Money.Net(4000, 500)) + (2 * Money.Net(3000, 500) - 2 * Money.Net(4000, 500)),
+		"sell-intact what-if: both swords at their intact value")
+	checkReplay(s, "DE-valued gear")
+end)
+
+test("expected DE value of rare gear; old lots keep their recorded basis", function()
+	local quotes = { [RING] = 500, [M.LARGE_RADIANT] = 3000 }
+	local s, o = fresh()
+	o.valuer = bestValuer(quotes, { deOn = true })
+	loot(o, s, RING, 1, "r", 1)
+	local v = s.items[RING].lots[1].val
+	eq(v.route .. "/" .. v.deBasis, "DE/expected", "single-outcome DE has an expected value")
+	eq(v.unit, Money.Net(3000, 500), "one Large Radiant Shard after the cut")
+	-- A lot saved before best-route valuation stays on its AH basis.
+	s:In(RING, 1, "loot", { at = 2, val = { ah = 500, ahAge = 0, vend = 800, feeBps = 500 } })
+	local R = Report.Build(s, env(quotes))
+	near(R.byID[RING].contribution, Money.Net(3000, 500) + Money.Net(500, 500), "old lot not re-optimized")
+end)
+
+test("mining and herbalism session: per-item rates and one combined net per hour", function()
+	local quotes = { [ORE] = 600, [HERB] = 300, [GEM] = 2000 }
+	local s, o = fresh({ [POTION] = 2 }, 10000)
+	o.valuer = bestValuer(quotes, { deOn = false })
+	o:CastSucceeded("mining", 0)
+	lootWindow(o, { { itemID = ORE, qty = 4, sourceGUID = "GameObject-1" }, { itemID = STONE, qty = 2, sourceGUID = "GameObject-1" }, { itemID = GEM, qty = 1, sourceGUID = "GameObject-1" } }, 1)
+	loot(o, s, ORE, 4, "o", 1)
+	loot(o, s, STONE, 2, "st", 1)
+	loot(o, s, GEM, 1, "gm", 1)
+	o:LootClosed(2)
+	o:CastSucceeded("herbalism", 100)
+	lootWindow(o, { { itemID = HERB, qty = 3, sourceGUID = "GameObject-2" } }, 101)
+	loot(o, s, HERB, 3, "h", 101)
+	o:LootClosed(102)
+	s:Locate("Badlands", "Kargath", 200) -- travel does not split the session
+	o:Reconcile(s, { [POTION] = 2, [ORE] = 4, [STONE] = 2, [GEM] = 1, [HERB] = 3 }, 300)
+	o:ExpectOut(POTION, 1, "consumed", 301)
+	o:Reconcile(s, { [POTION] = 1, [ORE] = 4, [STONE] = 2, [GEM] = 1, [HERB] = 3 }, 301)
+	s:Money(-500, "repair", 400)
+	s:Fold(1800)
+	local R = Report.Build(s, env(quotes, nil, { now = 1800 }))
+	eq(R.active, 1800, "one active-time denominator across zones")
+	eq(R.byID[ORE].inBy.mining, 4, "ore mined")
+	eq(R.byID[STONE].inBy.mining, 2, "stone mined")
+	eq(R.byID[GEM].inBy.mining, 1, "gem mined")
+	eq(R.byID[HERB].inBy.herbalism, 3, "herbs gathered")
+	eq(R.byID[ORE].gainedPerHour, 8, "ore per hour")
+	eq(R.byID[HERB].gainedPerHour, 6, "herbs per hour")
+	local inv = 4 * 570 + 2 * 15 + 1 * 1900 + 3 * 285 - 100 -- potion: opening stock at its vendor value
+	near(R.inventory, inv, "each item at its best known return; the potion used once")
+	near(R.net, inv - 500, "repair counted once in the same total")
+	near(R.netPerHour, (inv - 500) * 2, "combined net per hour")
+	eq(R.byID[STONE].basis, "Vendor", "stone without a quote at its vendor value")
+	check(R.complete, "every flow priced")
+	eq(s.where.zone, "Badlands", "location is metadata")
+	check(s.id and s:Label():find("^Camp"), "the session keeps its own identity")
+end)
+
+test("items whose data is still loading: zero net builds, nonzero net stays unpriced", function()
+	local GHOST, PARCEL, LOST = 77001, 77002, 77003 -- no INFO entry: item data pending
+	local s, o = fresh({ [PARCEL] = 3 })
+	loot(o, s, GHOST, 2, "g", 1)
+	o:Reconcile(s, { [GHOST] = 2, [PARCEL] = 3 }, 1)
+	o:ExpectOut(GHOST, 2, "consumed", 2)
+	o:Reconcile(s, { [GHOST] = 0, [PARCEL] = 3 }, 2)
+	settle(o, s, { [GHOST] = 0, [PARCEL] = 0 }, 3, { mail = true })
+	loot(o, s, LOST, 1, "l", 10)
+	local ok, R = pcall(Report.Build, s, env({}))
+	check(ok, "report builds: " .. tostring(not ok and R or ""))
+	if ok then
+		eq(s.items[GHOST].outBy.consumed, 2, "precondition: acquired and used")
+		eq(s.items[PARCEL].outBy.mail, 3, "precondition: transfer only")
+		eq(R.byID[GHOST].contribution, 0, "acquired and used nets to zero")
+		eq(R.byID[PARCEL].contribution, 0, "transfer-only nets to zero")
+		eq(R.byID[GHOST].valueStatus, "pending", "still marked pending")
+		check(R.byID[LOST].contribution == nil and not R.complete, "unknown price stays unpriced")
+		eq(R.coverage.pending, 1, "one pending row counted")
+		eq(R.vendorPart + R.ahPart + R.dePart, 0, "no route value invented")
+	end
 end)
 
 print(("%d passed, %d failed"):format(passed, failed))
