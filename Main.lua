@@ -226,7 +226,7 @@ function Main.Start(spot)
 	obs:Reset()
 	lastMoney = GetMoney()
 	changed()
-	return true, ("Recording %s. Travel freely; it records until you stop."):format(s:Label())
+	return true, ("Recording %s."):format(s:Label())
 end
 
 function Main.Pause(reason)
