@@ -238,6 +238,35 @@ Pushing the tag creates a GitHub release with the verified ZIP attached.
 Publishing a release through GitHub's website also builds and attaches the ZIP.
 The tag must match the TOC version; tags like `v0.2.0-beta.1` create prereleases.
 
+### Automatic CurseForge uploads
+
+The release workflow can upload the same **LazyPharm.zip** to CurseForge after
+the GitHub release succeeds. Configure these in the **public LazyPharm repo**
+under **Settings → Secrets and variables → Actions**:
+
+- Secret `CURSEFORGE_API_TOKEN`: a publishing token from your CurseForge account.
+- Variable `CURSEFORGE_PROJECT_ID`: the numeric ID of the LazyPharm project.
+- Variable `CURSEFORGE_GAME_VERSION_IDS`: CurseForge's numeric game version IDs,
+  comma-separated without spaces. Use the Forever versions supported by the
+  addon; these are CurseForge IDs, not the TOC's Interface number.
+
+The CurseForge job stays disabled until a project ID is configured. Once it is
+configured, missing credentials or game version IDs fail the upload visibly.
+Ordinary pushes, pull requests and manual build-only runs do not upload files.
+Versioned releases upload automatically; CurseForge may process or review them
+before they become publicly downloadable.
+
+For an existing GitHub release, run **Package and release** on `main` and fill
+**Upload an existing GitHub release to CurseForge instead**, for example
+`v0.1.3`. This uploads that release's ZIP and skips building/publishing another
+GitHub release. The publishing checkbox is ignored in this mode. Use this only
+for a release not already uploaded to CurseForge. If an upload times out, check
+the CurseForge dashboard before retrying, since it may have been accepted.
+
+Uploads use the GitHub release notes as the changelog, verify the published
+asset's SHA-256 digest, and classify alpha/beta tags accordingly. API tokens
+belong in GitHub secrets, never the repository or addon package.
+
 The addon source is synchronized from `LazyPharm/` in the maintainer's
 LazyAddons repository. Keep this workflow under that source folder too, so the
 sync preserves it. Version tags are created in **catgoose/LazyPharm** after its
