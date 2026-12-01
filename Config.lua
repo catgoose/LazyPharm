@@ -1,7 +1,7 @@
 local _, ns = ...
 
 -- The settings window: price assumptions (a draft applied together with
--- Apply prices), immediate panel and pin actions, and read-only status. It
+-- Apply prices), immediate panel actions, and read-only status. It
 -- never starts, pauses or stops a run and never reprices recorded pickups.
 local Config = {}
 ns.Config = Config
@@ -12,7 +12,7 @@ local frame
 -- The price draft: text last shown from saved settings, boxes filled by
 -- Pricing defaults, and the fee source those defaults restore.
 local shown, pending, draftSource = {}, {}, nil
-local WIDTH, HEIGHT = 400, 536
+local WIDTH, HEIGHT = 400, 448
 local PAD = 16
 local INNER = WIDTH - 2 * PAD
 local FIELD_X = 196 -- numeric inputs, their errors and the fee source
@@ -150,6 +150,15 @@ end
 -- Window
 ------------------------------------------------------------------------------
 
+-- A visible farming view (panel or report) switches to the chosen panel view;
+-- with none visible only the saved choice changes.
+local function chooseView(mode)
+	ns.Panel.SetMode(mode)
+	if ns.UI.IsShown() then
+		ns.Panel.Show()
+	end
+end
+
 local PRICE_HELP = "Changes apply to future pickups only; recorded pickup values and stopped reports keep theirs. A quote older than the day limit is marked stale; LazyPharm never scans the AH."
 
 local function create()
@@ -199,16 +208,16 @@ local function create()
 	frame.defaults = button("Pricing defaults", PAD + 114, -174, 128, priceDefaults, "Fill in 5% (assumed) and 3 days; Apply prices saves them")
 	frame.priceStatus = label("GameFontHighlightSmall", PAD, -200, INNER)
 
-	-- Panel and pins: each button acts at once.
+	-- Panel: each button acts at once.
 	frame.panelHeader = label("GameFontNormal", PAD, -222, INNER)
-	frame.panelHeader:SetText("Panel and pins (apply immediately)")
+	frame.panelHeader:SetText("Panel (applies immediately)")
 	frame.viewLabel = label("GameFontHighlight", PAD, -246, 100)
 	frame.viewLabel:SetText("Panel view")
 	frame.mini = button("Mini", 120, -242, 80, function()
-		ns.Panel.SetMode("mini")
+		chooseView("mini")
 	end, "Net per hour, total, time and state; the rest on hover")
-	frame.standard = button("Standard", 204, -242, 90, function()
-		ns.Panel.SetMode("standard")
+	frame.standard = button("Normal", 204, -242, 90, function()
+		chooseView("standard")
 	end, "Items, price coverage and session buttons")
 	frame.showPanel = button("Show panel", PAD, -270, 100, function()
 		ns.Panel.Show()
@@ -222,29 +231,14 @@ local function create()
 	frame.resetReport = button("Reset report position", PAD + 164, -296, 164, function()
 		ns.UI.ResetPosition()
 	end)
-	frame.pinsLabel = label("GameFontNormalSmall", PAD, -326, INNER)
-	frame.pinsLabel:SetText("Pinned items (this character)")
-	frame.pins = {}
-	for i = 1, ns.Store.MAX_PINS do
-		local y = -342 - (i - 1) * 22
-		local row = { name = label("GameFontHighlightSmall", PAD, y - 5, INNER - 78) }
-		row.remove = button("Remove", WIDTH - PAD - 74, y, 74, function()
-			if row.itemID then
-				main().Unpin(row.itemID)
-				ns.Panel.Refresh()
-				ns.UI.Refresh()
-			end
-		end)
-		frame.pins[i] = row
-	end
 
 	-- Read-only status.
-	frame.statusHeader = label("GameFontNormal", PAD, -414, INNER)
+	frame.statusHeader = label("GameFontNormal", PAD, -326, INNER)
 	frame.statusHeader:SetText("Status")
-	frame.auctionator = label("GameFontHighlightSmall", PAD, -432, INNER, 2)
-	frame.disenchant = label("GameFontHighlightSmall", PAD, -458, INNER, 2)
-	frame.scope = label("GameFontDisableSmall", PAD, -484, INNER)
-	frame.scope:SetText("Prices and panel layout: account-wide. Pins: this character.")
+	frame.auctionator = label("GameFontHighlightSmall", PAD, -344, INNER, 2)
+	frame.disenchant = label("GameFontHighlightSmall", PAD, -370, INNER, 2)
+	frame.scope = label("GameFontDisableSmall", PAD, -396, INNER)
+	frame.scope:SetText("Prices and panel layout: account-wide. Runs: this character.")
 
 	frame.closeButton = button("Close", WIDTH - PAD - 80, -(HEIGHT - 34), 80, function()
 		frame:Hide()
@@ -253,25 +247,7 @@ local function create()
 	frame:Hide()
 end
 
-local function showPins()
-	local M = main()
-	local pins = M.Pins()
-	for i, row in ipairs(frame.pins) do
-		local id = pins[i]
-		if id then
-			local info = M.ItemInfo(id)
-			row.name:SetText(info and info.name or ("Item " .. id .. " (name not loaded)"))
-			row.itemID = id
-			row.remove:Show()
-		else
-			row.name:SetText(i == 1 and Money.Colorize("None. Click a panel or report item to pin it.", "unknown") or "")
-			row.itemID = nil
-			row.remove:Hide()
-		end
-	end
-end
-
--- Status, pins and the view selector; price boxes only where untouched.
+-- Status and the view selector; price boxes only where untouched.
 function Config.Refresh()
 	if not frame or not frame:IsShown() then
 		return
@@ -290,7 +266,6 @@ function Config.Refresh()
 	local visible = ns.Panel.IsShown()
 	frame.showPanel:SetEnabled(not visible)
 	frame.hidePanel:SetEnabled(visible)
-	showPins()
 	frame.auctionator:SetText(ns.Prices.Available()
 		and "Auctionator: available. AH values use its last scan; some items may still have no usable quote."
 		or "Auctionator: not found. Recording and vendor estimates still work; AH values are unavailable.")

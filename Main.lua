@@ -275,33 +275,6 @@ function Main.Stop()
 	return true, "Stopped. The final report is frozen; /lph start begins a new run."
 end
 
--- Pinned item IDs of this character, in pin order (shown first on the panel).
-function Main.Pins()
-	return char and char.pins or {}
-end
-
-function Main.TogglePin(id)
-	if not char or not id then
-		return false, "Saved data unavailable."
-	end
-	local r = Store.TogglePin(char, id)
-	changed()
-	if r == "full" then
-		return false, ("%d items are pinned already; click one to unpin it first."):format(Store.MAX_PINS)
-	end
-	return true
-end
-
--- Removes a pin; unlike TogglePin it never pins an item that is not pinned.
-function Main.Unpin(id)
-	if not char then
-		return false, "Saved data unavailable."
-	end
-	Store.Unpin(char, id)
-	changed()
-	return true
-end
-
 -- Applies a price edit only if every field is valid (see Store.ProposePrices).
 -- Returns true and the new settings, or false and per-field messages
 -- ({ data = message } when settings cannot be changed at all).
@@ -898,11 +871,11 @@ end
 ------------------------------------------------------------------------------
 
 local HELP = {
-	"/lph - show the session panel in its saved Mini or Standard view; its Full report button opens the report (closing either never stops recording)",
-	"/lph config (or /lph settings) - price assumptions, panel view and position, pins; also the gear on the panel and Settings in the report",
+	"/lph - show the session panel in its saved Mini or Normal view; + and - in a window's header step through Mini, Normal and Report (closing any never stops recording)",
+	"/lph config (or /lph settings) - price assumptions, panel view and position; also the gear in each window's header",
 	"/lph start [name] | pause | resume | stop - one session from Start to Stop, wherever you go",
 	"/lph name <name> - name the current session",
-	"Click an item on the panel or in the Items report to pin it to the panel (up to 3); click Prices to list items with price issues",
+	"Click Prices on the panel to list items with price issues",
 	"/lph note <text>, /lph gank <text> - add an incident note",
 	"/lph fee <percent> - AH cut used for future pickups (default 5%, assumed); recorded pickups keep their values",
 	"/lph age <days> - Auctionator quotes older than this are stale (no AH scan is made)",

@@ -1,11 +1,12 @@
 local _, ns = ...
 
--- The small session panel: recording state, the estimated net per hour and
--- total, the last 10 minutes' net per hour, a price coverage badge, pinned and
--- most valuable acquired items of the current session, Start/Pause/Resume, Stop
--- and a button for the full report. It reads the same Report model as the report.
--- Its Mini view shows only state, time, net per hour and total on the same
--- frame (the rest on hover); clicking it expands to the Standard view.
+-- The session panel: the Mini and Normal steps of the Mini / Normal / Report
+-- ladder on one frame. Normal shows the recording state, the estimated net per
+-- hour and total, the last 10 minutes' net per hour, a price coverage badge,
+-- the most valuable acquired items of the current session, Start/Pause/Resume
+-- and Stop. Mini shows only state, time, net per hour and total (the rest on
+-- hover). It reads the same Report model as the report. Header + and - move one
+-- step along the ladder; only one farming view is shown at a time.
 local Panel = {}
 ns.Panel = Panel
 
@@ -15,46 +16,12 @@ local frame, db
 local dirty = true
 local WIDTH, HEIGHT = 300, 202
 local MINI_W, MINI_H = 232, 72
-local HEADER_BUTTON = 20 -- settings and expand buttons; the close button is 24
+local HEADER_BUTTON = 20 -- collapse, expand and settings buttons; the close button is 24
 local ITEM_LINES = 3
 local LIST_Y = -86 -- list header and price badge; item lines follow
 
 local function main()
 	return ns.Main
-end
-
-------------------------------------------------------------------------------
--- Acquired items: pins first, then by gross value acquired
-------------------------------------------------------------------------------
-
--- The panel's item list for report R: the pinned item IDs in pin order (an
--- item not acquired this session shows zero), then Report.Acquired without
--- duplicates. info(id) -> item info or nil names pinned items not in R.
-function Panel.Items(R, pins, info)
-	local ranked = Report.Acquired(R)
-	local byID = {}
-	for _, e in ipairs(ranked) do
-		byID[e.itemID] = e
-	end
-	local out, pinned = {}, {}
-	for _, id in ipairs(pins or {}) do
-		local e = byID[id]
-		if not e then
-			local row = R.byID and R.byID[id]
-			local i = (row and row.info) or (info and info(id))
-			e = { itemID = id, name = (i and i.name) or (row and row.name) or ("item:" .. id), qty = 0, unknown = 0,
-				perHour = R.active > 0 and 0 or nil, row = row }
-		end
-		e.pinned = true
-		pinned[id] = true
-		out[#out + 1] = e
-	end
-	for _, e in ipairs(ranked) do
-		if not pinned[e.itemID] then
-			out[#out + 1] = e
-		end
-	end
-	return out
 end
 
 ------------------------------------------------------------------------------
@@ -157,7 +124,7 @@ end
 local function createMini()
 	local mini = CreateFrame("Frame", nil, frame)
 	mini:SetAllPoints(frame)
-	-- The metric body expands to Standard; it sits below the drag header.
+	-- The metric body expands to Normal; it sits below the drag header.
 	local body = CreateFrame("Button", nil, mini)
 	body:SetPoint("TOPLEFT", frame, "TOPLEFT", 8, -24)
 	body:SetSize(MINI_W - 16, MINI_H - 28)
@@ -168,24 +135,26 @@ local function createMini()
 		Panel.SetMode("standard")
 	end)
 	mini.body = body
-	mini.expand = iconButton(mini, "Interface\\Buttons\\UI-PlusButton-Up", { "Expand", "Switch to the standard panel with items and session buttons" }, function()
-		Panel.SetMode("standard")
-	end)
-	mini.expand:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -2 - 24 - HEADER_BUTTON, -4)
 	frame.mini = mini
 end
 
+local EXPAND_TIP = {
+	mini = { "Expand to Normal", "Items, price coverage and session buttons" },
+	standard = { "Expand to Report", "The report of the current run" },
+}
+
 -- Shows the saved view; the anchor, visibility and run are left as they are.
+-- Header, left to right: state and time (the drag region), then -, +, the
+-- settings gear and X. Mini has no -.
 local function layout()
 	local mini = Panel.Mode() == "mini"
 	frame:SetSize(mini and MINI_W or WIDTH, mini and MINI_H or HEIGHT)
 	frame.std:SetShown(not mini)
 	frame.mini:SetShown(mini)
-	local left = mini and 8 or 90
-	local right = 2 + 24 + HEADER_BUTTON * (mini and 2 or 1) + 4
-	frame.state:ClearAllPoints()
-	frame.state:SetPoint("TOPLEFT", frame, "TOPLEFT", left, -9)
-	frame.state:SetWidth((mini and MINI_W or WIDTH) - left - right)
+	frame.collapse:SetShown(not mini)
+	frame.expand.tip = EXPAND_TIP[Panel.Mode()]
+	local right = 2 + 24 + HEADER_BUTTON * (mini and 2 or 3) + 4
+	frame.state:SetWidth((mini and MINI_W or WIDTH) - 8 - right)
 	frame.handle:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -right, 0)
 end
 
@@ -224,14 +193,12 @@ local function create()
 	end)
 	frame.handle = handle
 
-	-- Standard view widgets; anchored to the frame, shown and hidden together.
+	-- Normal view widgets; anchored to the frame, shown and hidden together.
 	local std = CreateFrame("Frame", nil, frame)
 	std:SetAllPoints(frame)
 	frame.std = std
 
-	frame.title = text(std, "GameFontNormal", 10, -8, 80)
-	frame.title:SetText("LazyPharm")
-	frame.state = text(frame, "GameFontHighlightSmall", 90, -9, WIDTH - 90 - 54)
+	frame.state = text(frame, "GameFontHighlightSmall", 8, -9, WIDTH - 8) -- width set by layout()
 
 	frame.close = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
 	frame.close:SetSize(24, 24)
@@ -241,10 +208,23 @@ local function create()
 	end)
 	frame.close.tip = { "Hide panel", "Recording continues; /lph shows it again" }
 	hover(frame.close)
-	frame.settings = iconButton(frame, "Interface\\Icons\\INV_Misc_Gear_01", { "Settings", "Prices, panel view and position, pins" }, function()
+	frame.settings = iconButton(frame, "Interface\\Icons\\INV_Misc_Gear_01", { "Settings", "Prices, panel view and position" }, function()
 		ns.Config.Show()
 	end)
 	frame.settings:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -2 - 24, -4)
+	-- One step along Mini / Normal / Report; the hover names the destination.
+	frame.expand = iconButton(frame, "Interface\\Buttons\\UI-PlusButton-Up", nil, function()
+		if Panel.Mode() == "mini" then
+			Panel.SetMode("standard")
+		else
+			ns.UI.OpenReport()
+		end
+	end)
+	frame.expand:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -2 - 24 - HEADER_BUTTON, -4)
+	frame.collapse = iconButton(frame, "Interface\\Buttons\\UI-MinusButton-Up", { "Collapse to Mini", "Net per hour, total, time and state" }, function()
+		Panel.SetMode("mini")
+	end)
+	frame.collapse:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -2 - 24 - HEADER_BUTTON * 2, -4)
 
 	-- Headline: estimated net per hour, the report's figure.
 	local head = CreateFrame("Frame", nil, std)
@@ -281,7 +261,7 @@ local function create()
 
 	frame.items = {}
 	for i = 1, ITEM_LINES do
-		local m = CreateFrame("Button", nil, std)
+		local m = CreateFrame("Frame", nil, std)
 		m:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, LIST_Y - 16 - (i - 1) * 17)
 		m:SetSize(WIDTH - 20, 16)
 		m.icon = m:CreateTexture(nil, "ARTWORK")
@@ -290,14 +270,6 @@ local function create()
 		m.name = text(m, "GameFontHighlight", 18, -2, WIDTH - 20 - 18 - 70)
 		m.rate = text(m, "GameFontHighlight", WIDTH - 20 - 70, -2, 70, "RIGHT")
 		hover(m)
-		-- Clicking an item pins or unpins it.
-		m:SetScript("OnClick", function(self)
-			if self.itemID then
-				act(function()
-					return main().TogglePin(self.itemID)
-				end)
-			end
-		end)
 		frame.items[i] = m
 	end
 	local more = CreateFrame("Frame", nil, std)
@@ -308,7 +280,8 @@ local function create()
 	frame.more = more
 
 	-- One primary control: Start a run, Pause it while recording, Resume it.
-	frame.start = button(std, "Start", 76, function()
+	local half = (WIDTH - 16 - 4) / 2
+	frame.start = button(std, "Start", half, function()
 		local M = main()
 		local cur = M.Current()
 		local before = #M.History()
@@ -324,16 +297,10 @@ local function create()
 		end
 	end)
 	frame.start:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 8, 8)
-	frame.stop = button(std, "Stop", 64, function()
+	frame.stop = button(std, "Stop", half, function()
 		act(main().Stop)
 	end)
 	frame.stop:SetPoint("LEFT", frame.start, "RIGHT", 4, 0)
-	frame.popout = button(std, "Full report", 100, function()
-		ns.UI.OpenReport()
-	end)
-	frame.popout:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -8, 8)
-	frame.popout.tip = { "Open full report" }
-	hover(frame.popout)
 
 	createMini()
 	layout()
@@ -345,57 +312,50 @@ end
 ------------------------------------------------------------------------------
 
 local function itemTip(e)
-	local tip = { e.name }
-	if e.qty == 0 then
-		tip[#tip + 1] = "Pinned; none acquired this session"
-	else
-		tip[#tip + 1] = ("Acquired %d (%s/h)"):format(e.qty, F.rate(e.perHour))
-		if e.stacksPerHour then
-			tip[#tip + 1] = ("%s stacks/h (stack of %d)"):format(F.rate(e.stacksPerHour), e.stackSize)
-		end
-		if e.value == nil then
-			tip[#tip + 1] = "Value acquired: unknown (no price at pickup)"
-		else
-			tip[#tip + 1] = ("Value acquired %s (%s)%s"):format(F.gold(e.value), F.goldRate(e.valuePerHour),
-				e.unknown > 0 and (", partial: %d unit(s) unpriced"):format(e.unknown) or "")
-		end
-		local parts = {}
-		for _, src in ipairs(ns.SortedKeys(e.row.inBy)) do
-			if Report.ACQUIRED[src] and e.row.inBy[src] > 0 then
-				parts[#parts + 1] = ("%s %d"):format(Report.SOURCE_LABEL[src] or src, e.row.inBy[src])
-			end
-		end
-		tip[#tip + 1] = "From " .. table.concat(parts, ", ")
+	local tip = { e.name, ("Acquired %d (%s/h)"):format(e.qty, F.rate(e.perHour)) }
+	if e.stacksPerHour then
+		tip[#tip + 1] = ("%s stacks/h (stack of %d)"):format(F.rate(e.stacksPerHour), e.stackSize)
 	end
-	tip[#tip + 1] = Money.Colorize(e.pinned and "Click to unpin" or "Click to pin to the top of this list", "unknown")
+	if e.value == nil then
+		tip[#tip + 1] = "Value acquired: unknown (no price at pickup)"
+	else
+		tip[#tip + 1] = ("Value acquired %s (%s)%s"):format(F.gold(e.value), F.goldRate(e.valuePerHour),
+			e.unknown > 0 and (", partial: %d unit(s) unpriced"):format(e.unknown) or "")
+	end
+	local parts = {}
+	for _, src in ipairs(ns.SortedKeys(e.row.inBy)) do
+		if Report.ACQUIRED[src] and e.row.inBy[src] > 0 then
+			parts[#parts + 1] = ("%s %d"):format(Report.SOURCE_LABEL[src] or src, e.row.inBy[src])
+		end
+	end
+	tip[#tip + 1] = "From " .. table.concat(parts, ", ")
 	return tip
 end
 
 local function showItems(R)
-	local list = R and Panel.Items(R, main().Pins(), main().ItemInfo) or {}
+	local list = R and Report.Acquired(R) or {}
 	for i, m in ipairs(frame.items) do
 		local e = list[i]
 		if e then
 			local tex = icon(e.itemID)
 			m.icon:SetTexture(tex)
 			m.icon:SetShown(tex ~= nil)
-			m.name:SetText((e.pinned and (ns.UI.PIN .. " ") or "") .. e.name)
+			m.name:SetText(e.name)
 			local r = e.perHour and (F.rate(e.perHour) .. "/h") or "--"
-			if e.qty > 0 and e.unknown > 0 then
+			if e.unknown > 0 then
 				r = r .. Money.Colorize("*", "risk") -- value partly or wholly unknown
 			end
 			m.rate:SetText(r)
 			m.tip = itemTip(e)
-			m.itemID = e.itemID
 			m:Show()
 		elseif i == 1 and R then
 			m.icon:Hide()
 			m.name:SetText(Money.Colorize("No items yet", "unknown"))
 			m.rate:SetText("")
-			m.tip, m.itemID = nil, nil
+			m.tip = nil
 			m:Show()
 		else
-			m.tip, m.itemID = nil, nil
+			m.tip = nil
 			m:Hide()
 		end
 	end
@@ -406,7 +366,6 @@ local function showItems(R)
 		for i = ITEM_LINES + 1, #list do
 			tip[#tip + 1] = ("%s %s/h"):format(list[i].name, F.rate(list[i].perHour))
 		end
-		tip[#tip + 1] = Money.Colorize("Pin one from the full report's Items list to show it here", "unknown")
 		frame.more.tip = tip
 		frame.more:Show()
 	else
@@ -486,7 +445,7 @@ local function showMini(R)
 		b.value:SetFontObject("GameFontHighlightLarge")
 		b.value:SetText(Money.Colorize("No session", "unknown"))
 		b.sub:SetText("Click to expand, then press Start")
-		b.tip = { "No session yet", Money.Colorize("Click to expand the panel", "unknown") }
+		b.tip = { "No session yet", Money.Colorize("Click to expand to Normal", "unknown") }
 		return
 	end
 	local rate = F.goldRate(R.netPerHour) .. (R.complete and "" or Money.Colorize("*", "risk"))
@@ -505,17 +464,17 @@ local function showMini(R)
 		"Last 10m " .. recent,
 		F.coverage(R),
 	}
-	local list = Panel.Items(R, main().Pins(), main().ItemInfo)
+	local list = Report.Acquired(R)
 	for i = 1, math.min(#list, ITEM_LINES) do
 		local e = list[i]
-		tip[#tip + 1] = ("%s%s: %d (%s/h)"):format(e.pinned and (ns.UI.PIN .. " ") or "", e.name, e.qty, e.perHour and F.rate(e.perHour) or "--")
+		tip[#tip + 1] = ("%s: %d (%s/h)"):format(e.name, e.qty, e.perHour and F.rate(e.perHour) or "--")
 	end
 	if #list > ITEM_LINES then
 		tip[#tip + 1] = ("+%d more"):format(#list - ITEM_LINES)
 	elseif #list == 0 then
 		tip[#tip + 1] = "No items yet"
 	end
-	tip[#tip + 1] = Money.Colorize("Click to expand", "unknown")
+	tip[#tip + 1] = Money.Colorize("Click to expand to Normal", "unknown")
 	b.tip = tip
 end
 
@@ -555,24 +514,26 @@ function Panel.Refresh()
 	end
 	frame.sub:SetText(("Total %s%s"):format(F.gold(R.net, true), #notes > 0 and ("  " .. table.concat(notes, ", ")) or ""))
 	frame.head.tip = {
-		"Estimated net value per active hour and in total this session: cash gained or spent plus items at their best vendor, AH or (for an enchanter) disenchant value, minus items used. An estimate, not completed sales; same figures as the full report.",
+		"Estimated net value per active hour and in total this session: cash gained or spent plus items at their best vendor, AH or (for an enchanter) disenchant value, minus items used. An estimate, not completed sales; same figures as the report.",
 		F.coverage(R),
 	}
 	showItems(R)
 end
 
--- Showing again only refreshes; it never starts, stops or resets a run.
+-- Shows the panel in its saved view in place of the report. Showing again only
+-- refreshes; it never starts, stops or resets a run.
 function Panel.Show()
 	if not frame then
 		return
 	end
+	ns.UI.Hide()
 	db.ui.panel.shown = true
 	frame:Show()
 	Panel.Refresh()
 	ns.Fire("panel")
 end
 
--- Switches between the Mini and Standard views of the same panel. It never
+-- Switches between the Mini and Normal views of the same panel. It never
 -- changes the run, its time or the panel's visibility and saved anchor.
 function Panel.SetMode(mode)
 	if not db or (mode ~= "mini" and mode ~= "standard") then
@@ -600,7 +561,8 @@ function Panel.IsShown()
 	return frame ~= nil and frame:IsShown()
 end
 
-function Panel.Hide()
+-- quiet: a move to another farming view, so no recording-continues note.
+function Panel.Hide(quiet)
 	if not frame then
 		return
 	end
@@ -608,7 +570,7 @@ function Panel.Hide()
 	frame:Hide()
 	ns.Fire("panel")
 	local s = main().Current()
-	if s and s.state == "recording" then
+	if not quiet and s and s.state == "recording" then
 		ns.Print("Panel hidden; still recording. /lph shows it again.")
 	end
 end

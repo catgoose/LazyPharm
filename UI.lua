@@ -1,14 +1,16 @@
 local _, ns = ...
 
--- The LazyPharm window: live recording state, the estimated net headline and a
--- sectioned gain/loss report built from one Report model. Closing the window
--- only hides it; recording continues.
+-- The LazyPharm report, the largest step of the Mini / Normal / Report ladder:
+-- live recording state, the estimated net headline and a sectioned gain/loss
+-- report built from one Report model. Closing the window only hides it;
+-- recording continues.
 local UI = {}
 ns.UI = UI
 
 local Money, Report, Valuation, Session = ns.Money, ns.Report, ns.Valuation, ns.Session
 
 local frame, db
+local quietHide = false -- set only while a view change hides the report
 local ROW_HEIGHT = 16
 local MAX_ROWS = 400
 local rows = {}
@@ -211,10 +213,6 @@ local ITEM_COLS = {
 	{ w = 110, title = "AH unit" }, { w = 110, title = "Vendor unit" }, { w = 120, title = "Contribution" },
 }
 
--- Marks an item pinned to the small panel.
-local PIN = "|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_1:12:12:0:0|t"
-UI.PIN = PIN
-
 -- Why an item is listed among price issues: the problem, the chosen route and
 -- value if there is one, quote age and the routes that could not be priced.
 local function issueText(R, row)
@@ -244,10 +242,6 @@ function sections.items(R)
 	for i, c in ipairs(ITEM_COLS) do
 		lines[1][i] = c.title
 	end
-	local pins = {}
-	for _, id in ipairs(main().Pins()) do
-		pins[id] = true
-	end
 	local filter = UI.filter == "prices" and R.coverage.why or nil
 	if filter then
 		local n = #R.coverage.issues
@@ -260,7 +254,7 @@ function sections.items(R)
 	for _, row in ipairs(R.rows) do
 		if not filter or filter[row.itemID] then
 			lines[#lines + 1] = {
-				(pins[row.itemID] and (PIN .. " ") or "") .. itemText(row),
+				itemText(row),
 				signed(row.inQty),
 				row.outQty > 0 and ("-" .. row.outQty) or "0",
 				signed(row.net),
@@ -272,14 +266,12 @@ function sections.items(R)
 				row.contribution and gold(row.contribution, true) or Money.Colorize(row.valueReason or "unpriced", "unknown"),
 				itemID = row.itemID,
 				row = row,
-				pin = row.itemID,
 			}
 			if filter then
 				lines[#lines + 1] = { span = true, issueText(R, row) }
 			end
 		end
 	end
-	span(lines, "Click an item to pin it to the top of the small panel (up to 3); click again to unpin.")
 	span(lines, "Each pickup is valued at its best vendor, AH or (if the character knew Disenchant) disenchant return when picked up. Hover for sources and uses.")
 	span(lines, ("Selected-route components: vendor %s (%s), AH %s (%s), DE %s. Actual vendor cash received: %s."):format(gold(R.vendorPart, true), goldRate(R.vendorPerHour),
 		gold(R.ahPart, true), goldRate(R.ahPerHour), gold(R.dePart, true), gold(R.wallet.inBy["vendor-sale"] or 0)))
@@ -525,7 +517,7 @@ local function button(parent, text, width, onClick)
 	return b
 end
 
-local function tooltip(owner, row, pin)
+local function tooltip(owner, row)
 	if not row or not GameTooltip then
 		return
 	end
@@ -545,13 +537,6 @@ local function tooltip(owner, row, pin)
 	GameTooltip:AddLine(("Valued at %s%s"):format(row.basis or "?", row.valueReason and (" — " .. row.valueReason) or ""), 0.8, 0.8, 0.8)
 	if row.gap then
 		GameTooltip:AddLine(("Not evaluated: %s price missing; that route might be worth more"):format(row.gap), 0.8, 0.8, 0.8, true)
-	end
-	if pin then
-		local pinned = false
-		for _, id in ipairs(main().Pins()) do
-			pinned = pinned or id == row.itemID
-		end
-		GameTooltip:AddLine(pinned and "Click to unpin from the small panel" or "Click to pin to the small panel", 0.6, 0.6, 0.6)
 	end
 	GameTooltip:Show()
 end
@@ -593,7 +578,7 @@ local function getRow(i)
 	r:SetScript("OnEnter", function(self)
 		local row = self.data and self.data.row
 		if row then
-			tooltip(self, row, self.data.pin)
+			tooltip(self, row)
 		else
 			cellsTooltip(self)
 		end
@@ -609,14 +594,6 @@ local function getRow(i)
 			UI.sessions = false
 			UI.viewIndex = d.open > 0 and d.open or nil
 			UI.Refresh()
-		elseif d and d.pin then
-			-- Pins belong to the character's live panel, whatever report is open.
-			local _, msg = main().TogglePin(d.pin)
-			if msg then
-				ns.Print(msg)
-			end
-			UI.Refresh()
-			ns.Panel.Refresh()
 		elseif d and d.showAll then
 			UI.filter = nil
 			UI.Refresh()
@@ -766,7 +743,7 @@ local function create()
 	end)
 	frame:SetScript("OnHide", function()
 		local s = main().Current()
-		if s and s.state == "recording" then
+		if not quietHide and s and s.state == "recording" then
 			ns.Print("Report closed; still recording. /lph shows the session panel, /lph pause or stop ends recording.")
 		end
 	end)
@@ -784,6 +761,25 @@ local function create()
 		title:SetPoint("TOP", 0, -5)
 	end
 	frame.title = title
+
+	-- Header, left of the close button: - back to Normal, then Settings.
+	local function headerButton(texture, text, x, onClick)
+		local b = CreateFrame("Button", nil, frame)
+		b:SetSize(18, 18)
+		b:SetPoint("TOPRIGHT", frame, "TOPRIGHT", x, -2)
+		b:SetNormalTexture(texture)
+		b:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+		b:SetScript("OnClick", onClick)
+		hint(b, text)
+		return b
+	end
+	frame.settings = headerButton("Interface\\Icons\\INV_Misc_Gear_01", "Settings", -28, function()
+		ns.Config.Show()
+	end)
+	frame.collapse = headerButton("Interface\\Buttons\\UI-MinusButton-Up", "Collapse to Normal", -48, function()
+		ns.Panel.SetMode("standard")
+		ns.Panel.Show()
+	end)
 
 	frame.lines = {}
 	for i = 1, 4 do
@@ -825,15 +821,10 @@ local function create()
 		ns.Panel.Refresh()
 	end)
 	frame.stop:SetPoint("LEFT", frame.primary, "RIGHT", 4, 0)
-	frame.panelButton = button(frame, "Small panel", 96, function()
-		frame:Hide()
-		ns.Panel.Show()
-	end)
-	frame.panelButton:SetPoint("LEFT", frame.stop, "RIGHT", 4, 0)
 	frame.older = button(frame, "< Older", 70, function()
 		UI.ViewHistory((UI.viewIndex or 0) + 1)
 	end)
-	frame.older:SetPoint("LEFT", frame.panelButton, "RIGHT", 24, 0)
+	frame.older:SetPoint("LEFT", frame.stop, "RIGHT", 24, 0)
 	frame.live = button(frame, "Latest", 64, function()
 		UI.viewIndex = nil
 		UI.sessions = false
@@ -850,11 +841,6 @@ local function create()
 		UI.ShowSessions(not UI.sessions)
 	end)
 	frame.sessionsButton:SetPoint("LEFT", frame.newer, "RIGHT", 4, 0)
-	frame.settings = button(frame, "Settings", 80, function()
-		ns.Config.Show()
-	end)
-	frame.settings:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -INSET_L, CONTROLS_Y)
-	hint(frame.settings, "Prices, panel view and position, pins")
 
 	-- Report sections: two rows of four.
 	frame.tabs = {}
@@ -945,14 +931,26 @@ function UI.IsShown()
 	return frame and frame:IsShown()
 end
 
+-- Shows the report in place of the session panel.
 function UI.Show()
 	if frame then
+		ns.Panel.Hide(true)
 		frame:Show()
 		UI.Refresh()
 	end
 end
 
--- The full report of the current run, whatever history view was open before.
+-- Hides the report for a move to another farming view, without the
+-- recording-continues note.
+function UI.Hide()
+	if frame then
+		quietHide = true
+		frame:Hide()
+		quietHide = false
+	end
+end
+
+-- The report of the current run, whatever history view was open before.
 -- It never changes which run records.
 function UI.OpenReport()
 	UI.viewIndex = nil

@@ -16,10 +16,10 @@ First version, not yet verified in game.
 
 ## Recording
 
-- `/lph` or `/lazypharm` shows the small session panel in the view you last
-  chose (Mini or Standard). Running it again does nothing else: it never starts,
-  stops or resets a run. Closing the panel or the full report only hides it;
-  recording continues.
+- `/lph` or `/lazypharm` shows the session panel in the view you last chose
+  (Mini or Normal), closing the report if it is open. Running it again does
+  nothing else: it never starts, stops or resets a run. Closing the panel or the
+  report only hides it; recording continues.
 - `/lph config` or `/lph settings` opens the settings window (see
   [Settings](#settings)).
 - `/lph start [name]` starts a session. Recording is off until you start it. A
@@ -40,27 +40,44 @@ First version, not yet verified in game.
   places it visited. That is background detail only.
 - `/lph note <text>` and `/lph gank <text>` add incident notes.
 
+## Views
+
+LazyPharm shows one of three views of the same session at a time, from
+smallest to largest:
+
+| View | - | + |
+| --- | --- | --- |
+| **Mini** | | Normal |
+| **Normal** | Mini | Report |
+| **Report** | Normal | |
+
+The **+** and **-** buttons in a window's header step one view up or down; hover
+one to see where it goes. Next to them, the gear opens [Settings](#settings) and
+the X hides the window (Escape also closes the report). Hiding never stops
+recording and never opens another view; `/lph` shows the panel again in its
+last view. Changing view only changes what is shown: the run, its time, the
+report's own section and history choice, and each window's saved position stay
+as they are.
+
 ## Session panel
 
-The panel is a small window you can drag by its header. It remembers where you
-put it, whether it was open and its view. The gear in its header opens
-[Settings](#settings); the X hides it. It has two views of the same session:
+Mini and Normal are the same small window, which you can drag by its header. It
+remembers where you put it, whether it was open and its view.
 
 - **Mini**, for watching while you farm: the state and active time in the
   header, the estimated net per hour in large type and the session **Total**
   below it. Losses keep their minus sign, a `*` marks an incomplete estimate and
   **warming** shows until there is enough time for a rate. Hover for the last
-  10 minutes' pace, price coverage and your pinned or top items with their
-  quantities and units per hour. Click the figures, or the **+** button, to
-  expand to Standard. Drag Mini by its header; dragging never expands it.
-- **Standard**, described below, with the item list and session buttons.
-  Choose Mini again under **Panel view** in Settings.
+  10 minutes' pace, price coverage and your top items with their quantities and
+  units per hour. Click the figures, or **+**, to expand to Normal. Drag Mini by
+  its header; dragging never expands it.
+- **Normal**, described below, with the item list and session buttons. **-**
+  returns to Mini and **+** opens the report of the current run.
 
-Changing view only changes what is shown: the run, its time, the panel's
-position and any open report stay as they are. Standard shows:
+Normal shows:
 
 - the state (Idle, Recording, Paused or Stopped) and the active time;
-- **Est. net/h**, the same estimate as the full report, with the session's
+- **Est. net/h**, the same estimate as the report, with the session's
   estimated **Total** below it. A `*` marks an incomplete estimate; hover for
   what is missing;
 - **Last 10m**: the estimated net per hour over the last 10 minutes of active
@@ -86,19 +103,14 @@ position and any open report stay as they are. Standard shows:
   its hover. An item with no price at pickup is listed after priced ones, never
   as worth zero; a `*` marks a partly or wholly unpriced item. Hover an item for
   stacks per hour, value acquired and its sources. `+N more` lists the rest.
-- **Pins**: click an item on the panel, or in the full report's **Items**
-  list, to pin it to the top of the panel (marked with a star); click again to
-  unpin. Up to three items per character stay pinned across sessions and
-  reloads. A pinned item not acquired this session shows `0/h`. With three
-  pinned, unpin one before pinning another.
 
 The first button is **Start** with no run or a stopped one, **Pause** while
 recording and **Resume** while paused; pausing books any bag change that was
 still settling first. **Stop** freezes the run and keeps the panel open with the
-final figures. **Full report** opens the full report of the current run.
+final figures.
 
 Completed sessions are kept per character until you delete them. **Sessions**
-in the full report (or `/lph history`) lists every session, newest first, with
+in the report (or `/lph history`) lists every session, newest first, with
 its start time, name, active time, estimated total and gold per hour. Two
 sessions in the same place stay separate. Click one to open its report, or step
 through reports with **< Older**, **Newer >** and **Latest**. Looking at an old
@@ -111,7 +123,7 @@ raw events are saved. `/lph prune <keep>` permanently deletes all but the newest
 
 ## Settings
 
-Open Settings with the gear on the panel, **Settings** in the full report, or
+Open Settings with the gear in the panel's or the report's header, or
 `/lph config` (also `/lph settings`). It works with no session, while recording
 or paused, and while you look at an old report, and never changes a run.
 Escape, the X or **Close** closes it.
@@ -129,27 +141,26 @@ a change made meanwhile with `/lph fee` or `/lph age`.
   stale. Zero and fractions are allowed. It does not scan the AH or refresh
   prices.
 - **Pricing defaults** fills in 5% (assumed) and 3 days; Apply prices saves them.
-  It does not reset positions, pins or recorded data.
+  It does not reset positions or recorded data.
 - Changes apply to items you pick up from then on. Pickups already recorded keep
   the values they were given, and stopped reports never change. Stock you had
   before Start and then use is still valued at current prices (see
   [Values](#values)).
 
-**Panel and pins** act immediately; closing Settings does not undo them.
+**Panel** actions apply immediately; closing Settings does not undo them.
 
-- **Panel view**: Mini or Standard.
-- **Show panel** and **Hide panel**. Hiding never stops recording, and Settings
-  stays open so you can show it again.
+- **Panel view**: Mini or Normal. A panel or report on screen switches to the
+  chosen view; with neither on screen only the choice is saved.
+- **Show panel** (in place of the report, if it is open) and **Hide panel**.
+  Hiding never stops recording, and Settings stays open so you can show it
+  again.
 - **Reset panel position** and **Reset report position** move a window back to
   where it first appeared, even while it is hidden.
-- **Pinned items** for this character, with **Remove** for each. An item whose
-  name the game has not loaded yet is shown by its item ID. Pin items by
-  clicking them on the panel or in the Items report.
 
 **Status** shows whether Auctionator is available (recording and vendor values
 work without it) and whether this character knows Disenchant, which decides if
 future eligible pickups include disenchant value. Prices and panel layout are
-account-wide; pins belong to each character.
+account-wide; runs and history belong to each character.
 
 ## What is counted
 
@@ -197,9 +208,9 @@ Transfers are shown but do not count as farming.
 
 ## Report
 
-The full report shows the recording state, active time and the **estimated net
+The report shows the recording state, active time and the **estimated net
 value** with its rate per hour. Session controls and history buttons sit on one
-row; **Small panel** closes the report and shows the panel. Below them, two rows
+row; **-** in the header returns to the Normal panel. Below them, two rows
 of buttons choose the section. Hover a section button for its full name. Tables
 too wide for the window, such as **Items**, scroll sideways with the bar under
 the table. Hover a cut-off name to read it in full. The sections are:
@@ -211,8 +222,7 @@ the table. Hover a cut-off name to read it in full. The sections are:
 2. **Items**: every item with in, out and net; gained/hour; stacks/hour (from
    the item's real stack size, or `unknown`); the route it was valued at
    (Vendor, AH, DE or Mixed); AH and vendor unit prices; and its value
-   contribution. Hover a row for its sources and uses; click a row to pin or
-   unpin it on the panel.
+   contribution. Hover a row for its sources and uses.
 3. **Materials**: yields grouped by Skinning, Mining, Herbalism,
    Fishing, Disenchanting, Crafting, Ordinary loot and Unknown source.
 4. **Disenchanting**: each observed disenchant, with its input, actual outputs and

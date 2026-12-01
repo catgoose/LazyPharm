@@ -463,6 +463,74 @@ end
 local M = ns.Main
 local UI, Panel, Config = ns.UI, ns.Panel, ns.Config
 local P = LazyPharmPanel
+-- The one visible farming view: "mini", "standard", "report", "both" or nil.
+local function visibleView()
+	local p, r = P:IsShown(), LazyPharmFrame:IsShown()
+	if p and r then
+		return "both"
+	end
+	return r and "report" or (p and Panel.Mode() or nil)
+end
+-- Hover line of a one-line report hint.
+local function hintText(b)
+	local lines, addLine = {}, GameTooltip.AddLine
+	GameTooltip.AddLine = function(_, t)
+		lines[#lines + 1] = t
+	end
+	b._scripts.OnEnter(b)
+	GameTooltip.AddLine = addLine
+	return lines[1]
+end
+-- Header, left to right: drag region with the state, then -, +, gear and X.
+local function headerChecks(label)
+	local W = P._w
+	local function left(b)
+		return W + b._point[4] - b._w
+	end
+	local handleRight = W + P.handle._point[4]
+	local first = P.collapse:IsShown() and P.collapse or P.expand
+	check(handleRight <= left(first), label .. "drag region clear of the header buttons")
+	if P.collapse:IsShown() then
+		check(left(P.collapse) + P.collapse._w <= left(P.expand), label .. "- left of +")
+	end
+	check(left(P.expand) + P.expand._w <= left(P.settings) and left(P.settings) + P.settings._w <= left(P.close), label .. "+, gear and X in order")
+	check(P.state._point[4] + P.state._w <= handleRight, label .. "state text within the drag region")
+	local text = P.state:GetText()
+	P.state:SetText(ns.Money.Colorize("Recording", "gain") .. "  " .. ns.Duration(123 * 3600 + 45 * 60 + 12))
+	check(not P.state:IsTruncated(), label .. "long recording time fits the header")
+	P.state:SetText(text)
+end
+-- Mini -> + Normal -> + Report -> - Normal -> - Mini, and the Mini body: one
+-- visible view each step, no chat, the run and both saved anchors unchanged.
+local function ladder(label)
+	slash("")
+	local cur = M.Current()
+	local state, events, active, nhist = cur and cur.state, cur and #cur.events, cur and cur.active, #M.History()
+	local panelPoint, reportPoint = ns.Copy(LazyPharmDB.ui.panel.point), ns.Copy(LazyPharmDB.ui.point)
+	local printed0 = #printed
+	Panel.SetMode("mini")
+	check(visibleView() == "mini" and P._w == 232 and P._h == 72 and not P.collapse:IsShown() and P.expand.tip[1] == "Expand to Normal", label .. "Mini: + only")
+	P.expand._scripts.OnClick(P.expand)
+	check(visibleView() == "standard" and P._w == 300 and P._h == 202 and P.collapse:IsShown() and P.collapse.tip[1] == "Collapse to Mini"
+		and P.expand.tip[1] == "Expand to Report", label .. "Mini + -> Normal")
+	UI.ViewHistory(1)
+	UI.ShowSessions(true)
+	P.expand._scripts.OnClick(P.expand)
+	check(visibleView() == "report" and UI.viewIndex == nil and not UI.sessions and Panel.Mode() == "standard", label .. "Normal + -> Report of the current run")
+	check(hintText(LazyPharmFrame.collapse) == "Collapse to Normal" and hintText(LazyPharmFrame.settings) == "Settings", label .. "report header hovers")
+	LazyPharmFrame.collapse._scripts.OnClick(LazyPharmFrame.collapse)
+	check(visibleView() == "standard" and LazyPharmDB.ui.panel.shown, label .. "Report - -> Normal")
+	P.collapse._scripts.OnClick(P.collapse)
+	check(visibleView() == "mini", label .. "Normal - -> Mini")
+	P.mini.body._scripts.OnClick(P.mini.body)
+	check(visibleView() == "standard", label .. "Mini body -> Normal")
+	check(#printed == printed0, label .. "view changes print nothing")
+	check(M.Current() == cur and #M.History() == nhist and (not cur or (cur.state == state and #cur.events == events and cur.active == active)),
+		label .. "navigation leaves the run alone")
+	local pp, rp = LazyPharmDB.ui.panel.point, LazyPharmDB.ui.point
+	check((pp == nil) == (panelPoint == nil) and (not pp or pp[3] == panelPoint[3]) and (rp == nil) == (reportPoint == nil) and (not rp or rp[3] == reportPoint[3]),
+		label .. "navigation keeps both saved positions")
+end
 check(P and not P:IsShown() and LazyPharmDB.ui.panel.shown == false, "session panel hidden before first /lph")
 slash("")
 check(P:IsShown() and not LazyPharmFrame:IsShown(), "/lph opens the small panel, not the report")
@@ -479,7 +547,12 @@ LazyPharmConfig:Hide()
 check(M.Current() == nil and P:IsShown(), "closing settings records nothing")
 UI.Show()
 check(LazyPharmFrame.lines[1]:GetText():find("No session"), "recording starts off")
+check(visibleView() == "report" and LazyPharmDB.ui.panel.shown == false, "the report replaces the panel")
 LazyPharmFrame:Hide()
+check(visibleView() == nil, "report X hides it without opening another view")
+slash("")
+check(visibleView() == "standard", "/lph recovers the panel after the report closes")
+ladder("no run: ")
 slash("start Ogre Camp")
 local s = M.Current()
 check(s and s.state == "recording" and s:Label() == "Ogre Camp", "start with farm spot")
@@ -613,20 +686,23 @@ do
 	check(P.sub:GetText():find("^Total "), "estimated total shown under the rate")
 	local tip = P.items[3].tip
 	check(tip and tip[3] and tip[3]:find("stacks/h %(stack of 20%)") and tip[4]:find("^Value acquired ") and tip[5] == "From Skinning 5"
-		and tip[6]:find("Click to pin"), "item hover: stacks/h, value, sources and pin hint")
+		and tip[6] == nil, "item hover: stacks/h, value and sources, no pin hint")
 	check(P.recent.label:GetText() == "Last 10m" and P.recent.value:GetText():find("warming", 1, true) and P.recent.value:GetText():find(F.goldRate(R.recent.perHour), 1, true),
 		"recent pace shown, warming up")
 	check(R.recent.span == R.active and R.recent.from == 0, "warming window covers the tracked time so far")
 	check(P.recent.tip[2]:find("so far"), "recent hover states the actual span")
 	check(P.badge:IsEnabled() and P.badge.text:GetText():find("Prices: ") and P.badge.tip[2]:find("^Unpriced "), "price badge with breakdown")
-	for _, fs in ipairs({ P.title, P.state, P.headLabel, P.headValue, P.sub, P.items[1].name, P.items[1].rate, P.items[2].name, P.listLabel,
+	for _, fs in ipairs({ P.state, P.headLabel, P.headValue, P.sub, P.items[1].name, P.items[1].rate, P.items[2].name, P.listLabel,
 		P.recent.label, P.recent.value, P.badge.text }) do
 		check(not fs:IsTruncated(), "panel text fits: " .. tostring(fs:GetText()))
 	end
-	for _, b in ipairs({ P.start, P.stop, P.popout }) do
+	for _, b in ipairs({ P.start, P.stop }) do
 		check(measure(b:GetText(), "GameFontNormal") <= b._w - 12, "panel button text fits: " .. b:GetText())
 	end
+	check(rawget(P, "popout") == nil and rawget(P, "title") == nil, "no Full report button")
+	check(P.start._w == P.stop._w and P.start._point[4] == 8 and P.start._w * 2 + 4 == 300 - 16, "Start and Stop balance the footer")
 	check(P._w == 300 and P._h <= 210, "panel stays small")
+	headerChecks("Normal: ")
 	-- The overflow line ends above the buttons; rows, badge and recent line do not overlap.
 	local moreBottom = P.more._point[5] - P.more._h
 	local buttonTop = -(P._h - P.start._point[5] - P.start._h)
@@ -636,8 +712,8 @@ do
 	check(P.badge._point[4] >= 10 + 120 and P.badge._point[4] + P.badge._w <= 300 - 10, "badge clear of the list label and inside the panel")
 end
 
--- Item ranking over a synthetic report: gross value acquired, pins first, one
--- entry per item, deterministic ties, unknown values after known ones.
+-- Item ranking over a synthetic report: gross value acquired, one entry per
+-- item, deterministic ties, unknown values after known ones.
 do
 	local ACQ = ns.Report.ACQUIRED
 	local function row(id, name, inBy, classID, outBy, value, unknown)
@@ -666,7 +742,7 @@ do
 	for _, r in ipairs(R.rows) do
 		R.byID[r.itemID] = r
 	end
-	local list = Panel.Items(R)
+	local list = ns.Report.Acquired(R)
 	local names = {}
 	for i, e in ipairs(list) do
 		names[i] = e.name .. "=" .. e.qty
@@ -675,36 +751,25 @@ do
 	check(list[2].perHour == 9 and list[2].value == 2700, "sold items keep their gross rate and acquired value")
 	check(list[3].value == 600 and list[3].unknown == 2, "partly priced: known subtotal, unpriced units kept")
 	check(list[7].value == nil and list[8].stacksPerHour == nil and list[8].name == "item:5", "unknown values rank after known ones, never as zero")
-	list = Panel.Items(R, { 6, 3, 777 }, function(id)
-		return id == 777 and { name = "Rare Pin" } or nil
-	end)
-	names = {}
-	for i, e in ipairs(list) do
-		names[i] = e.name .. "=" .. e.qty .. (e.pinned and "p" or "")
-	end
-	check(table.concat(names, ",") == "Fang=9p,Charlie=0p,Rare Pin=0p,Golf=1,Hotel=3,Alpha=5,Delta=5,Juliet=3,India=4,item:5=2",
-		"pins first in pin order, no duplicates: " .. table.concat(names, ","))
-	check(list[2].perHour == 0 and list[3].perHour == 0, "zero-gain pins show 0/h once time exists")
 	R.active = 0
-	check(Panel.Items(R)[1].perHour == nil and Panel.Items(R, { 777 })[1].perHour == nil, "no rate without active time")
+	check(ns.Report.Acquired(R)[1].perHour == nil, "no rate without active time")
 	R.active = 3600
-	local realBuild, realPins = M.Build, M.Pins
+	local realBuild = M.Build
 	M.Build = function()
 		return R
 	end
-	M.Pins = function()
-		return { 777 }
-	end
 	Panel.Refresh()
-	check(P.items[1].name:GetText():find("item:777", 1, true) and P.items[1].rate:GetText() == "0/h" and P.items[1].tip[2]:find("none acquired"), "pinned zero item shown")
-	check(P.items[2].name:GetText() == "Golf" and P.items[2].rate:GetText() == "1/h", "valuable herb outranks plentiful loot")
-	check(P.items[3].name:GetText() == "Fang" and P.more:IsShown() and P.more.text:GetText() == "+6 more" and P.more.tip[1] == "Hotel 3/h", "+N more beyond three")
-	M.Pins = function()
-		return {}
+	check(P.items[1].name:GetText() == "Golf" and P.items[1].rate:GetText() == "1/h", "valuable herb outranks plentiful loot")
+	check(P.items[2].name:GetText() == "Fang" and P.items[3].name:GetText() == "Hotel" and P.items[3].rate:GetText():find("*", 1, true), "partly priced item marked")
+	check(P.more:IsShown() and P.more.text:GetText() == "+5 more" and P.more.tip[1] == "Alpha 5/h" and #P.more.tip == 5, "+N more beyond three")
+	for _, m in ipairs(P.items) do
+		check(not m.name:GetText():find("|T", 1, true) and m._scripts.OnClick == nil and rawget(m, "itemID") == nil, "panel items carry no pin state or click")
 	end
-	Panel.Refresh()
-	check(P.items[3].rate:GetText():find("*", 1, true), "partly priced item marked")
-	M.Build, M.Pins = realBuild, realPins
+	Panel.SetMode("mini")
+	local tip = table.concat(P.mini.body.tip, "\n")
+	check(tip:find("Golf: 1 (1/h)", 1, true) and tip:find("+5 more", 1, true) and not tip:find("RaidTargeting", 1, true), "Mini hover lists the top items by value")
+	Panel.SetMode("standard")
+	M.Build = realBuild
 	P.items[1].tip = nil
 	Panel.Refresh()
 end
@@ -732,11 +797,13 @@ do
 	for _, w in ipairs(frames) do
 		n = n + (w._name == "LazyPharmConfig" and 1 or 0)
 	end
-	check(n == 1 and C:IsShown() and LazyPharmFrame:IsShown(), "panel gear and report Settings raise the same window")
+	check(n == 1 and C:IsShown() and LazyPharmFrame:IsShown() and not P:IsShown(), "panel gear and report gear raise the same window")
 	check(P.settings.tip[1] == "Settings" and C.title:GetText() == "LazyPharm Settings", "gear hover label and window title")
 	C:Hide() -- Escape
 	unchanged(events0, active0, "opening and Escape")
-	LazyPharmFrame:Hide()
+	check(visibleView() == "report", "closing Settings returns to the open view")
+	slash("")
+	check(visibleView() == "standard", "/lph closes the report and shows the panel")
 
 	-- Pricing draft: validated together, applied only by Apply prices.
 	slash("config")
@@ -838,27 +905,9 @@ do
 	_G.Auctionator, _G.IsPlayerSpell = auc, nil
 	check(rawget(C, "deCheck") == nil and C.scope:GetText():find("account%-wide") and C.scope:GetText():find("this character"), "no DE checkbox; scopes stated")
 
-	-- Pins: listed in order, removable, honest names; Remove never pins.
-	events0 = #s.events
-	M.TogglePin(4304)
-	M.TogglePin(9999)
-	Config.Refresh()
-	check(C.pins[1].name:GetText() == "Thick Leather" and C.pins[2].name:GetText():find("9999") and C.pins[2].name:GetText():find("not loaded")
-		and C.pins[2].remove:IsShown() and not C.pins[3].remove:IsShown(), "pins in order with an uncached-name fallback")
-	M.TogglePin(5000)
-	check(select(2, M.TogglePin(3385)) and #M.Pins() == 3, "three-pin cap kept")
-	C.pins[2].remove._scripts.OnClick(C.pins[2].remove)
-	check(#M.Pins() == 2 and M.Pins()[1] == 4304 and M.Pins()[2] == 5000, "Remove unpins that item")
-	check(C.pins[1].name:GetText() == "Thick Leather" and C.pins[2].name:GetText() == "Broken Fang" and not C.pins[3].remove:IsShown(), "list updates at once")
-	local stale = C.pins[1]
-	M.TogglePin(4304) -- unpinned elsewhere while listed
-	stale.itemID = 4304
-	stale.remove._scripts.OnClick(stale.remove)
-	check(#M.Pins() == 1 and M.Pins()[1] == 5000, "a stale Remove does not pin again")
-	C.pins[1].remove._scripts.OnClick(C.pins[1].remove)
-	check(#M.Pins() == 0 and C.pins[1].name:GetText():find("None") and not C.pins[1].remove:IsShown(), "empty pins explained")
-	check(not C.pins[1].name:IsTruncated(), "empty-pins explanation fits its row")
-	check(#s.events == events0 and s.state == "recording", "pin actions create no flows")
+	check(rawget(C, "pins") == nil and rawget(C, "pinsLabel") == nil and not C.panelHeader:GetText():find("pin"), "no pinned-items section")
+	check(M.Pins == nil and M.TogglePin == nil and M.Unpin == nil and LazyPharmDB.chars["Tester-Forever"].pins == nil, "no pin state or API")
+	check(C.standard:GetText() == "Normal", "the view is called Normal")
 
 	-- Panel visibility and positions: immediate, shown or hidden.
 	P._point = { "TOPLEFT", UIParent, "BOTTOMLEFT", 50, 60 }
@@ -882,10 +931,9 @@ do
 	C.fee.error:SetText("|cffff5555Enter a percent from 0 to 50.|r")
 	C.age.error:SetText("|cffff5555Enter 0 or more days.|r")
 	C.priceStatus:SetText("Defaults filled; Apply prices to save.")
-	M.TogglePin(9999)
 	Config.Refresh()
 	for _, fs in ipairs({ C.pricing, C.feeLabel, C.feeStatus, C.ageLabel, C.fee.error, C.age.error, C.priceStatus, C.panelHeader, C.viewLabel,
-		C.pinsLabel, C.pins[1].name, C.statusHeader, C.scope, C.priceHelp, C.auctionator, C.disenchant }) do
+		C.statusHeader, C.scope, C.priceHelp, C.auctionator, C.disenchant }) do
 		local x = fs._point[4]
 		check(x >= 8 and x + fs._w <= L.width - 8, "settings text inside the window: " .. tostring(fs:GetText()))
 		check(measure(fs:GetText(), fs._font) <= fs._w * fs.lines, "settings text fits its lines: " .. tostring(fs:GetText()))
@@ -899,8 +947,7 @@ do
 		check(measure(fs:GetText(), fs._font) <= fs._w * fs.lines, "status fits: " .. fs:GetText())
 	end
 	_G.Auctionator, _G.IsPlayerSpell = auc, nil
-	M.TogglePin(9999)
-	local buttons = { C.apply, C.defaults, C.mini, C.standard, C.showPanel, C.hidePanel, C.resetPanel, C.resetReport, C.pins[1].remove, C.closeButton }
+	local buttons = { C.apply, C.defaults, C.mini, C.standard, C.showPanel, C.hidePanel, C.resetPanel, C.resetReport, C.closeButton }
 	for _, b in ipairs(buttons) do
 		local x, y = b._point[4], b._point[5]
 		check(x >= 8 and x + b._w <= L.width - 8 and y - b._h >= -L.height + 8, "settings button inside the window: " .. b:GetText())
@@ -911,11 +958,13 @@ do
 		local lines = rawget(w, "lines")
 		return w._point[5] - (lines and lines * L.line or w._h or 12)
 	end
-	local order = { C.age.error, C.priceHelp, C.apply, C.priceStatus, C.panelHeader, C.mini, C.showPanel, C.resetPanel, C.pinsLabel, C.pins[1].remove,
-		C.pins[3].remove, C.statusHeader, C.auctionator, C.disenchant, C.scope, C.closeButton }
+	local order = { C.age.error, C.priceHelp, C.apply, C.priceStatus, C.panelHeader, C.mini, C.showPanel, C.resetPanel, C.statusHeader,
+		C.auctionator, C.disenchant, C.scope, C.closeButton }
 	for i = 2, #order do
 		check(bottom(order[i - 1]) >= order[i]._point[5], "settings blocks do not overlap: " .. i)
+		check(bottom(order[i - 1]) - order[i]._point[5] <= 12, "no blank block in settings: " .. i)
 	end
+	check(L.height < 500, "settings window shrank with the pins section gone")
 	check(C.fee._point[4] > C.feeLabel._point[4] + measure(C.feeLabel:GetText(), C.feeLabel._font) and C.feeStatus._point[4] >= C.fee._point[4] + C.fee._w,
 		"fee label, input and source do not overlap")
 	C.closeButton._scripts.OnClick(C.closeButton)
@@ -938,20 +987,15 @@ do
 	check(b.sub:GetText():find(F.gold(R.net, true), 1, true), "Mini total is the report's")
 	check(P.state:GetText():find("Recording") and P.state:GetText():find(ns.Duration(R.active), 1, true), "Mini shows state and elapsed time")
 	local tip = table.concat(b.tip, "\n")
-	check(tip:find("Last 10m", 1, true) and tip:find("Coverage", 1, true) and tip:find("/h)", 1, true) and tip:find("Click to expand", 1, true),
+	check(tip:find("Last 10m", 1, true) and tip:find("Coverage", 1, true) and tip:find("/h)", 1, true) and tip:find("Click to expand to Normal", 1, true),
 		"Mini hover: recent pace, coverage, item rates")
 	for _, fs in ipairs({ P.state, b.value, b.sub }) do
 		check(not fs:IsTruncated(), "Mini text fits: " .. tostring(fs:GetText()))
 	end
 	-- Hit regions: drag header, buttons and body are separate and inside.
-	local W = P._w
-	local handleRight = W + P.handle._point[4]
-	local expandLeft = W + P.mini.expand._point[4] - P.mini.expand._w
-	local settingsLeft = W + P.settings._point[4] - P.settings._w
-	local closeLeft = W + P.close._point[4] - P.close._w
-	check(handleRight <= expandLeft and expandLeft + P.mini.expand._w <= settingsLeft and settingsLeft + P.settings._w <= closeLeft, "header controls clear of the drag region and each other")
+	check(not P.collapse:IsShown() and P.expand._scripts.OnClick, "Mini has + but no -")
+	headerChecks("Mini: ")
 	check(b._point[5] <= -P.handle._h and b._point[5] - b._h >= -P._h, "body below the drag header, inside the frame")
-	check(P.state._point[4] + P.state._w <= handleRight, "state text within the header")
 	P.handle._scripts.OnDragStart(P.handle)
 	P._point = { "TOPLEFT", UIParent, "BOTTOMLEFT", 70, 80 }
 	P.handle._scripts.OnDragStop(P.handle)
@@ -994,8 +1038,8 @@ do
 	check(C.standard._locked and not C.mini._locked, "settings selector follows the panel")
 	check(LazyPharmDB.ui.panel.point[3] == 70, "expanding keeps the saved anchor")
 	Panel.SetMode("mini")
-	P.mini.expand._scripts.OnClick(P.mini.expand)
-	check(Panel.Mode() == "standard", "Expand button expands")
+	P.expand._scripts.OnClick(P.expand)
+	check(Panel.Mode() == "standard" and visibleView() == "standard", "Expand button expands")
 	Panel.SetMode("mini")
 	C.resetPanel._scripts.OnClick(C.resetPanel)
 	check(LazyPharmDB.ui.panel.point == nil and P._point[1] == "TOPRIGHT" and Panel.Mode() == "mini", "reset position applies to Mini")
@@ -1008,8 +1052,22 @@ do
 	tick(1)
 	check(P.state:GetText():find(ns.Duration(s.active), 1, true), "Mini ticks with the run")
 	C.standard._scripts.OnClick(C.standard)
-	check(Panel.Mode() == "standard" and P._w == 300, "Standard restored from settings")
+	check(Panel.Mode() == "standard" and P._w == 300, "Normal restored from settings")
+	-- Settings view choice replaces a visible report; with nothing visible it only saves.
+	UI.Show()
+	C.mini._scripts.OnClick(C.mini)
+	check(visibleView() == "mini" and C:IsShown(), "choosing Mini replaces the report")
+	P.close._scripts.OnClick(P.close)
+	C.standard._scripts.OnClick(C.standard)
+	check(visibleView() == nil and Panel.Mode() == "standard", "choosing a view while hidden opens nothing")
+	C.showPanel._scripts.OnClick(C.showPanel)
+	check(visibleView() == "standard", "Show panel opens the chosen view")
+	UI.Show()
+	C.showPanel._scripts.OnClick(C.showPanel)
+	check(visibleView() == "standard" and C:IsShown(), "Show panel replaces the report")
 	C:Hide()
+	check(visibleView() == "standard", "returning from Settings keeps the view")
+	ladder("recording: ")
 end
 
 -- Render every section and tooltips.
@@ -1036,14 +1094,19 @@ for _, w in ipairs(frames) do
 	end
 end
 check(clicked and LazyPharmDB.dispositions[4304] == nil, "row click does not override the best route")
-check(M.Pins()[1] == 4304 and #M.Pins() == 1, "clicking an item in the Items report pins it")
-check(clicked and clicked.cells[1]:GetText():find("RaidTargetingIcon", 1, true), "pinned item marked in the Items report")
-Panel.Refresh()
-check(P.items[1].name:GetText():find("Thick Leather", 1, true) and P.items[1].name:GetText():find("RaidTargetingIcon", 1, true), "pinned item first on the panel")
-P.items[1]._scripts.OnClick(P.items[1])
-check(#M.Pins() == 0 and LazyPharmDB.chars["Tester-Forever"].pins[1] == nil, "clicking a panel item unpins it")
-UI.Refresh()
-check(not clicked.cells[1]:GetText():find("RaidTargetingIcon", 1, true), "unpinned item unmarked")
+check(clicked and clicked.data.pin == nil and not clicked.cells[1]:GetText():find("|T", 1, true) and LazyPharmDB.chars["Tester-Forever"].pins == nil,
+	"item row clicks are inert: no pin state or star")
+do
+	local tipped = {}
+	local addLine = GameTooltip.AddLine
+	GameTooltip.AddLine = function(_, t)
+		tipped[#tipped + 1] = t
+	end
+	clicked._scripts.OnEnter(clicked)
+	GameTooltip.AddLine = addLine
+	local all = table.concat(tipped, "\n")
+	check(all:find("Sources: ", 1, true) and not all:lower():find("pin"), "item hover keeps sources, no pin hint")
+end
 slash("vendor 4304")
 check(LazyPharmDB.dispositions[4304] == nil and printed[#printed]:find("automatically"), "retired override command explains automatic valuation")
 LazyPharmFrame._point = { "TOPLEFT", nil, "TOPLEFT", 100, -50 }
@@ -1071,7 +1134,7 @@ local function layoutChecks(label)
 	check(nrows == 2, label .. "tabs in two rows")
 	check(F.primary._point[5] - F.primary._h >= -128 + 0 and F.primary._point[5] - F.primary._h > lowest + 2 * 22, label .. "session controls above the tabs")
 	check(F.scroll._points.TOPLEFT[5] < lowest, label .. "report content starts below the tabs")
-	local controls = { F.primary, F.stop, F.panelButton, F.older, F.live, F.newer, F.sessionsButton }
+	local controls = { F.primary, F.stop, F.older, F.live, F.newer, F.sessionsButton }
 	local x = F.primary._point[4]
 	for i, b in ipairs(controls) do
 		if i > 1 then
@@ -1081,9 +1144,10 @@ local function layoutChecks(label)
 		x = x + b._w
 	end
 	check(x <= L.width - 12, label .. "controls fit one row")
-	local st = F.settings
-	check(st._point[1] == "TOPRIGHT" and L.width + st._point[4] - st._w >= x + 8 and st._point[5] == F.primary._point[5]
-		and measure(st:GetText(), "GameFontNormal") <= st._w - 12, label .. "Settings button right of the session controls")
+	local st, co = F.settings, F.collapse
+	check(st._point[1] == "TOPRIGHT" and co._point[1] == "TOPRIGHT" and co._point[4] <= st._point[4] - st._w and st._point[4] <= -24
+		and st._point[5] > -24 and co._point[5] == st._point[5], label .. "- and gear in the header, left of the close button")
+	check(rawget(F, "panelButton") == nil, label .. "no Small panel button")
 	for _, sec in ipairs(ns.Report.SECTIONS) do
 		LazyPharmDB.ui.section = sec.key
 		UI.Refresh()
@@ -1149,9 +1213,17 @@ LazyPharmDB.ui.section = "overview"
 UI.Refresh()
 check(LazyPharmFrame.scroll._hscroll == 0, "other sections reset sideways scroll")
 
--- Small panel button: the report collapses to the panel, recording continues.
-LazyPharmFrame.panelButton._scripts.OnClick()
-check(not LazyPharmFrame:IsShown() and P:IsShown() and s.state == "recording", "Small panel replaces the report")
+-- Report -: back to Normal, recording continues, no close note.
+do
+	local n0 = #printed
+	LazyPharmDB.ui.section = "items"
+	UI.filter = "prices"
+	Panel.SetMode("mini")
+	LazyPharmFrame.collapse._scripts.OnClick(LazyPharmFrame.collapse)
+	check(visibleView() == "standard" and s.state == "recording" and #printed == n0, "Report - always returns to Normal, quietly")
+	check(LazyPharmDB.ui.section == "items" and UI.filter == "prices", "collapsing leaves the report's own state")
+	UI.filter = nil
+end
 
 -- Dragging the panel header saves its own position and presses nothing.
 local reportPoint = ns.Copy(LazyPharmDB.ui.point)
@@ -1168,9 +1240,12 @@ P:SetScale(1)
 check(LazyPharmDB.ui.point[3] == reportPoint[3] and s.state == "recording" and M.Current() == s, "panel drag leaves the report position and run alone")
 
 -- Closing the window keeps recording.
+UI.Show()
 LazyPharmFrame:Hide()
-check(s.state == "recording", "hidden window still recording")
+check(s.state == "recording" and visibleView() == nil, "hidden window still recording, nothing reopened")
 check(printed[#printed]:find("still recording"), "hide explains recording continues")
+slash("")
+check(visibleView() == "standard", "/lph recovers the last panel view")
 
 -- Pause, resume, stop.
 slash("pause")
@@ -1203,7 +1278,9 @@ end
 check(M.Build(s).net == frozen, "stopped report is not repriced")
 slash("status")
 slash("history")
+check(visibleView() == "report" and UI.sessions, "/lph history replaces the panel")
 slash("help")
+ladder("stopped: ")
 
 -- New run archives the stopped one; history viewing does not redirect.
 P.start._scripts.OnClick(P.start)
@@ -1216,7 +1293,7 @@ check(UI.viewIndex == 1, "viewing history")
 chatLoot("You receive loot: " .. link(4304) .. ".")
 check(s2.items[4304] and s2.items[4304].inBy.unknown == 1 and s.items[4304].inBy.unknown == nil, "observations go to the latest run")
 Panel.Refresh()
-check(P.state:GetText():find("Recording") and P.items[1].name:GetText() == "Thick Leather" and P.items[1].tip[#P.items[1].tip - 1] == "From Unknown source 1",
+check(P.state:GetText():find("Recording") and P.items[1].name:GetText() == "Thick Leather" and P.items[1].tip[#P.items[1].tip] == "From Unknown source 1",
 	"panel shows the current run while the report shows history; unknown sources are labeled")
 -- Settings from a historical report: the view and the recording run stay.
 do
@@ -1224,27 +1301,35 @@ do
 	UI.Show()
 	local events0 = #s2.events
 	LazyPharmFrame.settings._scripts.OnClick(LazyPharmFrame.settings)
-	M.TogglePin(4304)
-	ns.Config.Refresh()
-	C.pins[1].remove._scripts.OnClick(C.pins[1].remove)
 	C:Hide()
-	check(UI.viewIndex == 1 and #M.Pins() == 0 and #s2.events == events0 and s2.state == "recording" and LazyPharmFrame:IsShown(),
-		"settings and pin removal while viewing history keep the view and the run")
+	check(UI.viewIndex == 1 and #s2.events == events0 and s2.state == "recording" and visibleView() == "report",
+		"settings while viewing history keep the view and the run")
+	-- Report - from history returns to the live Normal panel.
+	LazyPharmFrame.collapse._scripts.OnClick(LazyPharmFrame.collapse)
+	check(visibleView() == "standard" and P.state:GetText():find("Recording") and UI.viewIndex == 1, "collapsing a historical report shows the live panel")
+	UI.Show()
 end
 LazyPharmFrame.live._scripts.OnClick()
 check(UI.viewIndex == nil, "back to latest")
 
--- Pop-out: the full report of the current run; recording facts unchanged.
+-- Normal +: the full report of the current run; recording facts unchanged.
 UI.ViewHistory(1)
 UI.ShowSessions(true)
-LazyPharmFrame:Hide()
+slash("")
 local events0 = #s2.events
-P.popout._scripts.OnClick(P.popout)
-check(LazyPharmFrame:IsShown() and LazyPharmFrame._w == 760 and LazyPharmFrame._h == 560, "pop-out opens the full-size report")
-check(UI.viewIndex == nil and not UI.sessions and LazyPharmFrame.lines[1]:GetText():find("RECORDING"), "pop-out shows the current run")
-check(M.Current() == s2 and s2.state == "recording" and #s2.events == events0 and P:IsShown(), "pop-out changes no recording state")
+P.expand._scripts.OnClick(P.expand)
+check(LazyPharmFrame:IsShown() and LazyPharmFrame._w == 760 and LazyPharmFrame._h == 560, "Normal + opens the full-size report")
+check(UI.viewIndex == nil and not UI.sessions and LazyPharmFrame.lines[1]:GetText():find("RECORDING"), "Normal + shows the current run")
+check(M.Current() == s2 and s2.state == "recording" and #s2.events == events0 and visibleView() == "report", "Normal + changes no recording state")
+-- Reached from Mini directly, Report - still goes to Normal; X then /lph recovers Mini.
+Panel.SetMode("mini")
+slash("history")
 LazyPharmFrame:Hide()
-check(s2.state == "recording" and P:IsShown(), "closing the report keeps recording and the panel")
+slash("")
+check(visibleView() == "mini", "/lph after report X recovers the saved Mini view")
+slash("history")
+LazyPharmFrame.collapse._scripts.OnClick(LazyPharmFrame.collapse)
+check(visibleView() == "standard", "Report - from a Mini start goes to Normal")
 P.close._scripts.OnClick(P.close)
 check(not P:IsShown() and LazyPharmDB.ui.panel.shown == false and s2.state == "recording", "closing the panel keeps recording")
 check(printed[#printed]:find("still recording"), "panel close explains recording continues")
@@ -1317,7 +1402,7 @@ do
 	check(hovered and full, "hover shows the full text")
 	s2.spot = oldSpot
 	UI.ShowSessions(false)
-	LazyPharmFrame:Hide()
+	slash("")
 end
 
 -- Disenchant capability: read from the character's spells at each pickup.
@@ -1464,8 +1549,9 @@ do
 	local cov = R3.coverage
 	check(#cov.issues >= 2 and P.badge.text:GetText():find(("Prices: %d issues"):format(#cov.issues), 1, true), "badge counts distinct items with price issues")
 	UI.ViewHistory(1)
+	slash("")
 	P.badge._scripts.OnClick(P.badge)
-	check(LazyPharmFrame:IsShown() and UI.viewIndex == nil and UI.filter == "prices" and LazyPharmDB.ui.section == "items", "badge opens the current Items report filtered")
+	check(visibleView() == "report" and UI.viewIndex == nil and UI.filter == "prices" and LazyPharmDB.ui.section == "items", "badge opens the current Items report filtered")
 	local listed, showAll, whyPotion, whyShard = {}, nil, nil, nil
 	local prev
 	for _, r in ipairs(shownRows()) do
@@ -1506,6 +1592,7 @@ do
 	check(UI.filter == nil and all == #M.Build(again).rows and all > #listed, "Show all returns to every item")
 	check(M.Current() == again and #again.events == events0, "filtering changes no recording state")
 	-- Old sessions without timed facts show recent pace as unavailable.
+	slash("")
 	local saved = again.recent
 	again.recent = nil
 	Panel.Refresh()
@@ -1514,21 +1601,7 @@ do
 	Panel.Refresh()
 end
 
--- Pin limit: a fourth pin is refused with an explanation, nothing evicted.
-do
-	for _, id in ipairs({ 3385, 14344, 99999 }) do
-		M.TogglePin(id)
-	end
-	Panel.Refresh()
-	check(#M.Pins() == 3 and P.items[1].name:GetText():find("Mana Potion") and P.items[3].name:GetText():find("item:99999", 1, true)
-		and P.items[3].rate:GetText() == "0/h", "three pins fill the list in pin order; zero-gain pin without item data shows 0/h")
-	local ok, msg = M.TogglePin(2772)
-	check(not ok and msg:find("unpin") and #M.Pins() == 3, "fourth pin refused")
-	for _, id in ipairs({ 3385, 14344, 99999 }) do
-		M.TogglePin(id)
-	end
-	check(#M.Pins() == 0, "pins cleared")
-end
+ladder("recording after reload: ")
 
 -- Pause books a bag change still settling instead of rebasing it away.
 do
@@ -1548,7 +1621,9 @@ slash("prune 0")
 check(#M.History() == 0 and M.Current() == again, "explicit prune keeps the current run")
 
 -- Receipts keep the AH quote captured at pickup.
-M.Stop()
+slash("stop")
+check(visibleView() == "report" and again.state == "stopped", "/lph stop shows the report in place of the panel")
+slash("")
 local liveQuote = 100
 _G.Auctionator = { API = { v1 = {
 	GetAuctionPriceByItemID = function(_, id)

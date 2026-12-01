@@ -1466,7 +1466,7 @@ test("items whose data is still loading: zero net builds, nonzero net stays unpr
 end)
 
 ------------------------------------------------------------------------------
--- 15. Live panel: value ranking, pins, recent pace and price issues
+-- 15. Live panel: value ranking, recent pace and price issues
 ------------------------------------------------------------------------------
 
 -- Acquisition values as Main.AcquisitionValue captures them.
@@ -1513,17 +1513,24 @@ test("items rank by gross value acquired at pickup, not quantity or net", functi
 	eq(list[3].unknown, 2, "unknown is not zero value")
 end)
 
-test("pins: at most three distinct item IDs per character, normalized", function()
-	local db = Store.Normalize({ chars = { k = { pins = { CLOTH, "x", CLOTH, 4.5, -1, ORE, HERB, GEM } }, j = { pins = "bad" } } })
+test("retired pins are dropped from every character; runs and future schemas kept", function()
+	local s = fresh({ [CLOTH] = 3 }, 0, 0)
+	s:In(CLOTH, 2, "loot", { at = 10 })
+	local stopped = fresh({}, 0, 0)
+	stopped:Stop(20)
+	local db = Store.Normalize({ chars = {
+		k = { pins = { CLOTH, ORE }, current = s, history = { stopped }, keep = 1 },
+		j = { pins = "bad", keep = 2 },
+		other = "not a table",
+	} })
+	check(db.chars.k.pins == nil and db.chars.j.pins == nil, "pins retired for every character")
+	check(db.chars.k.keep == 1 and db.chars.j.keep == 2 and db.chars.other == "not a table", "other character data untouched")
 	local c = Store.Char(db, "k")
-	eq(table.concat(c.pins, ","), table.concat({ CLOTH, ORE, HERB }, ","), "invalid, duplicate and excess pins dropped in order")
-	eq(#Store.Char(db, "j").pins, 0, "corrupt pins reset")
-	eq(Store.TogglePin(c, GEM), "full", "a fourth pin is refused")
-	eq(#c.pins, 3, "nothing evicted")
-	eq(Store.TogglePin(c, ORE), "unpinned", "unpin")
-	eq(Store.TogglePin(c, GEM), "pinned", "then pin")
-	eq(table.concat(c.pins, ","), table.concat({ CLOTH, HERB, GEM }, ","), "pin order kept")
-	eq(#Store.Char(db, "new").pins, 0, "new character has no pins")
+	check(c.pins == nil and c.current and c.current.items[CLOTH] and #c.history == 1, "current run and history kept")
+	check(Store.TogglePin == nil and Store.Unpin == nil and Store.MAX_PINS == nil, "no pin store API")
+	local future = { schema = Store.SCHEMA + 1, chars = { k = { pins = { CLOTH } } } }
+	local fdb, ro = Store.Normalize(future)
+	check(ro and fdb.chars.k.pins[1] == CLOTH, "a newer schema keeps its pins untouched")
 end)
 
 test("recent pace: warmup, window expiry, expenses, inputs used now, pause and stop", function()
@@ -1708,14 +1715,13 @@ test("price edits", function()
 end)
 
 test("panel view preference", function()
-	eq(Store.Normalize({}).ui.panel.mode, "standard", "default view is Standard")
+	eq(Store.Normalize({}).ui.panel.mode, "standard", "default view is Normal (saved as standard)")
 	eq(Store.Normalize({ ui = { panel = { mode = "mini" } } }).ui.panel.mode, "mini", "Mini kept")
-	eq(Store.Normalize({ ui = { panel = { mode = "huge" } } }).ui.panel.mode, "standard", "invalid view falls back to Standard")
+	eq(Store.Normalize({ ui = { panel = { mode = "huge" } } }).ui.panel.mode, "standard", "invalid view falls back to Normal")
+	eq(Store.Normalize({ ui = { panel = { mode = "report" } } }).ui.panel.mode, "standard", "the report is never a saved panel view")
 	local future = { schema = Store.SCHEMA + 1, ui = { panel = { mode = "huge" } } }
 	local db, ro = Store.Normalize(future)
 	check(ro and db.ui.panel.mode == "huge", "a newer schema is left untouched")
-	local c = { pins = { 1, 2 } }
-	check(Store.Unpin(c, 1) and not Store.Unpin(c, 1) and #c.pins == 1 and c.pins[1] == 2, "unpin removes only a pinned item, never pins")
 end)
 
 print(("%d passed, %d failed"):format(passed, failed))
