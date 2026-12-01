@@ -1,8 +1,9 @@
 local _, ns = ...
 
 -- The small session panel: recording state, the estimated net per hour and
--- total, the top acquired-item rates of the current session, Start/Stop and a
--- button for the full report. It reads the same Report model as the report.
+-- total, the last 10 minutes' net per hour, a price coverage badge, pinned and
+-- most valuable acquired items of the current session, Start/Pause/Resume, Stop
+-- and a button for the full report. It reads the same Report model as the report.
 local Panel = {}
 ns.Panel = Panel
 
@@ -10,54 +11,45 @@ local Money, Report, F = ns.Money, ns.Report, ns.UI.Format
 
 local frame, db
 local dirty = true
-local WIDTH, HEIGHT = 300, 186
+local WIDTH, HEIGHT = 300, 202
 local ITEM_LINES = 3
-local LIST_Y = -70 -- list header; item lines follow
+local LIST_Y = -86 -- list header and price badge; item lines follow
 
 local function main()
 	return ns.Main
 end
 
 ------------------------------------------------------------------------------
--- Acquired-item rates
+-- Acquired items: pins first, then by gross value acquired
 ------------------------------------------------------------------------------
 
--- Sources of items gained this session, of any item class. Purchases and
--- transfers (mail, bank, trade) are not gains; opening and paused stock never
--- reach inBy. Unknown-source gains are listed under that honest label.
-local ACQUIRED = { loot = true, skinning = true, mining = true, herbalism = true, fishing = true, disenchant = true, crafting = true, unknown = true }
-
--- Gross units acquired per active hour for each item of report R, one entry
--- per item, highest quantity first. Later use or sale does not lower the rate.
-function Panel.Items(R)
-	local out = {}
-	for _, row in ipairs(R.rows) do
-		local qty = 0
-		for src in pairs(ACQUIRED) do
-			qty = qty + (row.inBy[src] or 0)
+-- The panel's item list for report R: the pinned item IDs in pin order (an
+-- item not acquired this session shows zero), then Report.Acquired without
+-- duplicates. info(id) -> item info or nil names pinned items not in R.
+function Panel.Items(R, pins, info)
+	local ranked = Report.Acquired(R)
+	local byID = {}
+	for _, e in ipairs(ranked) do
+		byID[e.itemID] = e
+	end
+	local out, pinned = {}, {}
+	for _, id in ipairs(pins or {}) do
+		local e = byID[id]
+		if not e then
+			local row = R.byID and R.byID[id]
+			local i = (row and row.info) or (info and info(id))
+			e = { itemID = id, name = (i and i.name) or (row and row.name) or ("item:" .. id), qty = 0, unknown = 0,
+				perHour = R.active > 0 and 0 or nil, row = row }
 		end
-		if qty > 0 then
-			local perHour = ns.PerHour(qty, R.active)
-			out[#out + 1] = {
-				itemID = row.itemID,
-				name = (row.info and row.info.name) or row.name,
-				qty = qty,
-				perHour = perHour,
-				stackSize = row.stackSize,
-				stacksPerHour = row.stackSize and perHour and perHour / row.stackSize or nil,
-				row = row,
-			}
+		e.pinned = true
+		pinned[id] = true
+		out[#out + 1] = e
+	end
+	for _, e in ipairs(ranked) do
+		if not pinned[e.itemID] then
+			out[#out + 1] = e
 		end
 	end
-	table.sort(out, function(a, b)
-		if a.qty ~= b.qty then
-			return a.qty > b.qty
-		end
-		if a.name ~= b.name then
-			return a.name < b.name
-		end
-		return a.itemID < b.itemID
-	end)
 	return out
 end
 
@@ -194,14 +186,32 @@ local function create()
 	hover(head)
 	frame.head = head
 
+	-- Recent pace: the last 10 minutes of active recording time.
+	local recent = CreateFrame("Frame", nil, frame)
+	recent:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, -66)
+	recent:SetSize(WIDTH - 20, 14)
+	recent.label = text(recent, "GameFontNormalSmall", 0, -1, 80)
+	recent.value = text(recent, "GameFontHighlightSmall", 80, -1, WIDTH - 20 - 80, "RIGHT")
+	hover(recent)
+	frame.recent = recent
+
 	frame.listLabel = text(frame, "GameFontNormalSmall", 10, LIST_Y, 120)
 	frame.listLabel:SetText("Top items")
-	frame.listRate = text(frame, "GameFontNormalSmall", WIDTH - 10 - 120, LIST_Y, 120, "RIGHT")
-	frame.listRate:SetText("Acquired/h")
+
+	-- Price coverage badge: opens the Items report filtered to price issues.
+	local badge = CreateFrame("Button", nil, frame)
+	badge:SetPoint("TOPLEFT", frame, "TOPLEFT", WIDTH - 10 - 150, LIST_Y + 1)
+	badge:SetSize(150, 14)
+	badge.text = text(badge, "GameFontNormalSmall", 0, -1, 150, "RIGHT")
+	hover(badge)
+	badge:SetScript("OnClick", function()
+		ns.UI.OpenPriceIssues()
+	end)
+	frame.badge = badge
 
 	frame.items = {}
 	for i = 1, ITEM_LINES do
-		local m = CreateFrame("Frame", nil, frame)
+		local m = CreateFrame("Button", nil, frame)
 		m:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, LIST_Y - 16 - (i - 1) * 17)
 		m:SetSize(WIDTH - 20, 16)
 		m.icon = m:CreateTexture(nil, "ARTWORK")
@@ -210,6 +220,14 @@ local function create()
 		m.name = text(m, "GameFontHighlight", 18, -2, WIDTH - 20 - 18 - 70)
 		m.rate = text(m, "GameFontHighlight", WIDTH - 20 - 70, -2, 70, "RIGHT")
 		hover(m)
+		-- Clicking an item pins or unpins it.
+		m:SetScript("OnClick", function(self)
+			if self.itemID then
+				act(function()
+					return main().TogglePin(self.itemID)
+				end)
+			end
+		end)
 		frame.items[i] = m
 	end
 	local more = CreateFrame("Frame", nil, frame)
@@ -219,10 +237,15 @@ local function create()
 	hover(more)
 	frame.more = more
 
+	-- One primary control: Start a run, Pause it while recording, Resume it.
 	frame.start = button("Start", 76, function()
 		local M = main()
 		local cur = M.Current()
 		local before = #M.History()
+		if cur and cur.state == "recording" then
+			act(M.Pause)
+			return
+		end
 		act(cur and cur.state == "paused" and M.Resume or M.Start)
 		-- Starting archives a stopped run; keep an open history view on the same run.
 		if ns.UI.viewIndex and #M.History() > before then
@@ -250,40 +273,57 @@ end
 ------------------------------------------------------------------------------
 
 local function itemTip(e)
-	local tip = { e.name, ("Acquired %d (%s/h)"):format(e.qty, F.rate(e.perHour)) }
-	if e.stacksPerHour then
-		tip[#tip + 1] = ("%s stacks/h (stack of %d)"):format(F.rate(e.stacksPerHour), e.stackSize)
-	end
-	local parts = {}
-	for _, src in ipairs(ns.SortedKeys(e.row.inBy)) do
-		if ACQUIRED[src] and e.row.inBy[src] > 0 then
-			parts[#parts + 1] = ("%s %d"):format(Report.SOURCE_LABEL[src] or src, e.row.inBy[src])
+	local tip = { e.name }
+	if e.qty == 0 then
+		tip[#tip + 1] = "Pinned; none acquired this session"
+	else
+		tip[#tip + 1] = ("Acquired %d (%s/h)"):format(e.qty, F.rate(e.perHour))
+		if e.stacksPerHour then
+			tip[#tip + 1] = ("%s stacks/h (stack of %d)"):format(F.rate(e.stacksPerHour), e.stackSize)
 		end
+		if e.value == nil then
+			tip[#tip + 1] = "Value acquired: unknown (no price at pickup)"
+		else
+			tip[#tip + 1] = ("Value acquired %s (%s)%s"):format(F.gold(e.value), F.goldRate(e.valuePerHour),
+				e.unknown > 0 and (", partial: %d unit(s) unpriced"):format(e.unknown) or "")
+		end
+		local parts = {}
+		for _, src in ipairs(ns.SortedKeys(e.row.inBy)) do
+			if Report.ACQUIRED[src] and e.row.inBy[src] > 0 then
+				parts[#parts + 1] = ("%s %d"):format(Report.SOURCE_LABEL[src] or src, e.row.inBy[src])
+			end
+		end
+		tip[#tip + 1] = "From " .. table.concat(parts, ", ")
 	end
-	tip[#tip + 1] = "From " .. table.concat(parts, ", ")
+	tip[#tip + 1] = Money.Colorize(e.pinned and "Click to unpin" or "Click to pin to the top of this list", "unknown")
 	return tip
 end
 
 local function showItems(R)
-	local list = R and Panel.Items(R) or {}
+	local list = R and Panel.Items(R, main().Pins(), main().ItemInfo) or {}
 	for i, m in ipairs(frame.items) do
 		local e = list[i]
 		if e then
 			local tex = icon(e.itemID)
 			m.icon:SetTexture(tex)
 			m.icon:SetShown(tex ~= nil)
-			m.name:SetText(e.name)
-			m.rate:SetText(e.perHour and (F.rate(e.perHour) .. "/h") or F.rate(nil))
+			m.name:SetText((e.pinned and (ns.UI.PIN .. " ") or "") .. e.name)
+			local r = e.perHour and (F.rate(e.perHour) .. "/h") or "--"
+			if e.qty > 0 and e.unknown > 0 then
+				r = r .. Money.Colorize("*", "risk") -- value partly or wholly unknown
+			end
+			m.rate:SetText(r)
 			m.tip = itemTip(e)
+			m.itemID = e.itemID
 			m:Show()
 		elseif i == 1 and R then
 			m.icon:Hide()
 			m.name:SetText(Money.Colorize("No items yet", "unknown"))
 			m.rate:SetText("")
-			m.tip = nil
+			m.tip, m.itemID = nil, nil
 			m:Show()
 		else
-			m.tip = nil
+			m.tip, m.itemID = nil, nil
 			m:Hide()
 		end
 	end
@@ -294,12 +334,62 @@ local function showItems(R)
 		for i = ITEM_LINES + 1, #list do
 			tip[#tip + 1] = ("%s %s/h"):format(list[i].name, F.rate(list[i].perHour))
 		end
+		tip[#tip + 1] = Money.Colorize("Pin one from the full report's Items list to show it here", "unknown")
 		frame.more.tip = tip
 		frame.more:Show()
 	else
 		frame.more.tip = nil
 		frame.more:Hide()
 	end
+end
+
+local function showRecent(R)
+	local r = frame.recent
+	r.label:SetText("Last 10m")
+	if not R then
+		r.value:SetText("")
+		r.tip = nil
+		return
+	end
+	local c = R.recent
+	if c.unavailable then
+		r.value:SetText(Money.Colorize("n/a", "unknown"))
+		r.tip = { "Recent pace unavailable: this session was " .. c.unavailable .. "." }
+		return
+	end
+	local v = F.goldRate(c.perHour) .. (c.complete and "" or Money.Colorize("*", "risk"))
+	if c.warming and c.perHour then
+		v = Money.Colorize("warming ", "unknown") .. v
+	end
+	r.value:SetText(v)
+	r.tip = {
+		"Estimated net value per hour over the last 10 minutes of active recording time: the same cash and item values as the session rate, counted when they happened. Paused time is excluded; deaths, travel and idle time count.",
+		c.warming and ("Covers %s of recording so far."):format(ns.Duration(c.span)) or ("Covers the last %s: %s."):format(ns.Duration(c.span), F.gold(c.net, true)),
+		c.complete and "All flows in the window are priced." or Money.Colorize(("%d item(s) in the window unpriced: incomplete."):format(#c.unpriced), "risk"),
+	}
+end
+
+local function showBadge(R)
+	local b = frame.badge
+	if not R then
+		b.text:SetText(Money.Colorize("Prices: --", "unknown"))
+		b:SetEnabled(false)
+		b.tip = { "No session: price coverage shows once a run records items." }
+		return
+	end
+	b:SetEnabled(true)
+	local c = R.coverage
+	local n = #c.issues
+	if n == 0 then
+		b.text:SetText(Money.Colorize("Prices: OK", "gain"))
+	else
+		b.text:SetText(Money.Colorize(("Prices: %d issue%s"):format(n, n == 1 and "" or "s"), "risk"))
+	end
+	b.tip = {
+		n == 0 and "Every item flow has a current price." or ("%d item(s) with price issues:"):format(n),
+		("Unpriced %d, stale or undated quote %d, valued without a missing AH or DE price %d"):format(#c.unpriced, #c.stale, #c.gaps),
+		Money.Colorize("Click to list them in the Items report", "unknown"),
+	}
 end
 
 function Panel.Refresh()
@@ -309,9 +399,11 @@ function Panel.Refresh()
 	dirty = false
 	local cur = main().Current()
 	local R = cur and main().Build(cur)
-	frame.start:SetText(cur and cur.state == "paused" and "Resume" or "Start")
-	frame.start:SetEnabled(not (cur and cur.state == "recording"))
-	frame.stop:SetEnabled(cur ~= nil and cur.state ~= "stopped")
+	local state = cur and cur.state
+	frame.start:SetText(state == "recording" and "Pause" or (state == "paused" and "Resume" or "Start"))
+	frame.stop:SetEnabled(cur ~= nil and state ~= "stopped")
+	showRecent(R)
+	showBadge(R)
 	if not R then
 		frame.state:SetText("Idle")
 		frame.headLabel:SetText("No session yet")

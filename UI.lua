@@ -155,6 +155,16 @@ local function coverageText(R)
 	return "Coverage: " .. table.concat(parts, "; ") .. "."
 end
 
+-- Recent pace: net per hour over the last 10 minutes of active recording time.
+local function recentText(R)
+	local c = R.recent
+	if c.unavailable then
+		return Money.Colorize("unavailable: " .. c.unavailable, "unknown")
+	end
+	return goldRate(c.perHour) .. ("  (%s over %s%s)"):format(gold(c.net, true), ns.Duration(c.span), c.warming and ", warming up" or "")
+		.. (c.complete and "" or Money.Colorize("  incomplete", "risk"))
+end
+
 local sections = {}
 
 function sections.overview(R)
@@ -165,6 +175,7 @@ function sections.overview(R)
 	kv(lines, "Started", date and date("%Y-%m-%d %H:%M", s.startedAt) or tostring(s.startedAt))
 	kv(lines, "Active time", ns.Duration(R.active) .. (R.warming and " (rates warming up)" or ""))
 	kv(lines, "Estimated net value", gold(R.net, true) .. "  " .. goldRate(R.netPerHour) .. (R.complete and "" or Money.Colorize("  incomplete", "risk")))
+	kv(lines, "Last 10 minutes", recentText(R))
 	kv(lines, "  Actual wallet change", gold(R.wallet.change, true) .. (R.wallet.transfers ~= 0 and ("  (transfers " .. gold(R.wallet.transfers, true) .. " excluded)") or ""))
 	kv(lines, "  Estimated inventory change", gold(R.inventory, true) .. ("  (vendor %s, AH %s, DE %s)"):format(gold(R.vendorPart, true), gold(R.ahPart, true), gold(R.dePart, true)))
 	local sc = R.scenarios
@@ -200,27 +211,75 @@ local ITEM_COLS = {
 	{ w = 110, title = "AH unit" }, { w = 110, title = "Vendor unit" }, { w = 120, title = "Contribution" },
 }
 
+-- Marks an item pinned to the small panel.
+local PIN = "|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_1:12:12:0:0|t"
+UI.PIN = PIN
+
+-- Why an item is listed among price issues: the problem, the chosen route and
+-- value if there is one, quote age and the routes that could not be priced.
+local function issueText(R, row)
+	local why = R.coverage.why[row.itemID] or {}
+	local parts = {}
+	if why.unpriced then
+		parts[#parts + 1] = Money.Colorize("No usable value", "risk") .. (row.valueReason and (": " .. row.valueReason) or "")
+	else
+		parts[#parts + 1] = ("Valued at %s, %s"):format(row.basis or "?", gold(row.contribution, true))
+	end
+	if why.stale then
+		parts[#parts + 1] = Money.Colorize(row.valueStatus == "unknown-age" and "quote age unknown" or "stale quote", "risk")
+			.. (row.ahAgeDays and (" (" .. ns.Prices.AgeText(row.ahAgeDays) .. ")") or "")
+	end
+	if why.gap then
+		local missing = {}
+		for route in tostring(row.gap):gmatch("[^%s,+]+") do
+			missing[#missing + 1] = route == "DE" and "DE material quotes missing" or (route == "AH" and "AH price missing" or (route .. " missing"))
+		end
+		parts[#parts + 1] = (row.vendorUnit and row.vendorUnit > 0 and not why.unpriced and "vendor value available; " or "") .. table.concat(missing, ", ")
+	end
+	return "      " .. table.concat(parts, "; ")
+end
+
 function sections.items(R)
 	local lines = { { header = true } }
 	for i, c in ipairs(ITEM_COLS) do
 		lines[1][i] = c.title
 	end
-	for _, row in ipairs(R.rows) do
+	local pins = {}
+	for _, id in ipairs(main().Pins()) do
+		pins[id] = true
+	end
+	local filter = UI.filter == "prices" and R.coverage.why or nil
+	if filter then
+		local n = #R.coverage.issues
 		lines[#lines + 1] = {
-			itemText(row),
-			signed(row.inQty),
-			row.outQty > 0 and ("-" .. row.outQty) or "0",
-			signed(row.net),
-			rate(row.gainedPerHour),
-			row.stackSize and rate(row.stacksPerHour) or Money.Colorize("unknown", "unknown"),
-			row.basis or "?",
-			row.ahUnit and gold(row.ahUnit) or Money.Colorize(row.ahReason or "?", "unknown"),
-			row.vendorUnit and gold(row.vendorUnit) or "?",
-			row.contribution and gold(row.contribution, true) or Money.Colorize(row.valueReason or "unpriced", "unknown"),
-			itemID = row.itemID,
-			row = row,
+			span = true,
+			showAll = true,
+			Money.Colorize(n == 0 and "No price issues in this report." or ("Showing %d item(s) with price issues."):format(n), "risk") .. "  " .. Money.Colorize("[Show all]", "gain"),
 		}
 	end
+	for _, row in ipairs(R.rows) do
+		if not filter or filter[row.itemID] then
+			lines[#lines + 1] = {
+				(pins[row.itemID] and (PIN .. " ") or "") .. itemText(row),
+				signed(row.inQty),
+				row.outQty > 0 and ("-" .. row.outQty) or "0",
+				signed(row.net),
+				rate(row.gainedPerHour),
+				row.stackSize and rate(row.stacksPerHour) or Money.Colorize("unknown", "unknown"),
+				row.basis or "?",
+				row.ahUnit and gold(row.ahUnit) or Money.Colorize(row.ahReason or "?", "unknown"),
+				row.vendorUnit and gold(row.vendorUnit) or "?",
+				row.contribution and gold(row.contribution, true) or Money.Colorize(row.valueReason or "unpriced", "unknown"),
+				itemID = row.itemID,
+				row = row,
+				pin = row.itemID,
+			}
+			if filter then
+				lines[#lines + 1] = { span = true, issueText(R, row) }
+			end
+		end
+	end
+	span(lines, "Click an item to pin it to the top of the small panel (up to 3); click again to unpin.")
 	span(lines, "Each pickup is valued at its best vendor, AH or (if the character knew Disenchant) disenchant return when picked up. Hover for sources and uses.")
 	span(lines, ("Selected-route components: vendor %s (%s), AH %s (%s), DE %s. Actual vendor cash received: %s."):format(gold(R.vendorPart, true), goldRate(R.vendorPerHour),
 		gold(R.ahPart, true), goldRate(R.ahPerHour), gold(R.dePart, true), gold(R.wallet.inBy["vendor-sale"] or 0)))
@@ -466,7 +525,7 @@ local function button(parent, text, width, onClick)
 	return b
 end
 
-local function tooltip(owner, row)
+local function tooltip(owner, row, pin)
 	if not row or not GameTooltip then
 		return
 	end
@@ -486,6 +545,13 @@ local function tooltip(owner, row)
 	GameTooltip:AddLine(("Valued at %s%s"):format(row.basis or "?", row.valueReason and (" — " .. row.valueReason) or ""), 0.8, 0.8, 0.8)
 	if row.gap then
 		GameTooltip:AddLine(("Not evaluated: %s price missing; that route might be worth more"):format(row.gap), 0.8, 0.8, 0.8, true)
+	end
+	if pin then
+		local pinned = false
+		for _, id in ipairs(main().Pins()) do
+			pinned = pinned or id == row.itemID
+		end
+		GameTooltip:AddLine(pinned and "Click to unpin from the small panel" or "Click to pin to the small panel", 0.6, 0.6, 0.6)
 	end
 	GameTooltip:Show()
 end
@@ -527,7 +593,7 @@ local function getRow(i)
 	r:SetScript("OnEnter", function(self)
 		local row = self.data and self.data.row
 		if row then
-			tooltip(self, row)
+			tooltip(self, row, self.data.pin)
 		else
 			cellsTooltip(self)
 		end
@@ -542,6 +608,17 @@ local function getRow(i)
 		if d and d.open then
 			UI.sessions = false
 			UI.viewIndex = d.open > 0 and d.open or nil
+			UI.Refresh()
+		elseif d and d.pin then
+			-- Pins belong to the character's live panel, whatever report is open.
+			local _, msg = main().TogglePin(d.pin)
+			if msg then
+				ns.Print(msg)
+			end
+			UI.Refresh()
+			ns.Panel.Refresh()
+		elseif d and d.showAll then
+			UI.filter = nil
 			UI.Refresh()
 		end
 	end)
@@ -780,6 +857,7 @@ local function create()
 		local b = button(frame, TAB_LABEL[sec.key] or sec.title, TAB_W, function()
 			db.ui.section = sec.key
 			UI.sessions = false
+			UI.filter = nil
 			UI.Refresh()
 		end)
 		b:SetHeight(TAB_H)
@@ -864,6 +942,17 @@ function UI.OpenReport()
 	UI.viewIndex = nil
 	UI.sessions = false
 	UI.Show()
+end
+
+-- The current run's Items report, filtered to items with price issues. A view
+-- filter only: nothing is repriced. "Show all" (or the Items tab) clears it.
+function UI.OpenPriceIssues()
+	if not main().Current() then
+		return
+	end
+	db.ui.section = "items"
+	UI.filter = "prices"
+	UI.OpenReport()
 end
 
 -- The flat session history list.

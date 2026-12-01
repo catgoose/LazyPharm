@@ -50,6 +50,10 @@ Report.SOURCE_LABEL = {
 	unknown = "Unknown source",
 }
 Report.MATERIAL_GROUPS = { "skinning", "mining", "herbalism", "fishing", "disenchant", "crafting", "loot", "unknown" }
+-- Sources of items acquired this session, for per-item rates and ranking.
+-- Purchases and transfers are not acquisitions; opening and paused stock never
+-- reach these sources. Unknown-source gains count under that honest label.
+Report.ACQUIRED = { loot = true, skinning = true, mining = true, herbalism = true, fishing = true, disenchant = true, crafting = true, unknown = true }
 
 local BOUND = Valuation.BOUND
 
@@ -180,7 +184,19 @@ local function farmQty(it)
 	return n
 end
 
-local function itemRow(s, id, it, env, active)
+local function acquiredQty(it)
+	local n = 0
+	for src, q in pairs(it.inBy) do
+		if Report.ACQUIRED[src] then
+			n = n + q
+		end
+	end
+	return n
+end
+
+-- recentFrom: active-time offset where the recent window starts, nil if the
+-- run has no recent pace.
+local function itemRow(s, id, it, env, active, recentFrom)
 	local info = env.info(id, it.link)
 	local row = {
 		itemID = id,
@@ -196,6 +212,7 @@ local function itemRow(s, id, it, env, active)
 		prof = it.prof,
 		current = s:Expected(id),
 		farmIn = farmQty(it),
+		acquiredQty = acquiredQty(it),
 	}
 	row.net = row.inQty - row.outQty
 	row.transferIn = transferQty(it.inBy)
@@ -212,8 +229,24 @@ local function itemRow(s, id, it, env, active)
 	end
 	if not info then
 		row.valueStatus, row.valueReason = "pending", "item data pending"
+		row.acquiredValue, row.acquiredUnknown = 0, row.acquiredQty
 		if row.resourceNet == 0 then
 			row.contribution, row.parts = 0, {}
+		end
+		if recentFrom then
+			-- Only flows inside the window matter; any nonzero one is unpriced.
+			local n = 0
+			for _, lot in ipairs(Session.Lots(it)) do
+				if lot.t and lot.t >= recentFrom and lot.src ~= "opening" and lot.src ~= "paused" and not Session.TRANSFER[lot.src] then
+					n = n + lot.q
+				end
+			end
+			for _, d in ipairs(it.draws) do
+				if d.t and d.t >= recentFrom and d.why ~= "paused" and not Session.TRANSFER[d.why] then
+					n = n - d.n
+				end
+			end
+			row.recentValue = n == 0 and 0 or nil
 		end
 		return row
 	end
@@ -291,6 +324,24 @@ local function itemRow(s, id, it, env, active)
 	end
 	local parts = {}
 	row.contribution, row.unpricedReason = value(net, parts)
+	-- The same net, limited to flows inside the recent window.
+	if recentFrom then
+		local recent = {}
+		for i, lot in ipairs(lots) do
+			if gain(lot) and lot.t and lot.t >= recentFrom then
+				recent[i] = (recent[i] or 0) + lot.q
+			end
+		end
+		for _, d in ipairs(it.draws) do
+			if valued(d.why) and d.t and d.t >= recentFrom then
+				local key = d.lot or 0
+				recent[key] = (recent[key] or 0) - d.n
+			end
+		end
+		local saved = status
+		row.recentValue = value(recent)
+		status = saved
+	end
 	row.valueStatus = row.contribution and status or "incomplete"
 	row.valueReason = row.unpricedReason or statusReason(status)
 	if row.contribution then
@@ -313,6 +364,20 @@ local function itemRow(s, id, it, env, active)
 		end
 	end
 	row.routes = routes
+	-- Gross value acquired: each acquired lot at its pickup value, kept after
+	-- the copies are sold or used. Unpriced units are counted, not zeroed.
+	local acqValue, acqUnknown = 0, 0
+	for i, lot in ipairs(lots) do
+		if Report.ACQUIRED[lot.src] then
+			local u = unit(i)
+			if u.v then
+				acqValue = acqValue + lot.q * u.v
+			else
+				acqUnknown = acqUnknown + lot.q
+			end
+		end
+	end
+	row.acquiredValue, row.acquiredUnknown = acqValue, acqUnknown
 	local keys = ns.SortedKeys(next(routes) and routes or parts)
 	row.basis = #keys == 1 and keys[1] or (#keys > 1 and "Mixed") or (not best and disp) or nil
 	local gapKeys = ns.SortedKeys(gaps)
@@ -469,11 +534,35 @@ function Report.Build(s, env)
 		coverage = { unpriced = {}, stale = {}, pending = 0, gaps = {} },
 	}
 	local cov = R.coverage
+	-- Recent pace: the last Session.RECENT seconds of active recording time, or
+	-- the tracked time so far while warming up.
+	local rc = s.recent
+	local recent
+	if rc then
+		local from = math.max(active - Session.RECENT, rc.from)
+		recent = { from = from, span = math.max(0, active - from), net = 0, unpriced = {} }
+		recent.warming = recent.span < Session.RECENT
+		for _, c in ipairs(rc.cash) do
+			if c.t >= from then
+				recent.net = recent.net + c.m
+			end
+		end
+	else
+		recent = { unavailable = "recorded before recent pace tracking" }
+	end
+	R.recent = recent
 	local vendorPart, ahPart, dePart, inventory = 0, 0, 0, 0
 	for _, id in ipairs(ns.SortedKeys(s.items)) do
 		local it = s.items[id]
 		if sum(it.inBy) > 0 or sum(it.outBy) > 0 then
-			local row = itemRow(s, id, it, env, active)
+			local row = itemRow(s, id, it, env, active, recent.from)
+			if recent.from then
+				if row.recentValue then
+					recent.net = recent.net + row.recentValue
+				else
+					recent.unpriced[#recent.unpriced + 1] = id
+				end
+			end
 			R.rows[#R.rows + 1] = row
 			R.byID[id] = row
 			if row.contribution then
@@ -514,6 +603,27 @@ function Report.Build(s, env)
 	R.net = R.wallet.change - R.wallet.transfers + inventory
 	R.complete = #cov.unpriced == 0
 	R.netPerHour = ns.PerHour(R.net, active)
+	if recent.from then
+		recent.complete = #recent.unpriced == 0
+		recent.perHour = ns.PerHour(recent.net, recent.span)
+	end
+	-- Price issues: distinct items unpriced, valued from a stale or undated
+	-- quote, or valued without a route whose price was missing.
+	local why, issues = {}, {}
+	local function issue(list, key)
+		for _, id in ipairs(list) do
+			if not why[id] then
+				why[id] = {}
+				issues[#issues + 1] = id
+			end
+			why[id][key] = true
+		end
+	end
+	issue(cov.unpriced, "unpriced")
+	issue(cov.stale, "stale")
+	issue(cov.gaps, "gap")
+	table.sort(issues)
+	cov.issues, cov.why = issues, why
 	R.netPerAliveHour = alive > 0 and ns.PerHour(R.net, alive) or nil
 	R.vendorPerHour = ns.PerHour(vendorPart, active)
 	R.ahPerHour = ns.PerHour(ahPart, active)
@@ -694,6 +804,51 @@ function Report.Scenarios(R, s, env)
 	S.diffMin, S.diffMax = S.deMin - S.intact, S.deMax - S.intact
 	S.source = Rules.SOURCE_NOTE
 	return S
+end
+
+-- Acquired items of report R ranked by gross value acquired: priced value
+-- first (a partly priced item by its known subtotal), then items with no known
+-- value, then quantity, name and item ID. One entry per item with
+-- { itemID, name, qty, value, unknown, perHour, valuePerHour, stackSize,
+--   stacksPerHour, row }.
+function Report.Acquired(R)
+	local out = {}
+	for _, row in ipairs(R.rows) do
+		local qty = row.acquiredQty or 0
+		if qty > 0 then
+			local perHour = ns.PerHour(qty, R.active)
+			local unknown = row.acquiredUnknown or qty
+			local value = unknown < qty and (row.acquiredValue or 0) or nil
+			out[#out + 1] = {
+				itemID = row.itemID,
+				name = (row.info and row.info.name) or row.name,
+				qty = qty,
+				value = value,
+				unknown = unknown,
+				perHour = perHour,
+				valuePerHour = value and ns.PerHour(value, R.active) or nil,
+				stackSize = row.stackSize,
+				stacksPerHour = row.stackSize and perHour and perHour / row.stackSize or nil,
+				row = row,
+			}
+		end
+	end
+	table.sort(out, function(a, b)
+		if (a.value ~= nil) ~= (b.value ~= nil) then
+			return a.value ~= nil
+		end
+		if a.value and a.value ~= b.value then
+			return a.value > b.value
+		end
+		if a.qty ~= b.qty then
+			return a.qty > b.qty
+		end
+		if a.name ~= b.name then
+			return a.name < b.name
+		end
+		return a.itemID < b.itemID
+	end)
+	return out
 end
 
 ------------------------------------------------------------------------------

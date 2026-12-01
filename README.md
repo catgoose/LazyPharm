@@ -46,18 +46,39 @@ put it and whether it was open. It shows:
 - **Est. net/h**, the same estimate as the full report, with the session's
   estimated **Total** below it. A `*` marks an incomplete estimate; hover for
   what is missing;
-- **Top items**: up to three items by units acquired per hour, such as
-  `Thick Leather 27/h`. Any item counts: mob loot, gathered or fished items,
-  disenchant materials and things you created. Rates are gross: an item you
-  used or sold later still counts as acquired. Purchases, mail, bank and trade
-  are not counted. An item whose source LazyPharm could not establish still
-  counts, shown as **Unknown source** in its hover. Hover an item for stacks per
-  hour and its sources.
-  `+N more` lists the rest.
+- **Last 10m**: the estimated net per hour over the last 10 minutes of active
+  recording time, using the same cash and item values as the session rate,
+  counted when they happened. Paused time does not count; deaths, travel and
+  idle time do. Until 10 minutes have been recorded it shows **warming** and
+  divides by the time recorded so far (hover for the exact span). A `*` marks
+  an unpriced flow inside the window. It freezes while paused and at Stop.
+  Sessions recorded before this version show `n/a`;
+- **Prices**: `Prices: OK`, or how many items have a price issue: no usable
+  value, a stale or undated AH quote, or a value chosen without a missing AH or
+  disenchant-material price. Hover for the breakdown; click it to open the
+  Items report listing only those items, with why each is listed. **Show all**
+  (or the Items tab) returns to every item. The filter only changes the view;
+  nothing is repriced;
+- **Top items**: up to three items by the estimated value you acquired, each
+  pickup at the value it had when picked up, shown with units acquired per
+  hour, such as `Thick Leather 27/h`. Any item counts: mob loot, gathered or
+  fished items, disenchant materials and things you created. Ranks and rates
+  are gross: an item you used or sold later still counts as acquired.
+  Purchases, mail, bank and trade are not counted. An item whose source
+  LazyPharm could not establish still counts, shown as **Unknown source** in
+  its hover. An item with no price at pickup is listed after priced ones, never
+  as worth zero; a `*` marks a partly or wholly unpriced item. Hover an item for
+  stacks per hour, value acquired and its sources. `+N more` lists the rest.
+- **Pins**: click an item on the panel, or in the full report's **Items**
+  list, to pin it to the top of the panel (marked with a star); click again to
+  unpin. Up to three items per character stay pinned across sessions and
+  reloads. A pinned item not acquired this session shows `0/h`. With three
+  pinned, unpin one before pinning another.
 
-**Start** begins a run (**Resume** when paused) and is unavailable while
-recording. **Stop** freezes the run and keeps the panel open with the final
-figures. **Full report** opens the full report of the current run.
+The first button is **Start** with no run or a stopped one, **Pause** while
+recording and **Resume** while paused; pausing books any bag change that was
+still settling first. **Stop** freezes the run and keeps the panel open with the
+final figures. **Full report** opens the full report of the current run.
 
 Completed sessions are kept per character until you delete them. **Sessions**
 in the full report (or `/lph history`) lists every session, newest first, with
@@ -124,14 +145,15 @@ of buttons choose the section. Hover a section button for its full name. Tables
 too wide for the window, such as **Items**, scroll sideways with the bar under
 the table. Hover a cut-off name to read it in full. The sections are:
 
-1. **Overview**: session name, date, net value, actual wallet change, the
-   estimated inventory change, yields by source, deaths, coverage notes, where
-   the session started, and the rolling table (**Metric / + In / - Out / Net
+1. **Overview**: session name, date, net value, the last 10 minutes' rate,
+   actual wallet change, the estimated inventory change, yields by source,
+   deaths, coverage notes, where the session started, and the rolling table (**Metric / + In / - Out / Net
    change / Net per hour**).
 2. **Items**: every item with in, out and net; gained/hour; stacks/hour (from
    the item's real stack size, or `unknown`); the route it was valued at
    (Vendor, AH, DE or Mixed); AH and vendor unit prices; and its value
-   contribution. Hover a row for its sources and uses.
+   contribution. Hover a row for its sources and uses; click a row to pin or
+   unpin it on the panel.
 3. **Materials**: yields grouped by Skinning, Mining, Herbalism,
    Fishing, Disenchanting, Crafting, Ordinary loot and Unknown source.
 4. **Disenchanting**: each observed disenchant, with its input, actual outputs and

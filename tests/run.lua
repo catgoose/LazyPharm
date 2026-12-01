@@ -1465,6 +1465,210 @@ test("items whose data is still loading: zero net builds, nonzero net stays unpr
 	end
 end)
 
+------------------------------------------------------------------------------
+-- 15. Live panel: value ranking, pins, recent pace and price issues
+------------------------------------------------------------------------------
+
+-- Acquisition values as Main.AcquisitionValue captures them.
+local function pickup(quotes, id, deOn, quoteFn)
+	local e = env(quotes)
+	return Report.PickupValue(id, INFO[id], (quoteFn or e.quote)(id), e, deOn)
+end
+
+test("items rank by gross value acquired at pickup, not quantity or net", function()
+	local s = fresh({}, 0, 0)
+	local q = { [GEM] = 20000, [CLOTH] = 100 }
+	s:In(CLOTH, 40, "loot", { at = 10, val = pickup(q, CLOTH) }) -- 40 x 95
+	s:In(GEM, 1, "loot", { at = 20, val = pickup(q, GEM) }) -- 19000
+	s:In(LEATHER, 2, "skinning", { at = 30, val = pickup({ [LEATHER] = 1000 }, LEATHER) }) -- 2 x 950
+	s:In(LEATHER, 1, "skinning", { at = 40, val = pickup({ [LEATHER] = 3000 }, LEATHER) }) -- 2850 at its own price
+	s:In(ORE, 50, "purchase", { at = 50, val = pickup({ [ORE] = 100000 }, ORE) })
+	s:In(HERB, 9, "mail", { at = 60, val = pickup({ [HERB] = 100000 }, HERB) })
+	s:Out(GEM, 1, "vendor-sale", { at = 70 })
+	local R = Report.Build(s, env({}, nil, { now = 3600 }))
+	local list = Report.Acquired(R)
+	local ids = {}
+	for i, e in ipairs(list) do
+		ids[i] = e.itemID
+	end
+	eq(table.concat(ids, ","), table.concat({ GEM, LEATHER, CLOTH }, ","), "one gem outranks forty cloth; purchases and mail are not acquisitions")
+	eq(list[1].value, 19000, "a sold item keeps its acquired value")
+	eq(list[1].qty, 1, "and its acquired quantity")
+	eq(R.byID[GEM].contribution, 0, "while its net contribution is zero")
+	eq(list[2].value, 2 * 950 + 2850, "same item at two frozen pickup prices")
+	near(list[3].valuePerHour, 3800, "value per hour")
+	-- Partly and wholly unpriced acquisitions.
+	s:In(TRASH, 1, "loot", { at = 80, val = pickup({}, TRASH) }) -- vendor 300
+	local s2 = fresh({}, 0, 0)
+	s2:In(SHARD, 3, "loot", { at = 1, val = pickup({ [SHARD] = 1000 }, SHARD) })
+	s2:In(SHARD, 5, "loot", { at = 2, val = pickup({}, SHARD) }) -- no vendor value, no AH quote at pickup
+	s2:In(77010, 2, "loot", { at = 3 }) -- item data pending
+	s2:In(77011, 9, "loot", { at = 4 })
+	R = Report.Build(s2, env({}, nil, { now = 60 }))
+	list = Report.Acquired(R)
+	eq(list[1].itemID, SHARD, "partly priced item ranks by its known subtotal")
+	eq(list[1].value, 3 * 950, "known subtotal")
+	eq(list[1].unknown, 5, "unpriced units retained")
+	check(list[2].value == nil and list[2].itemID == 77011 and list[3].itemID == 77010, "unknown values after known ones, by quantity")
+	eq(list[3].unknown, 2, "unknown is not zero value")
+end)
+
+test("pins: at most three distinct item IDs per character, normalized", function()
+	local db = Store.Normalize({ chars = { k = { pins = { CLOTH, "x", CLOTH, 4.5, -1, ORE, HERB, GEM } }, j = { pins = "bad" } } })
+	local c = Store.Char(db, "k")
+	eq(table.concat(c.pins, ","), table.concat({ CLOTH, ORE, HERB }, ","), "invalid, duplicate and excess pins dropped in order")
+	eq(#Store.Char(db, "j").pins, 0, "corrupt pins reset")
+	eq(Store.TogglePin(c, GEM), "full", "a fourth pin is refused")
+	eq(#c.pins, 3, "nothing evicted")
+	eq(Store.TogglePin(c, ORE), "unpinned", "unpin")
+	eq(Store.TogglePin(c, GEM), "pinned", "then pin")
+	eq(table.concat(c.pins, ","), table.concat({ CLOTH, HERB, GEM }, ","), "pin order kept")
+	eq(#Store.Char(db, "new").pins, 0, "new character has no pins")
+end)
+
+test("recent pace: warmup, window expiry, expenses, inputs used now, pause and stop", function()
+	local q = { [LEATHER] = 1000 }
+	local s = fresh({}, 0, 0)
+	local function build(now, quotes)
+		return Report.Build(s, env(quotes or q, nil, { now = now }))
+	end
+	local R = build(0)
+	check(R.recent.perHour == nil and R.recent.span == 0 and R.recent.warming, "time 0: no invented rate")
+	s:In(LEATHER, 1, "loot", { at = 100, val = pickup(q, LEATHER) })
+	s:Money(500, "loot", 200)
+	R = build(300)
+	eq(R.recent.span, 300, "warming window is the tracked time so far")
+	eq(R.recent.net, 1450, "cash and item gains in the window")
+	near(R.recent.perHour, 1450 * 12, "divided by the actual span, not 10 minutes")
+	check(R.recent.warming and R.recent.complete, "warming, complete")
+	s:Money(-200, "repair", 800)
+	s:Out(LEATHER, 1, "consumed", { at = 850 })
+	R = build(900)
+	eq(R.recent.from, 300, "window is the last 600 active seconds")
+	check(not R.recent.warming, "full window")
+	eq(R.recent.net, -200 - 950, "expired gains drop out; a repair and an older pickup used now count")
+	eq(R.net, 500 - 200, "session total keeps its own accounting")
+	eq(build(900, { [LEATHER] = 99999 }).recent.net, R.recent.net, "a changed AH quote invents nothing")
+	-- Pause: no time, no flows; the window freezes.
+	check(s:Pause(900), "pause")
+	check(not s:In(LEATHER, 5, "loot", { at = 950 }) and not s:Money(999, "loot", 960), "paused flows excluded")
+	R = build(5000)
+	check(R.active == 900 and R.recent.net == -1150 and R.recent.from == 300, "recent pace frozen while paused")
+	-- Changes during the break are rebased, never counted.
+	check(s:Resume(5000, { [LEATHER] = 3 }, 9300, false), "resume")
+	eq(build(5000).recent.net, -1150, "paused gains not included at Resume")
+	s:Money(100, "loot", 5100)
+	R = build(5100)
+	eq(R.recent.from, 400, "the same recording-time window continues after Resume")
+	eq(R.recent.net, -1050, "window spans the pause without counting it")
+	-- Reload: saved and loaded again, the same facts.
+	local loaded = Session.Load(ns.Copy(s))
+	eq(Report.Build(loaded, env(q, nil, { now = 5100 })).recent.net, -1050, "reload keeps the recent facts")
+	check(s:Stop(5200), "stop")
+	local stopped = build(5200)
+	R = build(99999)
+	check(R.recent.net == stopped.recent.net and R.recent.from == stopped.recent.from and R.recent.perHour == stopped.recent.perHour, "stop freezes the recent window")
+	eq(R.recent.from, 500, "final window")
+	local nxt = fresh({}, 0, 99999)
+	eq(Report.Build(nxt, env(q, nil, { now = 99999 })).recent.net, 0, "a new run starts its own window")
+end)
+
+test("recent pace: corrections, withdrawals, vendor and DE replacement, window coverage", function()
+	local q = { [LEATHER] = 1000, [SHARD] = 20000 }
+	local s = fresh({ [SWORD] = 1 }, 0, 0)
+	s:In(LEATHER, 2, "unknown", { at = 100, val = pickup(q, LEATHER) })
+	s:In(77020, 1, "loot", { at = 100 }) -- unpriced, outside the later window
+	s:Fold(900)
+	-- A late receipt relabels the source: no new income.
+	check(s:Reclassify(LEATHER, 2, "unknown", "skinning", { at = 900 }), "late source correction")
+	local R = Report.Build(s, env(q, nil, { now = 900 }))
+	eq(R.recent.net, 0, "reclassification is not income")
+	check(R.recent.complete and not R.complete, "an unpriced item outside the window leaves recent pace complete")
+	-- A provisional loss later withdrawn undoes its effect.
+	s:Out(LEATHER, 1, "unclassified", { at = 910 })
+	eq(Report.Build(s, env(q, nil, { now = 920 })).recent.net, -950, "provisional loss counted")
+	check(s:Unbook(LEATHER, 1, "unclassified", 930), "withdrawn")
+	eq(Report.Build(s, env(q, nil, { now = 930 })).recent.net, 0, "withdrawal undoes it")
+	-- Vendor sale: the item at its pickup value leaves, the observed cash arrives.
+	s:Out(LEATHER, 2, "vendor-sale", { at = 940 })
+	s:Money(300, "vendor-sale", 940)
+	eq(Report.Build(s, env(q, nil, { now = 950 })).recent.net, 300 - 1900, "vendor sale once: cash minus the sold copies")
+	-- Disenchanting opening stock: the input loss and the output gain once each.
+	local tr = s:Transform("disenchant", 960)
+	s:Out(SWORD, 1, "de-input", { at = 960, transform = tr })
+	s:In(SHARD, 1, "disenchant", { at = 961, transform = tr, val = pickup(q, SHARD) })
+	R = Report.Build(s, env(q, nil, { now = 1000 }))
+	local swordValue = R.byID[SWORD].inputValue[tr]
+	near(R.recent.net, 300 - 1900 - swordValue + 19000, "DE conversion counted once")
+	-- An unpriced loss inside the window makes it incomplete.
+	s:Out(77020, 1, "consumed", { at = 990 })
+	R = Report.Build(s, env(q, nil, { now = 1000 }))
+	check(not R.recent.complete and R.recent.unpriced[1] == 77020, "unpriced flow inside the window: incomplete")
+	-- Late receipt dedup through the observer.
+	local s2, o = fresh({}, 0, 0)
+	o.valuer = bestValuer(q, {})
+	loot(o, s2, LEATHER, 1, "x", 50)
+	loot(o, s2, LEATHER, 1, "x", 60)
+	eq(Report.Build(s2, env(q, nil, { now = 100 })).recent.net, 950, "duplicate receipt counted once")
+end)
+
+test("recent pace: old runs, raw event cap and bounded storage", function()
+	local s = Session.New({ character = "Me" }, 0, {}, 0)
+	s:Money(100, "loot", 10)
+	s:Stop(100)
+	local old = ns.Copy(s)
+	old.recent = nil
+	old = Session.Load(old)
+	local R = Report.Build(old, env({}, nil, { now = 100 }))
+	check(R.recent.unavailable and R.recent.perHour == nil, "stopped run without timed facts: unavailable")
+	eq(R.net, 100, "its totals still load")
+	local live = ns.Copy(s)
+	live.recent, live.state, live.stoppedAt = nil, "paused", nil
+	live = Session.Load(live)
+	eq(live.recent.from, 100, "an unfinished old run tracks from its observation start")
+	R = Report.Build(live, env({}, nil, { now = 100 }))
+	check(R.recent.span == 0 and R.recent.perHour == nil and R.net == 100, "no window reconstructed from aggregate totals")
+	-- The raw event cap does not limit the recent pace.
+	local cap = Session.MAX_EVENTS
+	Session.MAX_EVENTS = 1
+	local c = Session.New({ character = "Me" }, 0, {}, 0)
+	c:Money(50, "loot", 10)
+	c:In(LEATHER, 1, "loot", { at = 20, val = pickup({ [LEATHER] = 1000 }, LEATHER) })
+	Session.MAX_EVENTS = cap
+	check(c.eventsDropped > 0, "raw events beyond the cap dropped")
+	eq(Report.Build(c, env({}, nil, { now = 60 })).recent.net, 1000, "recent pace still complete")
+	-- Rolling cash facts keep only the window.
+	local b = Session.New({ character = "Me" }, 0, {}, 0)
+	for t = 1, 5000 do
+		b:Money(1, "loot", t)
+		b:Money(-1, "mail", t) -- transfers never enter the recent pace
+	end
+	check(#b.recent.cash <= Session.RECENT + 1, "bounded rolling storage: " .. #b.recent.cash)
+	R = Report.Build(b, env({}, nil, { now = 5000 }))
+	eq(R.recent.net, 601, "the last 600 seconds of cash (both ends inclusive), transfers excluded")
+end)
+
+test("price issues: distinct items across unpriced, stale and missing-route sets", function()
+	local s = fresh({}, 0, 0)
+	local stale = function(id)
+		return id == STONE and { unit = 1000, ageDays = 9 } or nil
+	end
+	s:In(STONE, 1, "loot", { at = 1, val = pickup({}, STONE, false, stale) }) -- stale AH quote
+	s:In(STONE, 1, "loot", { at = 2, val = pickup({}, STONE) }) -- no AH quote: vendor fallback, AH gap
+	s:In(LEATHER, 1, "loot", { at = 3, val = pickup({}, LEATHER) }) -- vendor fallback, AH gap
+	s:In(77030, 1, "loot", { at = 4 }) -- unpriced
+	s:In(TRASH, 1, "loot", { at = 5, val = pickup({}, TRASH) }) -- vendor trash: no gap
+	local R = Report.Build(s, env({}, nil, { now = 60 }))
+	local c = R.coverage
+	eq(table.concat(c.issues, ","), table.concat({ STONE, LEATHER, 77030 }, ","), "union of distinct item IDs")
+	check(c.why[STONE].stale and c.why[STONE].gap and not c.why[STONE].unpriced, "both reasons kept for one item")
+	check(c.why[LEATHER].gap and R.byID[LEATHER].contribution == 150, "a known fallback stays a real estimate")
+	check(c.why[77030].unpriced and R.byID[77030].contribution == nil, "unpriced stays unpriced")
+	check(not c.why[TRASH], "vendor trash is no issue")
+	R = Report.Build(fresh(), env({}, nil, { now = 60 }))
+	eq(#R.coverage.issues, 0, "no issues")
+end)
+
 print(("%d passed, %d failed"):format(passed, failed))
 if failed > 0 then
 	os.exit(1)

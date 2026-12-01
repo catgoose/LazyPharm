@@ -475,9 +475,12 @@ check(s and s.state == "recording" and s:Label() == "Ogre Camp", "start with far
 slash("start")
 check(M.Current() == s, "repeated start cannot reset")
 Panel.Refresh()
-check(not P.start:IsEnabled() and P.stop:IsEnabled(), "Start unavailable while recording")
+check(P.start:GetText() == "Pause" and P.start:IsEnabled() and P.stop:IsEnabled(), "primary button offers Pause while recording")
 P.start._scripts.OnClick(P.start)
-check(M.Current() == s and s.state == "recording" and #M.History() == 0, "panel Start while recording changes nothing")
+check(M.Current() == s and s.state == "paused" and #M.History() == 0 and P.start:GetText() == "Resume", "panel Pause pauses the same run")
+check(printed[#printed]:find("^|cff66cc66LazyPharm|r: Paused"), "pause confirmation")
+P.start._scripts.OnClick(P.start)
+check(M.Current() == s and s.state == "recording" and #M.History() == 0 and P.start:GetText() == "Pause", "panel Resume continues the same run")
 check(P.state:GetText():find("Recording") and P.headValue:GetText():find("warming"), "zero active time shows warming, not a rate")
 check(P.items[1]:IsShown() and P.items[1].name:GetText():find("No items yet"), "no items yet")
 
@@ -591,65 +594,106 @@ do
 	local R = M.Build(s)
 	check(P.headValue:GetText():find(F.goldRate(R.netPerHour), 1, true) == 1, "panel net/h is the report's net/h")
 	check(P.sub:GetText():find(F.gold(R.net, true), 1, true), "panel net total is the report's")
-	check(P.items[1].name:GetText() == "Thick Leather" and P.items[1].rate:GetText() == F.rate(R.byID[4304].gainedPerHour) .. "/h", "panel leather rate matches the report")
-	check(P.items[2].name:GetText() == "Green Sword" and P.items[3].name:GetText() == "Large Brilliant Shard" and not P.more:IsShown(),
-		"looted gear and DE material listed; opening potions and sold trash are not gains")
-	check(P.listLabel:GetText() == "Top items" and P.listRate:GetText() == "Acquired/h", "neutral list labels")
+	-- One 190g shard and one 66g sword outrank five 9g leathers.
+	check(P.items[3].name:GetText() == "Thick Leather" and P.items[3].rate:GetText() == F.rate(R.byID[4304].gainedPerHour) .. "/h", "panel leather rate matches the report")
+	check(P.items[1].name:GetText() == "Large Brilliant Shard" and P.items[2].name:GetText() == "Green Sword" and not P.more:IsShown(),
+		"looted gear and DE material ranked by value acquired; opening potions and sold trash are not gains")
+	check(P.listLabel:GetText() == "Top items", "neutral list label")
 	check(P.sub:GetText():find("^Total "), "estimated total shown under the rate")
-	local tip = P.items[1].tip
-	check(tip and tip[3] and tip[3]:find("stacks/h %(stack of 20%)") and tip[4] == "From Skinning 5", "item hover: stacks/h and sources")
-	for _, fs in ipairs({ P.title, P.state, P.headLabel, P.headValue, P.sub, P.items[1].name, P.items[1].rate, P.items[2].name, P.listLabel, P.listRate }) do
+	local tip = P.items[3].tip
+	check(tip and tip[3] and tip[3]:find("stacks/h %(stack of 20%)") and tip[4]:find("^Value acquired ") and tip[5] == "From Skinning 5"
+		and tip[6]:find("Click to pin"), "item hover: stacks/h, value, sources and pin hint")
+	check(P.recent.label:GetText() == "Last 10m" and P.recent.value:GetText():find("warming", 1, true) and P.recent.value:GetText():find(F.goldRate(R.recent.perHour), 1, true),
+		"recent pace shown, warming up")
+	check(R.recent.span == R.active and R.recent.from == 0, "warming window covers the tracked time so far")
+	check(P.recent.tip[2]:find("so far"), "recent hover states the actual span")
+	check(P.badge:IsEnabled() and P.badge.text:GetText():find("Prices: ") and P.badge.tip[2]:find("^Unpriced "), "price badge with breakdown")
+	for _, fs in ipairs({ P.title, P.state, P.headLabel, P.headValue, P.sub, P.items[1].name, P.items[1].rate, P.items[2].name, P.listLabel,
+		P.recent.label, P.recent.value, P.badge.text }) do
 		check(not fs:IsTruncated(), "panel text fits: " .. tostring(fs:GetText()))
 	end
 	for _, b in ipairs({ P.start, P.stop, P.popout }) do
 		check(measure(b:GetText(), "GameFontNormal") <= b._w - 12, "panel button text fits: " .. b:GetText())
 	end
-	check(P._w == 300 and P._h <= 190, "panel stays small without the checkbox row")
-	-- The overflow line ends above the buttons.
+	check(P._w == 300 and P._h <= 210, "panel stays small")
+	-- The overflow line ends above the buttons; rows, badge and recent line do not overlap.
 	local moreBottom = P.more._point[5] - P.more._h
 	local buttonTop = -(P._h - P.start._point[5] - P.start._h)
 	check(moreBottom > buttonTop, "item list and overflow clear the buttons")
+	local recentBottom = P.recent._point[5] - P.recent._h
+	check(recentBottom >= P.badge._point[5] and P.badge._point[5] - P.badge._h >= P.items[1]._point[5], "recent line, badge and item rows do not overlap")
+	check(P.badge._point[4] >= 10 + 120 and P.badge._point[4] + P.badge._w <= 300 - 10, "badge clear of the list label and inside the panel")
 end
 
--- Material ranking over a synthetic report: gross farm yields only, one entry
--- per item, deterministic ties, unknown names keep their quantities.
+-- Item ranking over a synthetic report: gross value acquired, pins first, one
+-- entry per item, deterministic ties, unknown values after known ones.
 do
-	local function row(id, name, inBy, classID, outBy)
-		return { itemID = id, name = name, inBy = inBy, outBy = outBy or {}, info = classID and { name = name, classID = classID } or nil }
+	local ACQ = ns.Report.ACQUIRED
+	local function row(id, name, inBy, classID, outBy, value, unknown)
+		local qty = 0
+		for src, q in pairs(inBy) do
+			qty = qty + (ACQ[src] and q or 0)
+		end
+		return { itemID = id, name = name, inBy = inBy, outBy = outBy or {}, info = classID and { name = name, classID = classID } or nil,
+			acquiredQty = qty, acquiredValue = value or 0, acquiredUnknown = unknown or (value and 0 or qty) }
 	end
 	local R = M.Build(s)
 	R.active = 3600
 	R.rows = {
-		row(1, "Alpha", { skinning = 3, loot = 2 }, 7, { consumed = 5 }),
-		row(2, "Bravo", { purchase = 10 }, 7),
-		row(3, "Charlie", { mail = 4, trade = 1 }, 7),
-		row(4, "Delta", { loot = 5 }, 7),
+		row(1, "Alpha", { skinning = 3, loot = 2 }, 7, { consumed = 5 }, 500),
+		row(2, "Bravo", { purchase = 10 }, 7, nil, 9999),
+		row(3, "Charlie", { mail = 4, trade = 1 }, 7, nil, 9999),
+		row(4, "Delta", { loot = 5 }, 7, nil, 500),
 		row(5, "item:5", { mining = 2 }, nil),
-		row(6, "Fang", { loot = 9 }, 15, { ["vendor-sale"] = 9 }),
-		row(7, "Golf", { herbalism = 1 }, 0),
-		row(8, "Hotel", { crafting = 3 }, 2),
+		row(6, "Fang", { loot = 9 }, 15, { ["vendor-sale"] = 9 }, 2700),
+		row(7, "Golf", { herbalism = 1 }, 0, nil, 40000),
+		row(8, "Hotel", { crafting = 3 }, 2, nil, 600, 2),
 		row(9, "India", { unknown = 4 }, 4),
-		row(10, "Juliet", { fishing = 2, disenchant = 1 }, 7),
+		row(10, "Juliet", { fishing = 2, disenchant = 1 }, 7, nil, 0),
 	}
+	R.byID = {}
+	for _, r in ipairs(R.rows) do
+		R.byID[r.itemID] = r
+	end
 	local list = Panel.Items(R)
 	local names = {}
 	for i, e in ipairs(list) do
 		names[i] = e.name .. "=" .. e.qty
 	end
-	check(table.concat(names, ",") == "Fang=9,Alpha=5,Delta=5,India=4,Hotel=3,Juliet=3,item:5=2,Golf=1", "item ranking: " .. table.concat(names, ","))
-	check(list[1].perHour == 9 and list[2].perHour == 5, "sold and used items keep their gross rates")
-	check(list[7].stacksPerHour == nil and list[7].name == "item:5", "missing item data keeps its quantity")
+	check(table.concat(names, ",") == "Golf=1,Fang=9,Hotel=3,Alpha=5,Delta=5,Juliet=3,India=4,item:5=2", "value ranking: " .. table.concat(names, ","))
+	check(list[2].perHour == 9 and list[2].value == 2700, "sold items keep their gross rate and acquired value")
+	check(list[3].value == 600 and list[3].unknown == 2, "partly priced: known subtotal, unpriced units kept")
+	check(list[7].value == nil and list[8].stacksPerHour == nil and list[8].name == "item:5", "unknown values rank after known ones, never as zero")
+	list = Panel.Items(R, { 6, 3, 777 }, function(id)
+		return id == 777 and { name = "Rare Pin" } or nil
+	end)
+	names = {}
+	for i, e in ipairs(list) do
+		names[i] = e.name .. "=" .. e.qty .. (e.pinned and "p" or "")
+	end
+	check(table.concat(names, ",") == "Fang=9p,Charlie=0p,Rare Pin=0p,Golf=1,Hotel=3,Alpha=5,Delta=5,Juliet=3,India=4,item:5=2",
+		"pins first in pin order, no duplicates: " .. table.concat(names, ","))
+	check(list[2].perHour == 0 and list[3].perHour == 0, "zero-gain pins show 0/h once time exists")
 	R.active = 0
-	check(Panel.Items(R)[1].perHour == nil, "no rate without active time")
+	check(Panel.Items(R)[1].perHour == nil and Panel.Items(R, { 777 })[1].perHour == nil, "no rate without active time")
 	R.active = 3600
-	local realBuild = M.Build
+	local realBuild, realPins = M.Build, M.Pins
 	M.Build = function()
 		return R
 	end
+	M.Pins = function()
+		return { 777 }
+	end
 	Panel.Refresh()
-	M.Build = realBuild
-	check(P.items[1].name:GetText() == "Fang" and P.items[1].rate:GetText() == "9/h", "ordinary mob loot listed")
-	check(P.more:IsShown() and P.more.text:GetText() == "+5 more" and P.more.tip[1] == "India 4/h", "+N more beyond three")
+	check(P.items[1].name:GetText():find("item:777", 1, true) and P.items[1].rate:GetText() == "0/h" and P.items[1].tip[2]:find("none acquired"), "pinned zero item shown")
+	check(P.items[2].name:GetText() == "Golf" and P.items[2].rate:GetText() == "1/h", "valuable herb outranks plentiful loot")
+	check(P.items[3].name:GetText() == "Fang" and P.more:IsShown() and P.more.text:GetText() == "+6 more" and P.more.tip[1] == "Hotel 3/h", "+N more beyond three")
+	M.Pins = function()
+		return {}
+	end
+	Panel.Refresh()
+	check(P.items[3].rate:GetText():find("*", 1, true), "partly priced item marked")
+	M.Build, M.Pins = realBuild, realPins
 	P.items[1].tip = nil
 	Panel.Refresh()
 end
@@ -673,11 +717,19 @@ for _, w in ipairs(frames) do
 	if d and d.itemID == 4304 and w._shown then
 		w._scripts.OnEnter(w)
 		w._scripts.OnClick(w)
-		clicked = true
+		clicked = w
 		break
 	end
 end
 check(clicked and LazyPharmDB.dispositions[4304] == nil, "row click does not override the best route")
+check(M.Pins()[1] == 4304 and #M.Pins() == 1, "clicking an item in the Items report pins it")
+check(clicked and clicked.cells[1]:GetText():find("RaidTargetingIcon", 1, true), "pinned item marked in the Items report")
+Panel.Refresh()
+check(P.items[1].name:GetText():find("Thick Leather", 1, true) and P.items[1].name:GetText():find("RaidTargetingIcon", 1, true), "pinned item first on the panel")
+P.items[1]._scripts.OnClick(P.items[1])
+check(#M.Pins() == 0 and LazyPharmDB.chars["Tester-Forever"].pins[1] == nil, "clicking a panel item unpins it")
+UI.Refresh()
+check(not clicked.cells[1]:GetText():find("RaidTargetingIcon", 1, true), "unpinned item unmarked")
 slash("vendor 4304")
 check(LazyPharmDB.dispositions[4304] == nil and printed[#printed]:find("automatically"), "retired override command explains automatic valuation")
 LazyPharmFrame._point = { "TOPLEFT", nil, "TOPLEFT", 100, -50 }
@@ -811,7 +863,7 @@ check(P.start:GetText() == "Resume" and P.start:IsEnabled() and P.stop:IsEnabled
 setBag(4304, 0, 1, 1) -- mailed while paused
 P.start._scripts.OnClick(P.start)
 check(s.state == "recording" and s.items[4304].paused == -5, "resume rebased")
-check(P.start:GetText() == "Start" and not P.start:IsEnabled(), "panel back to recording")
+check(P.start:GetText() == "Pause" and P.start:IsEnabled(), "panel back to recording")
 slash("note Ganked at the bonfire")
 slash("gank")
 check(#s.notes == 2, "notes")
@@ -847,7 +899,7 @@ check(UI.viewIndex == 1, "viewing history")
 chatLoot("You receive loot: " .. link(4304) .. ".")
 check(s2.items[4304] and s2.items[4304].inBy.unknown == 1 and s.items[4304].inBy.unknown == nil, "observations go to the latest run")
 Panel.Refresh()
-check(P.state:GetText():find("Recording") and P.items[1].name:GetText() == "Thick Leather" and P.items[1].tip[#P.items[1].tip] == "From Unknown source 1",
+check(P.state:GetText():find("Recording") and P.items[1].name:GetText() == "Thick Leather" and P.items[1].tip[#P.items[1].tip - 1] == "From Unknown source 1",
 	"panel shows the current run while the report shows history; unknown sources are labeled")
 LazyPharmFrame.live._scripts.OnClick()
 check(UI.viewIndex == nil, "back to latest")
@@ -1063,6 +1115,99 @@ check(P.headValue:GetText():find("*", 1, true) and P.sub:GetText():find("incompl
 UI.Show()
 LazyPharmDB.ui.section = "overview"
 UI.Refresh()
+
+-- Price badge: issues without Auctionator, a filtered Items view and Show all.
+do
+	-- Report rows of the window created at the latest login.
+	local function shownRows()
+		local out = {}
+		for _, w in ipairs(frames) do
+			if w._shown and rawget(w, "data") and w._kind == "Button" and w.cells then
+				out[#out + 1] = w
+			end
+		end
+		return out
+	end
+	local cov = R3.coverage
+	check(#cov.issues >= 2 and P.badge.text:GetText():find(("Prices: %d issues"):format(#cov.issues), 1, true), "badge counts distinct items with price issues")
+	UI.ViewHistory(1)
+	P.badge._scripts.OnClick(P.badge)
+	check(LazyPharmFrame:IsShown() and UI.viewIndex == nil and UI.filter == "prices" and LazyPharmDB.ui.section == "items", "badge opens the current Items report filtered")
+	local listed, showAll, whyPotion, whyShard = {}, nil, nil, nil
+	local prev
+	for _, r in ipairs(shownRows()) do
+		if r.data.row then
+			listed[#listed + 1] = r.data.itemID
+		elseif r.data.showAll then
+			showAll = r
+		elseif prev and prev.data.itemID == 3385 then
+			whyPotion = r.cells[1]:GetText()
+		elseif prev and prev.data.itemID == 14344 then
+			whyShard = r.cells[1]:GetText()
+		end
+		prev = r
+	end
+	check(#listed == #cov.issues and showAll, "only price issues listed, with Show all")
+	check(whyPotion and whyPotion:find("Valued at Vendor") and whyPotion:find("vendor value available; AH price missing"), "fallback explained: " .. tostring(whyPotion))
+	check(whyShard and whyShard:find("No usable value"), "unpriced explained: " .. tostring(whyShard))
+	local events0 = #again.events
+	-- The filter on a history report lists that run's recorded issues.
+	UI.ViewHistory(1)
+	local hist = M.Build(M.History()[1])
+	local hn = 0
+	for _, r in ipairs(shownRows()) do
+		hn = hn + ((r.data.row and hist.coverage.why[r.data.itemID]) and 1 or 0)
+		check(not r.data.row or hist.coverage.why[r.data.itemID], "history filter lists only that run's issues")
+	end
+	check(UI.filter == "prices" and hn == #hist.coverage.issues, "history filter derived from the recorded report")
+	UI.viewIndex = nil
+	UI.Refresh()
+	for _, r in ipairs(shownRows()) do
+		showAll = r.data.showAll and r or showAll
+	end
+	showAll._scripts.OnClick(showAll)
+	local all = 0
+	for _, r in ipairs(shownRows()) do
+		all = all + (r.data.row and 1 or 0)
+	end
+	check(UI.filter == nil and all == #M.Build(again).rows and all > #listed, "Show all returns to every item")
+	check(M.Current() == again and #again.events == events0, "filtering changes no recording state")
+	-- Old sessions without timed facts show recent pace as unavailable.
+	local saved = again.recent
+	again.recent = nil
+	Panel.Refresh()
+	check(P.recent.value:GetText():find("n/a") and P.recent.tip[1]:find("unavailable"), "recent pace unavailable for old runs")
+	again.recent = saved
+	Panel.Refresh()
+end
+
+-- Pin limit: a fourth pin is refused with an explanation, nothing evicted.
+do
+	for _, id in ipairs({ 3385, 14344, 99999 }) do
+		M.TogglePin(id)
+	end
+	Panel.Refresh()
+	check(#M.Pins() == 3 and P.items[1].name:GetText():find("Mana Potion") and P.items[3].name:GetText():find("item:99999", 1, true)
+		and P.items[3].rate:GetText() == "0/h", "three pins fill the list in pin order; zero-gain pin without item data shows 0/h")
+	local ok, msg = M.TogglePin(2772)
+	check(not ok and msg:find("unpin") and #M.Pins() == 3, "fourth pin refused")
+	for _, id in ipairs({ 3385, 14344, 99999 }) do
+		M.TogglePin(id)
+	end
+	check(#M.Pins() == 0, "pins cleared")
+end
+
+-- Pause books a bag change still settling instead of rebasing it away.
+do
+	setBag(5000, 3, 0, 2)
+	fire("BAG_UPDATE_DELAYED")
+	local before = again.items[5000] and again.items[5000].inBy.unknown or 0
+	Panel.Refresh()
+	P.start._scripts.OnClick(P.start)
+	check(again.state == "paused" and again.items[5000].inBy.unknown == before + 2, "settling gain booked at Pause")
+	P.start._scripts.OnClick(P.start)
+	check(again.state == "recording" and again.items[5000].paused == 0, "Resume rebases nothing twice")
+end
 
 slash("prune")
 check(#M.History() == 1, "prune needs an explicit count")

@@ -6,6 +6,7 @@ local _, ns = ...
 --                 recorded before best-route valuation
 --   ui            report position and open section; panel = { shown, point }
 --   chars[key]    { current = session, history = { stopped sessions, newest first },
+--                   pins = { up to MAX_PINS item IDs shown first on the panel },
 --                   unreadable = { saved runs this build cannot load, kept as-is } }
 -- A newer schema than this build understands is never modified.
 --
@@ -15,6 +16,7 @@ local Store = {}
 ns.Store = Store
 
 Store.SCHEMA = 2
+Store.MAX_PINS = 3
 
 Store.DEFAULT_SETTINGS = {
 	feeBps = 500, -- 5% AH cut: an explicit, unverified assumption
@@ -95,6 +97,14 @@ function Store.Char(db, key)
 	if type(c.history) ~= "table" then
 		c.history = {}
 	end
+	-- Pinned item IDs in pin order: distinct positive integers, at most MAX_PINS.
+	local pins, seen = {}, {}
+	for _, id in ipairs(type(c.pins) == "table" and c.pins or {}) do
+		if type(id) == "number" and id > 0 and id == math.floor(id) and not seen[id] and #pins < Store.MAX_PINS then
+			pins[#pins + 1], seen[id] = id, true
+		end
+	end
+	c.pins = pins
 	c.unreadable = type(c.unreadable) == "table" and c.unreadable or {}
 	if c.current ~= nil then
 		local cur = ns.Session.Load(c.current)
@@ -117,6 +127,22 @@ function Store.Char(db, key)
 		c.unreadable = nil
 	end
 	return c
+end
+
+-- Pins or unpins an item for the panel. Returns "pinned", "unpinned" or
+-- "full" (nothing changed: unpin one first).
+function Store.TogglePin(char, id)
+	for i, p in ipairs(char.pins) do
+		if p == id then
+			table.remove(char.pins, i)
+			return "unpinned"
+		end
+	end
+	if #char.pins >= Store.MAX_PINS then
+		return "full"
+	end
+	char.pins[#char.pins + 1] = id
+	return "pinned"
 end
 
 -- Moves the stopped current run into history, newest first.

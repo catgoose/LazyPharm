@@ -231,9 +231,15 @@ end
 
 function Main.Pause(reason)
 	local s = Main.Current()
-	if not s or not s:Pause(now(), reason or "manual") then
+	if not s or s.state ~= "recording" then
 		return false, "Nothing is recording."
 	end
+	-- Book whatever was still settling, as Stop does, so a change observed
+	-- while recording is not rebased away as a paused change at Resume.
+	local counts, t = readCounts(), now()
+	obs:Reconcile(s, counts, t, ctx)
+	obs:Reconcile(s, counts, t + Observer.SETTLE, ctx)
+	s:Pause(t, reason or "manual")
 	obs:Reset()
 	changed()
 	return true, "Paused. Time and flows are excluded until you resume."
@@ -265,6 +271,23 @@ function Main.Stop()
 	obs:Reset()
 	changed()
 	return true, "Stopped. The final report is frozen; /lph start begins a new run."
+end
+
+-- Pinned item IDs of this character, in pin order (shown first on the panel).
+function Main.Pins()
+	return char and char.pins or {}
+end
+
+function Main.TogglePin(id)
+	if not char or not id then
+		return false, "Saved data unavailable."
+	end
+	local r = Store.TogglePin(char, id)
+	changed()
+	if r == "full" then
+		return false, ("%d items are pinned already; click one to unpin it first."):format(Store.MAX_PINS)
+	end
+	return true
 end
 
 function Main.Rename(spot)
@@ -845,6 +868,7 @@ local HELP = {
 	"/lph - show the session panel; its Full report button opens the report (closing either never stops recording)",
 	"/lph start [name] | pause | resume | stop - one session from Start to Stop, wherever you go",
 	"/lph name <name> - name the current session",
+	"Click an item on the panel or in the Items report to pin it to the panel (up to 3); click Prices to list items with price issues",
 	"/lph note <text>, /lph gank <text> - add an incident note",
 	"/lph fee <percent> - AH cut used for estimates (default 5%, assumed)",
 	"/lph age <days> - Auctionator quotes older than this are stale",

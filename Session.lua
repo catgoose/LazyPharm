@@ -32,6 +32,8 @@ local MAX_DEATH_LOG = 50
 -- Raw event log cap per run. Aggregates stay complete beyond it; the run then
 -- reports how many raw events were not kept.
 Session.MAX_EVENTS = 50000
+-- Recent pace window, in seconds of active recording time.
+Session.RECENT = 600
 
 local function blank(v)
 	return v == nil or v == ""
@@ -79,6 +81,7 @@ function Session.New(meta, now, opening, money)
 		events = {},
 		seq = 0,
 		eventsDropped = 0,
+		recent = { from = 0, cash = {} },
 	}, Session)
 	s.where = { zone = zone, area = area }
 	for id, qty in pairs(opening or {}) do
@@ -117,6 +120,12 @@ function Session.Load(t)
 	if not t.where then
 		local last = t.locations and t.locations[#t.locations]
 		t.where = { zone = last and last.zone or t.zone, area = last and last.area or t.area }
+	end
+	local r = t.recent
+	if type(r) ~= "table" or type(r.from) ~= "number" or type(r.cash) ~= "table" then
+		-- A run saved before recent pace tracking: an unfinished one tracks from
+		-- here on; a stopped one has no timed facts to show.
+		t.recent = t.state ~= "stopped" and type(t.active) == "number" and { from = t.active, cash = {} } or nil
 	end
 	return setmetatable(t, Session)
 end
@@ -160,7 +169,7 @@ end
 -- Valuation lots. Every held quantity belongs to a lot that keeps the values
 -- captured when it was acquired, so a later quote, fee setting or pickup never
 -- revalues it.
---   lot  = { src, q, left, val, tr }
+--   lot  = { src, q, left, val, tr, t }
 --          src: the acquisition source, or "opening" / "paused" for stock that
 --               was held but not gained during the run
 --          val: { ah = raw AH unit or nil (no quote at pickup), ahAge, vend,
@@ -170,14 +179,16 @@ end
 --               Valuation.Best; route is nil if item data was still loading);
 --               nil when nothing was captured (opening stock), in which case
 --               the report uses the current (or frozen Stop) quote
---   draw = { lot = index or nil, n, why, tr }
+--   draw = { lot = index or nil, n, why, tr, t }
+-- `t` is the active-time offset of the acquisition or outflow (see Recent);
+-- facts recorded before recent pace tracking have none.
 -- Outflows draw first-in first-out, in event order, from the copies gained
 -- during the run before opening or paused stock: a found potion that is drunk
 -- nets to zero at its own pickup price, and opening stock is valued only when
 -- more is used than was gained. A draw with no lot (more went out than the
 -- lots hold) is valued like opening stock.
 local HELD = { opening = true, paused = true }
-local function draw(it, qty, why, tr)
+local function draw(it, qty, why, tr, t)
 	for pass = 1, 2 do
 		for i, lot in ipairs(it.lots) do
 			if qty <= 0 then
@@ -186,12 +197,12 @@ local function draw(it, qty, why, tr)
 			if lot.left > 0 and (HELD[lot.src] and 2 or 1) == pass then
 				local n = math.min(lot.left, qty)
 				lot.left, qty = lot.left - n, qty - n
-				it.draws[#it.draws + 1] = { lot = i, n = n, why = why, tr = tr }
+				it.draws[#it.draws + 1] = { lot = i, n = n, why = why, tr = tr, t = t }
 			end
 		end
 	end
 	if qty > 0 then
-		it.draws[#it.draws + 1] = { n = qty, why = why, tr = tr }
+		it.draws[#it.draws + 1] = { n = qty, why = why, tr = tr, t = t }
 	end
 end
 
@@ -270,6 +281,11 @@ function Session:ActiveSeconds(now)
 		return self.active + d, self.dead + (self.isDead and d or 0)
 	end
 	return self.active, self.dead
+end
+
+-- Active-time offset of wall time `at` (default: the last folded moment).
+function Session:Offset(at)
+	return (self:ActiveSeconds(at or self.intervalAt or self.startedAt))
 end
 
 -- Appends one raw fact. `at` is wall time; `t` is the active-time offset; `z`
@@ -414,7 +430,7 @@ function Session:In(id, qty, source, meta)
 		it.nMax = it.nMax + qty
 	end
 	lots(it)
-	it.lots[#it.lots + 1] = { src = source, q = qty, left = qty, val = meta.val, tr = meta.transform }
+	it.lots[#it.lots + 1] = { src = source, q = qty, left = qty, val = meta.val, tr = meta.transform, t = self.recent and self:Offset(meta.at) or nil }
 	if meta.profession then
 		it.prof[meta.profession] = (it.prof[meta.profession] or 0) + qty
 	end
@@ -458,7 +474,7 @@ function Session:Reclassify(id, qty, from, to, meta)
 			if lot.q <= left then
 				lot.src, left = to, left - lot.q
 			else
-				local part = { src = to, q = left, left = math.min(left, lot.left), val = lot.val, tr = lot.tr }
+				local part = { src = to, q = left, left = math.min(left, lot.left), val = lot.val, tr = lot.tr, t = lot.t }
 				lot.q, lot.left = lot.q - left, lot.left - part.left
 				it.lots[#it.lots + 1] = part
 				left = 0
@@ -543,7 +559,7 @@ function Session:Out(id, qty, reason, meta)
 	end
 	it.outBy[reason] = (it.outBy[reason] or 0) + qty
 	lots(it)
-	draw(it, qty, reason, meta.transform)
+	draw(it, qty, reason, meta.transform, self.recent and self:Offset(meta.at) or nil)
 	self:ClampBounds(id)
 	self:Log("out", meta.at, { id = id, q = -qty, why = reason, link = meta.link, tr = meta.transform, found = found, ev = meta.ev, conf = meta.conf })
 	return true
@@ -575,8 +591,38 @@ function Session:Money(delta, category, now)
 	else
 		self.money.outBy[category] = (self.money.outBy[category] or 0) - delta
 	end
+	if not Session.TRANSFER[category] then
+		self:RecentCash(delta, now)
+	end
 	self:Log("money", now, { m = delta, why = category })
 	return true
+end
+
+-- Timed cash facts for the recent pace: signed non-transfer amounts with their
+-- active-time offsets. Only the last window is kept.
+function Session:RecentCash(delta, now)
+	local r = self.recent
+	if not r then
+		return
+	end
+	local t = self:Offset(now)
+	local cash = r.cash
+	local last = cash[#cash]
+	if last and last.t == t then
+		last.m = last.m + delta
+	else
+		cash[#cash + 1] = { t = t, m = delta }
+	end
+	local keep = t - Session.RECENT
+	local drop = 0
+	while cash[drop + 1] and cash[drop + 1].t < keep do
+		drop = drop + 1
+	end
+	if drop > 0 then
+		for i = 1, #cash do
+			cash[i] = cash[i + drop]
+		end
+	end
 end
 
 -- Moves an already booked positive amount to a better supported category.
@@ -588,6 +634,13 @@ function Session:ReclassifyMoney(amount, from, to, now)
 			m[from] = nil
 		end
 		m[to] = (m[to] or 0) + amount
+		-- Relabeling within counted cash changes nothing; into or out of a
+		-- transfer it does, from now on.
+		if Session.TRANSFER[from] and not Session.TRANSFER[to] then
+			self:RecentCash(amount, now)
+		elseif Session.TRANSFER[to] and not Session.TRANSFER[from] then
+			self:RecentCash(-amount, now)
+		end
 		self:Log("money-reclass", now, { m = amount, from = from, why = to })
 		return true
 	end
