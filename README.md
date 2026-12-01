@@ -16,9 +16,12 @@ First version, not yet verified in game.
 
 ## Recording
 
-- `/lph` or `/lazypharm` shows the small session panel. Running it again does
-  nothing else: it never starts, stops or resets a run. Closing the panel or the
-  full report only hides it; recording continues.
+- `/lph` or `/lazypharm` shows the small session panel in the view you last
+  chose (Mini or Standard). Running it again does nothing else: it never starts,
+  stops or resets a run. Closing the panel or the full report only hides it;
+  recording continues.
+- `/lph config` or `/lph settings` opens the settings window (see
+  [Settings](#settings)).
 - `/lph start [name]` starts a session. Recording is off until you start it. A
   session runs from Start to Stop wherever you go: changing zones or subzones
   never splits, restarts or resets it. The name is optional; without one the
@@ -40,7 +43,21 @@ First version, not yet verified in game.
 ## Session panel
 
 The panel is a small window you can drag by its header. It remembers where you
-put it and whether it was open. It shows:
+put it, whether it was open and its view. The gear in its header opens
+[Settings](#settings); the X hides it. It has two views of the same session:
+
+- **Mini**, for watching while you farm: the state and active time in the
+  header, the estimated net per hour in large type and the session **Total**
+  below it. Losses keep their minus sign, a `*` marks an incomplete estimate and
+  **warming** shows until there is enough time for a rate. Hover for the last
+  10 minutes' pace, price coverage and your pinned or top items with their
+  quantities and units per hour. Click the figures, or the **+** button, to
+  expand to Standard. Drag Mini by its header; dragging never expands it.
+- **Standard**, described below, with the item list and session buttons.
+  Choose Mini again under **Panel view** in Settings.
+
+Changing view only changes what is shown: the run, its time, the panel's
+position and any open report stay as they are. Standard shows:
 
 - the state (Idle, Recording, Paused or Stopped) and the active time;
 - **Est. net/h**, the same estimate as the full report, with the session's
@@ -91,6 +108,48 @@ list.
 LazyPharm never deletes runs on its own. `/lph status` shows how many runs and
 raw events are saved. `/lph prune <keep>` permanently deletes all but the newest
 `<keep>` stopped runs from the game's saved data.
+
+## Settings
+
+Open Settings with the gear on the panel, **Settings** in the full report, or
+`/lph config` (also `/lph settings`). It works with no session, while recording
+or paused, and while you look at an old report, and never changes a run.
+Escape, the X or **Close** closes it.
+
+**Pricing** is a draft that only **Apply prices** saves. Both fields are checked
+together; if either is not a valid number, nothing is saved and the problem is
+shown next to the field. Closing without applying discards your edits, and
+reopening shows the saved values. A field you have not edited never overwrites
+a change made meanwhile with `/lph fee` or `/lph age`.
+
+- **AH cut (%)**, 0 to 50: taken from AH prices to estimate what a sale returns.
+  It shows whether the value is the **assumed default** (5%) or **set by you**;
+  changing it, or using `/lph fee`, makes it yours.
+- **Stale price after (days)**: Auctionator quotes older than this are marked
+  stale. Zero and fractions are allowed. It does not scan the AH or refresh
+  prices.
+- **Pricing defaults** fills in 5% (assumed) and 3 days; Apply prices saves them.
+  It does not reset positions, pins or recorded data.
+- Changes apply to items you pick up from then on. Pickups already recorded keep
+  the values they were given, and stopped reports never change. Stock you had
+  before Start and then use is still valued at current prices (see
+  [Values](#values)).
+
+**Panel and pins** act immediately; closing Settings does not undo them.
+
+- **Panel view**: Mini or Standard.
+- **Show panel** and **Hide panel**. Hiding never stops recording, and Settings
+  stays open so you can show it again.
+- **Reset panel position** and **Reset report position** move a window back to
+  where it first appeared, even while it is hidden.
+- **Pinned items** for this character, with **Remove** for each. An item whose
+  name the game has not loaded yet is shown by its item ID. Pin items by
+  clicking them on the panel or in the Items report.
+
+**Status** shows whether Auctionator is available (recording and vendor values
+work without it) and whether this character knows Disenchant, which decides if
+future eligible pickups include disenchant value. Prices and panel layout are
+account-wide; pins belong to each character.
 
 ## What is counted
 
@@ -203,9 +262,9 @@ and the materials section. Do not add section totals together.
   use more than you gained, takes the best current vendor or AH value. A
   stopped report keeps everything as it was.
 - AH values use Auctionator's last scan price less a **5% AH cut, which is an
-  assumption** (`/lph fee <percent>` changes it). Vendor values use the item's
-  sell-to-vendor price. Quotes older than 3 days (`/lph age <days>`) are marked
-  stale.
+  assumption** (change it in [Settings](#settings) or with `/lph fee <percent>`).
+  Vendor values use the item's sell-to-vendor price. Quotes older than 3 days
+  (Settings or `/lph age <days>`) are marked stale.
 - **Missing prices**: a choice without data is skipped, never valued at zero.
   Without Auctionator, items are valued at their vendor price, and the report
   notes that an AH price might have been higher. An item with no usable price

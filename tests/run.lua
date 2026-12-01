@@ -1669,6 +1669,55 @@ test("price issues: distinct items across unpriced, stale and missing-route sets
 	eq(#R.coverage.issues, 0, "no issues")
 end)
 
+-- 16. Settings: validated price edits and panel view preference
+test("price edits", function()
+	local saved = { feeBps = 500, feeSource = "assumed", maxAgeDays = 3 }
+	local function propose(draft)
+		local before = { saved.feeBps, saved.feeSource, saved.maxAgeDays }
+		local p, errs = Store.ProposePrices(saved, draft)
+		check(saved.feeBps == before[1] and saved.feeSource == before[2] and saved.maxAgeDays == before[3], "proposing never mutates")
+		return p, errs
+	end
+	local p = propose({})
+	check(p.feeBps == 500 and p.feeSource == "assumed" and p.maxAgeDays == 3, "unchanged form keeps everything, including the assumed source")
+	p = propose({ fee = "5", age = "3" })
+	eq(p.feeSource, "assumed", "same fee typed again keeps the assumed source")
+	p = propose({ fee = "7.25" })
+	check(p.feeBps == 725 and p.feeSource == "user" and p.maxAgeDays == 3, "changed fee is user-set; age untouched")
+	eq(propose({ fee = " 7.255 " }).feeBps, 726, "rounded to basis points")
+	eq(propose({ fee = "0" }).feeBps, 0, "zero fee allowed")
+	eq(propose({ fee = "50%" }).feeBps, 5000, "50% allowed, trailing % accepted")
+	eq(propose({ fee = "5", feeSource = "user" }).feeSource, "user", "explicit source (slash /lph fee) confirms an unchanged fee")
+	eq(propose({ fee = "5", feeSource = "assumed" }).feeSource, "assumed", "defaults restore the assumed source")
+	p = propose({ age = "0" })
+	check(p.maxAgeDays == 0 and p.feeSource == "assumed", "zero days allowed; unrelated change keeps the fee source")
+	eq(propose({ age = "1.5" }).maxAgeDays, 1.5, "fractional days kept")
+	for _, bad in ipairs({ "", " ", "abc", "-0.01", "50.01", "nan", "inf", "-inf", "1e999", "5 5" }) do
+		local q, errs = propose({ fee = bad, age = "2" })
+		check(q == nil and errs.fee and not errs.age, "invalid fee rejected, nothing proposed: " .. bad)
+	end
+	for _, bad in ipairs({ "", "x", "-1", "nan", "inf", "1e999" }) do
+		local q, errs = propose({ fee = "7", age = bad })
+		check(q == nil and errs.age and not errs.fee, "invalid age rejected, valid fee not proposed alone: " .. bad)
+	end
+	local q, errs = propose({ fee = "x", age = "y" })
+	check(q == nil and errs.fee and errs.age, "both errors reported")
+	local s2 = { feeBps = 900, feeSource = "user", maxAgeDays = 6 }
+	Store.ApplyPrices(s2, Store.ProposePrices(s2, { age = "2" }))
+	check(s2.feeBps == 900 and s2.feeSource == "user" and s2.maxAgeDays == 2, "applying keeps untouched fields")
+end)
+
+test("panel view preference", function()
+	eq(Store.Normalize({}).ui.panel.mode, "standard", "default view is Standard")
+	eq(Store.Normalize({ ui = { panel = { mode = "mini" } } }).ui.panel.mode, "mini", "Mini kept")
+	eq(Store.Normalize({ ui = { panel = { mode = "huge" } } }).ui.panel.mode, "standard", "invalid view falls back to Standard")
+	local future = { schema = Store.SCHEMA + 1, ui = { panel = { mode = "huge" } } }
+	local db, ro = Store.Normalize(future)
+	check(ro and db.ui.panel.mode == "huge", "a newer schema is left untouched")
+	local c = { pins = { 1, 2 } }
+	check(Store.Unpin(c, 1) and not Store.Unpin(c, 1) and #c.pins == 1 and c.pins[1] == 2, "unpin removes only a pinned item, never pins")
+end)
+
 print(("%d passed, %d failed"):format(passed, failed))
 if failed > 0 then
 	os.exit(1)

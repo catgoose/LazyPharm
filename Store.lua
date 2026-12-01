@@ -4,7 +4,8 @@ local _, ns = ...
 --   settings      AH cut and price age limit
 --   dispositions  [itemID] = "AH" | "Vendor": retired overrides, kept for runs
 --                 recorded before best-route valuation
---   ui            report position and open section; panel = { shown, point }
+--   ui            report position and open section;
+--                 panel = { shown, point, mode = "standard" | "mini" }
 --   chars[key]    { current = session, history = { stopped sessions, newest first },
 --                   pins = { up to MAX_PINS item IDs shown first on the panel },
 --                   unreadable = { saved runs this build cannot load, kept as-is } }
@@ -83,6 +84,7 @@ function Store.Normalize(db)
 	local panel = type(db.ui.panel) == "table" and db.ui.panel or {}
 	panel.shown = panel.shown == true
 	panel.point = validPoint(panel.point)
+	panel.mode = panel.mode == "mini" and "mini" or "standard"
 	db.ui.panel = panel
 	db.chars = type(db.chars) == "table" and db.chars or {}
 	return db, false
@@ -129,14 +131,68 @@ function Store.Char(db, key)
 	return c
 end
 
--- Pins or unpins an item for the panel. Returns "pinned", "unpinned" or
--- "full" (nothing changed: unpin one first).
-function Store.TogglePin(char, id)
+-- A finite number from typed text (an optional trailing % is allowed), or nil.
+local function number(text)
+	if type(text) ~= "string" then
+		return nil
+	end
+	local n = tonumber((text:gsub("^%s+", ""):gsub("%s*%%?%s*$", "")))
+	if not n or n ~= n or n == math.huge or n == -math.huge then
+		return nil
+	end
+	return n
+end
+
+-- Validates a proposed price edit against the saved settings without
+-- changing anything. draft = { fee = text, age = text, feeSource = source };
+-- an absent field keeps its saved value. A changed fee becomes user-set
+-- unless draft.feeSource says otherwise. Returns the complete new settings,
+-- or nil and { fee = message, age = message } for the invalid fields.
+function Store.ProposePrices(settings, draft)
+	local out = { feeBps = settings.feeBps, feeSource = settings.feeSource, maxAgeDays = settings.maxAgeDays }
+	local errs, bad = {}, false
+	if draft.fee ~= nil then
+		local pct = number(draft.fee)
+		if not pct or pct < 0 or pct > 50 then
+			errs.fee, bad = "Enter a percent from 0 to 50.", true
+		else
+			out.feeBps = math.floor(pct * 100 + 0.5)
+			out.feeSource = draft.feeSource or (out.feeBps ~= settings.feeBps and "user" or settings.feeSource)
+		end
+	end
+	if draft.age ~= nil then
+		local days = number(draft.age)
+		if not days or days < 0 then
+			errs.age, bad = "Enter 0 or more days.", true
+		else
+			out.maxAgeDays = days
+		end
+	end
+	if bad then
+		return nil, errs
+	end
+	return out
+end
+
+function Store.ApplyPrices(settings, p)
+	settings.feeBps, settings.feeSource, settings.maxAgeDays = p.feeBps, p.feeSource, p.maxAgeDays
+end
+
+function Store.Unpin(char, id)
 	for i, p in ipairs(char.pins) do
 		if p == id then
 			table.remove(char.pins, i)
-			return "unpinned"
+			return true
 		end
+	end
+	return false
+end
+
+-- Pins or unpins an item for the panel. Returns "pinned", "unpinned" or
+-- "full" (nothing changed: unpin one first).
+function Store.TogglePin(char, id)
+	if Store.Unpin(char, id) then
+		return "unpinned"
 	end
 	if #char.pins >= Store.MAX_PINS then
 		return "full"

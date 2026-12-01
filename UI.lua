@@ -850,6 +850,11 @@ local function create()
 		UI.ShowSessions(not UI.sessions)
 	end)
 	frame.sessionsButton:SetPoint("LEFT", frame.newer, "RIGHT", 4, 0)
+	frame.settings = button(frame, "Settings", 80, function()
+		ns.Config.Show()
+	end)
+	frame.settings:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -INSET_L, CONTROLS_Y)
+	hint(frame.settings, "Prices, panel view and position, pins")
 
 	-- Report sections: two rows of four.
 	frame.tabs = {}
@@ -923,6 +928,17 @@ function UI.Init(database)
 			end
 		end
 	end)
+end
+
+-- Back to the centered default, shown or hidden; the saved position is cleared.
+function UI.ResetPosition()
+	if not frame then
+		return
+	end
+	db.ui.point = nil
+	frame:SetUserPlaced(false)
+	frame:ClearAllPoints()
+	frame:SetPoint("CENTER")
 end
 
 function UI.IsShown()

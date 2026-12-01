@@ -196,9 +196,11 @@ local function changed()
 	ns.Fire("changed")
 end
 
+local UNAVAILABLE = "Saved data unavailable or from a newer LazyPharm version."
+
 function Main.Start(spot)
 	if not char then
-		return false, "Saved data unavailable or from a newer LazyPharm version."
+		return false, UNAVAILABLE
 	end
 	local cur = char.current
 	if cur and cur.state == "recording" then
@@ -288,6 +290,36 @@ function Main.TogglePin(id)
 		return false, ("%d items are pinned already; click one to unpin it first."):format(Store.MAX_PINS)
 	end
 	return true
+end
+
+-- Removes a pin; unlike TogglePin it never pins an item that is not pinned.
+function Main.Unpin(id)
+	if not char then
+		return false, "Saved data unavailable."
+	end
+	Store.Unpin(char, id)
+	changed()
+	return true
+end
+
+-- Applies a price edit only if every field is valid (see Store.ProposePrices).
+-- Returns true and the new settings, or false and per-field messages
+-- ({ data = message } when settings cannot be changed at all).
+function Main.SetPrices(draft)
+	if readOnly or not db or not char then
+		return false, { data = UNAVAILABLE }
+	end
+	local p, errs = Store.ProposePrices(db.settings, draft)
+	if not p then
+		return false, errs
+	end
+	Store.ApplyPrices(db.settings, p)
+	changed()
+	return true, p
+end
+
+function Main.Settings()
+	return db and db.settings or Store.DEFAULT_SETTINGS
 end
 
 function Main.Rename(spot)
@@ -488,6 +520,7 @@ function handlers.PLAYER_LOGIN()
 	lastMoney = GetMoney()
 	ns.UI.Init(db)
 	ns.Panel.Init(db)
+	ns.Config.Init()
 	C_Timer.NewTicker(1, function()
 		local cur = recording()
 		if cur then
@@ -865,13 +898,14 @@ end
 ------------------------------------------------------------------------------
 
 local HELP = {
-	"/lph - show the session panel; its Full report button opens the report (closing either never stops recording)",
+	"/lph - show the session panel in its saved Mini or Standard view; its Full report button opens the report (closing either never stops recording)",
+	"/lph config (or /lph settings) - price assumptions, panel view and position, pins; also the gear on the panel and Settings in the report",
 	"/lph start [name] | pause | resume | stop - one session from Start to Stop, wherever you go",
 	"/lph name <name> - name the current session",
 	"Click an item on the panel or in the Items report to pin it to the panel (up to 3); click Prices to list items with price issues",
 	"/lph note <text>, /lph gank <text> - add an incident note",
-	"/lph fee <percent> - AH cut used for estimates (default 5%, assumed)",
-	"/lph age <days> - Auctionator quotes older than this are stale",
+	"/lph fee <percent> - AH cut used for future pickups (default 5%, assumed); recorded pickups keep their values",
+	"/lph age <days> - Auctionator quotes older than this are stale (no AH scan is made)",
 	"/lph history - list of sessions, newest first",
 	"/lph status - state, estimate and saved-data size",
 	"/lph prune <keep> - delete all but the newest <keep> stopped runs from saved data",
@@ -894,6 +928,8 @@ SlashCmdList.LAZYPHARM = function(msg)
 	end
 	if cmd == "" or cmd == "show" then
 		ns.Panel.Show()
+	elseif cmd == "config" or cmd == "settings" then
+		ns.Config.Show()
 	elseif cmd == "start" then
 		report(Main.Start(rest))
 	elseif cmd == "pause" then
@@ -912,23 +948,11 @@ SlashCmdList.LAZYPHARM = function(msg)
 	elseif cmd == "vendor" or cmd == "ah" then
 		Print("Items are valued automatically at their best vendor or AH return (and disenchanting, if this character knows Disenchant); per-item overrides are retired.")
 	elseif cmd == "fee" then
-		local pct = tonumber(rest)
-		if pct and pct >= 0 and pct <= 50 then
-			db.settings.feeBps, db.settings.feeSource = math.floor(pct * 100 + 0.5), "user"
-			Print(("AH cut set to %.2f%%."):format(pct))
-			changed()
-		else
-			Print("Usage: /lph fee <percent>")
-		end
+		local ok, r = Main.SetPrices({ fee = rest, feeSource = "user" })
+		Print(ok and ("AH cut set to %.2f%%."):format(r.feeBps / 100) or r.data or "Usage: /lph fee <percent> (0 to 50)")
 	elseif cmd == "age" then
-		local d = tonumber(rest)
-		if d and d >= 0 then
-			db.settings.maxAgeDays = d
-			changed()
-			Print(("Quotes older than %g days are stale."):format(d))
-		else
-			Print("Usage: /lph age <days>")
-		end
+		local ok, r = Main.SetPrices({ age = rest })
+		Print(ok and ("Quotes older than %g days are stale."):format(r.maxAgeDays) or r.data or "Usage: /lph age <days>")
 	elseif cmd == "history" or cmd == "sessions" or cmd == "areas" then
 		ns.UI.Show()
 		ns.UI.ShowSessions(true)

@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: LazyPharm
 ## Notes: Live estimated gold per hour from Start to Stop, wherever you farm: net value, per-item rates and a session report.
-## Version: 0.1.4
+## Version: 0.1.5
 ## Author: catgoose
 ## OptionalDeps: Auctionator
 ## SavedVariables: LazyPharmDB
@@ -17,4 +17,5 @@ Store.lua
 Prices.lua
 UI.lua
 Panel.lua
+Config.lua
 Main.lua

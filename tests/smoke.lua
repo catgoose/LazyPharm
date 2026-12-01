@@ -451,10 +451,17 @@ setBag(5000, 4, 0, 2)
 fire("ADDON_LOADED", "LazyPharm")
 fire("PLAYER_LOGIN")
 check(type(LazyPharmDB) == "table" and LazyPharmDB.schema == 2, "saved data initialized")
-check(UISpecialFrames[1] == "GameMenuFrame" and UISpecialFrames[#UISpecialFrames] == "LazyPharmFrame", "Escape registry preserved, own frame added")
+do
+	local own = {}
+	for i = 3, #UISpecialFrames do
+		own[UISpecialFrames[i]] = (own[UISpecialFrames[i]] or 0) + 1
+	end
+	check(UISpecialFrames[1] == "GameMenuFrame" and UISpecialFrames[2] == "CharacterFrame" and #UISpecialFrames == 4
+		and own.LazyPharmFrame == 1 and own.LazyPharmConfig == 1, "Escape registry preserved, own report and settings frames added once")
+end
 
 local M = ns.Main
-local UI, Panel = ns.UI, ns.Panel
+local UI, Panel, Config = ns.UI, ns.Panel, ns.Config
 local P = LazyPharmPanel
 check(P and not P:IsShown() and LazyPharmDB.ui.panel.shown == false, "session panel hidden before first /lph")
 slash("")
@@ -466,6 +473,10 @@ check(P.start:IsEnabled() and not P.stop:IsEnabled(), "Start available, Stop una
 slash("show")
 slash("")
 check(P:IsShown() and M.Current() == nil and LazyPharmDB.ui.panel.shown == true, "repeated /lph is safe and records nothing")
+slash("config")
+check(LazyPharmConfig:IsShown() and M.Current() == nil and LazyPharmConfig.fee:GetText() == "5", "settings open without a session")
+LazyPharmConfig:Hide()
+check(M.Current() == nil and P:IsShown(), "closing settings records nothing")
 UI.Show()
 check(LazyPharmFrame.lines[1]:GetText():find("No session"), "recording starts off")
 LazyPharmFrame:Hide()
@@ -698,6 +709,309 @@ do
 	Panel.Refresh()
 end
 
+-- Settings window: one window from every entry point; opening, closing and its
+-- actions never touch the run, its time or the report selection.
+do
+	local C = LazyPharmConfig
+	local S = LazyPharmDB.settings
+	local function unchanged(events0, active0, label)
+		check(M.Current() == s and s.state == "recording" and #s.events == events0 and s.active == active0
+			and UI.viewIndex == nil and not UI.sessions, label .. " leaves the run and report selection alone")
+	end
+	local events0, active0 = #s.events, s.active
+	check(C and not C:IsShown(), "settings window created hidden")
+	slash("config")
+	check(C:IsShown(), "/lph config opens settings")
+	C:Hide()
+	slash("settings")
+	check(C:IsShown() and P:IsShown(), "/lph settings opens settings; the panel stays")
+	P.settings._scripts.OnClick(P.settings)
+	UI.Show()
+	LazyPharmFrame.settings._scripts.OnClick(LazyPharmFrame.settings)
+	local n = 0
+	for _, w in ipairs(frames) do
+		n = n + (w._name == "LazyPharmConfig" and 1 or 0)
+	end
+	check(n == 1 and C:IsShown() and LazyPharmFrame:IsShown(), "panel gear and report Settings raise the same window")
+	check(P.settings.tip[1] == "Settings" and C.title:GetText() == "LazyPharm Settings", "gear hover label and window title")
+	C:Hide() -- Escape
+	unchanged(events0, active0, "opening and Escape")
+	LazyPharmFrame:Hide()
+
+	-- Pricing draft: validated together, applied only by Apply prices.
+	slash("config")
+	check(C.fee:GetText() == "5" and C.age:GetText() == "3" and C.feeStatus:GetText():find("assumed"), "form shows saved prices and the assumed fee")
+	C.apply._scripts.OnClick(C.apply)
+	check(S.feeBps == 500 and S.feeSource == "assumed" and S.maxAgeDays == 3, "applying an unchanged form keeps the assumed fee")
+	local function try(fee, age)
+		C.fee:SetText(fee)
+		C.age:SetText(age)
+		C.apply._scripts.OnClick(C.apply)
+	end
+	for _, bad in ipairs({ "", "abc", "-1", "51", "nan", "inf", "1e999" }) do
+		try(bad, "2")
+		check(S.feeBps == 500 and S.maxAgeDays == 3 and C.fee.error:GetText() ~= "" and C.age.error:GetText() == "", "invalid fee: nothing applied: " .. bad)
+	end
+	for _, bad in ipairs({ "", "x", "-0.5", "nan", "-inf" }) do
+		try("7", bad)
+		check(S.feeBps == 500 and S.maxAgeDays == 3 and C.age.error:GetText() ~= "" and C.fee.error:GetText() == "", "invalid age: nothing applied: " .. bad)
+	end
+	check(C.fee:GetText() == "7" and C.priceStatus:GetText():find("Not applied"), "invalid draft kept for correction")
+	try("7.25", "2.5")
+	check(S.feeBps == 725 and S.feeSource == "user" and S.maxAgeDays == 2.5, "valid edit applied together")
+	check(C.fee.error:GetText() == "" and C.age.error:GetText() == "" and C.feeStatus:GetText() == "set by you" and C.priceStatus:GetText():find("applied"), "errors cleared, source shown")
+	try("0", "0")
+	check(S.feeBps == 0 and S.maxAgeDays == 0, "zero boundaries")
+	try("50", "0")
+	check(S.feeBps == 5000, "50% boundary")
+
+	-- Typing survives background updates; untouched fields follow /lph.
+	C.fee:SetText("9")
+	slash("age 4")
+	tick(2)
+	check(C.fee:GetText() == "9" and C.age:GetText() == "4", "typed fee kept; untouched age follows /lph age")
+	C.age.HasFocus = function()
+		return true
+	end
+	slash("age 6")
+	check(C.age:GetText() == "4", "a focused box is not replaced")
+	C.apply._scripts.OnClick(C.apply)
+	C.age.HasFocus = nil
+	check(S.feeBps == 900 and S.feeSource == "user" and S.maxAgeDays == 6, "untouched field does not overwrite a newer /lph age")
+	check(C.age:GetText() == "6", "applied form shows saved values")
+
+	-- Close discards; defaults are a draft until applied.
+	C.fee:SetText("12")
+	C.defaults._scripts.OnClick(C.defaults)
+	check(C.fee:GetText() == "5" and C.age:GetText() == "3" and S.feeBps == 900, "defaults fill the draft only")
+	C.closeButton._scripts.OnClick(C.closeButton)
+	check(not C:IsShown() and S.feeBps == 900 and S.maxAgeDays == 6, "Close discards un-applied edits")
+	slash("config")
+	for _, box in ipairs({ C.fee, C.age }) do
+		box:SetText("42")
+		box._scripts.OnEscapePressed(box)
+		check(not C:IsShown() and S.feeBps == 900 and S.maxAgeDays == 6, "Escape in a price field closes and discards")
+		slash("config")
+		check(C.fee:GetText() == "9" and C.age:GetText() == "6", "reopening after Escape shows saved values")
+	end
+	C:Hide()
+	slash("config")
+	check(C.fee:GetText() == "9" and C.age:GetText() == "6" and C.priceStatus:GetText() == "", "reopening reads saved settings")
+	C.defaults._scripts.OnClick(C.defaults)
+	C.apply._scripts.OnClick(C.apply)
+	check(S.feeBps == 500 and S.feeSource == "assumed" and S.maxAgeDays == 3, "defaults applied: 5% assumed, 3 days")
+	check(C.feeStatus:GetText():find("assumed"), "assumed source shown")
+	slash("fee 5")
+	check(S.feeBps == 500 and S.feeSource == "user" and printed[#printed]:find("5.00%%"), "/lph fee confirms an unchanged percentage")
+	check(C.feeStatus:GetText() == "set by you" and C.fee:GetText() == "5", "settings window follows /lph fee")
+	for _, cmd in ipairs({ "fee abc", "fee 60", "fee nan", "age -1", "age inf" }) do
+		slash(cmd)
+		check(S.feeBps == 500 and S.maxAgeDays == 3 and printed[#printed]:find("Usage"), "slash shares validation: " .. cmd)
+	end
+	S.feeSource = "assumed"
+
+	-- Later pickups use the new assumptions; recorded ones keep theirs.
+	local function picked()
+		local R = M.Build(s)
+		return R.byID[4304].contribution, R.byID[15000].contribution, R.byID[14344].contribution
+	end
+	local before, early = { picked() }, M.AcquisitionValue(4304, link(4304))
+	try("10", "1")
+	local after, later = { picked() }, M.AcquisitionValue(4304, link(4304))
+	check(S.feeBps == 1000 and after[1] == before[1] and after[2] == before[2] and after[3] == before[3],
+		"applying prices does not reprice recorded pickups")
+	check(early.feeBps == 500 and later.feeBps == 1000 and later.unit < early.unit, "the next pickup is valued with the new AH cut")
+	C.defaults._scripts.OnClick(C.defaults)
+	C.apply._scripts.OnClick(C.apply)
+	check(S.feeBps == 500 and S.feeSource == "assumed" and S.maxAgeDays == 3, "restored defaults")
+
+	-- Status: Auctionator and Disenchant are reported, not configured.
+	Config.Refresh()
+	check(C.auctionator:GetText():find("available") and C.disenchant:GetText():find("not known"), "status: Auctionator available, Disenchant not known")
+	local auc = _G.Auctionator
+	_G.Auctionator = nil
+	_G.IsPlayerSpell = function(id)
+		return id == 13262
+	end
+	Config.Refresh()
+	check(C.auctionator:GetText():find("not found") and C.auctionator:GetText():find("still work") and C.disenchant:GetText():find("^Disenchant: known"), "status: no Auctionator, enchanter")
+	_G.Auctionator, _G.IsPlayerSpell = auc, nil
+	check(rawget(C, "deCheck") == nil and C.scope:GetText():find("account%-wide") and C.scope:GetText():find("this character"), "no DE checkbox; scopes stated")
+
+	-- Pins: listed in order, removable, honest names; Remove never pins.
+	events0 = #s.events
+	M.TogglePin(4304)
+	M.TogglePin(9999)
+	Config.Refresh()
+	check(C.pins[1].name:GetText() == "Thick Leather" and C.pins[2].name:GetText():find("9999") and C.pins[2].name:GetText():find("not loaded")
+		and C.pins[2].remove:IsShown() and not C.pins[3].remove:IsShown(), "pins in order with an uncached-name fallback")
+	M.TogglePin(5000)
+	check(select(2, M.TogglePin(3385)) and #M.Pins() == 3, "three-pin cap kept")
+	C.pins[2].remove._scripts.OnClick(C.pins[2].remove)
+	check(#M.Pins() == 2 and M.Pins()[1] == 4304 and M.Pins()[2] == 5000, "Remove unpins that item")
+	check(C.pins[1].name:GetText() == "Thick Leather" and C.pins[2].name:GetText() == "Broken Fang" and not C.pins[3].remove:IsShown(), "list updates at once")
+	local stale = C.pins[1]
+	M.TogglePin(4304) -- unpinned elsewhere while listed
+	stale.itemID = 4304
+	stale.remove._scripts.OnClick(stale.remove)
+	check(#M.Pins() == 1 and M.Pins()[1] == 5000, "a stale Remove does not pin again")
+	C.pins[1].remove._scripts.OnClick(C.pins[1].remove)
+	check(#M.Pins() == 0 and C.pins[1].name:GetText():find("None") and not C.pins[1].remove:IsShown(), "empty pins explained")
+	check(not C.pins[1].name:IsTruncated(), "empty-pins explanation fits its row")
+	check(#s.events == events0 and s.state == "recording", "pin actions create no flows")
+
+	-- Panel visibility and positions: immediate, shown or hidden.
+	P._point = { "TOPLEFT", UIParent, "BOTTOMLEFT", 50, 60 }
+	P.handle._scripts.OnDragStop(P.handle)
+	C.hidePanel._scripts.OnClick(C.hidePanel)
+	check(not P:IsShown() and LazyPharmDB.ui.panel.shown == false and C:IsShown() and s.state == "recording", "Hide panel keeps settings and recording")
+	check(C.showPanel:IsEnabled() and not C.hidePanel:IsEnabled(), "only Show panel offered while hidden")
+	C.resetPanel._scripts.OnClick(C.resetPanel)
+	check(LazyPharmDB.ui.panel.point == nil and P._point[1] == "TOPRIGHT" and P._point[4] == -220 and not P:IsShown(), "reset panel position while hidden")
+	C.showPanel._scripts.OnClick(C.showPanel)
+	check(P:IsShown() and LazyPharmDB.ui.panel.shown == true and not C.showPanel:IsEnabled(), "Show panel recovers it")
+	LazyPharmFrame._point = { "TOPLEFT", nil, "TOPLEFT", 10, -10 }
+	LazyPharmFrame._scripts.OnDragStop(LazyPharmFrame)
+	C.resetReport._scripts.OnClick(C.resetReport)
+	check(LazyPharmDB.ui.point == nil and LazyPharmFrame._point[1] == "CENTER" and not LazyPharmFrame:IsShown(), "reset report position while hidden")
+	check(LazyPharmDB.ui.panel.point == nil and LazyPharmDB.ui.panel.mode == "standard", "report reset leaves panel preferences")
+	check(s.state == "recording" and M.Current() == s and UI.viewIndex == nil, "position actions leave the run alone")
+
+	-- Layout: everything inside the window, text fits or wraps into its room.
+	local L = Config.LAYOUT
+	C.fee.error:SetText("|cffff5555Enter a percent from 0 to 50.|r")
+	C.age.error:SetText("|cffff5555Enter 0 or more days.|r")
+	C.priceStatus:SetText("Defaults filled; Apply prices to save.")
+	M.TogglePin(9999)
+	Config.Refresh()
+	for _, fs in ipairs({ C.pricing, C.feeLabel, C.feeStatus, C.ageLabel, C.fee.error, C.age.error, C.priceStatus, C.panelHeader, C.viewLabel,
+		C.pinsLabel, C.pins[1].name, C.statusHeader, C.scope, C.priceHelp, C.auctionator, C.disenchant }) do
+		local x = fs._point[4]
+		check(x >= 8 and x + fs._w <= L.width - 8, "settings text inside the window: " .. tostring(fs:GetText()))
+		check(measure(fs:GetText(), fs._font) <= fs._w * fs.lines, "settings text fits its lines: " .. tostring(fs:GetText()))
+	end
+	_G.Auctionator = nil
+	_G.IsPlayerSpell = function()
+		return true
+	end
+	Config.Refresh()
+	for _, fs in ipairs({ C.auctionator, C.disenchant }) do
+		check(measure(fs:GetText(), fs._font) <= fs._w * fs.lines, "status fits: " .. fs:GetText())
+	end
+	_G.Auctionator, _G.IsPlayerSpell = auc, nil
+	M.TogglePin(9999)
+	local buttons = { C.apply, C.defaults, C.mini, C.standard, C.showPanel, C.hidePanel, C.resetPanel, C.resetReport, C.pins[1].remove, C.closeButton }
+	for _, b in ipairs(buttons) do
+		local x, y = b._point[4], b._point[5]
+		check(x >= 8 and x + b._w <= L.width - 8 and y - b._h >= -L.height + 8, "settings button inside the window: " .. b:GetText())
+		check(measure(b:GetText(), "GameFontNormal") <= b._w - 12, "settings button label fits: " .. b:GetText())
+	end
+	-- Vertical order: each block ends above the next one starts.
+	local function bottom(w)
+		local lines = rawget(w, "lines")
+		return w._point[5] - (lines and lines * L.line or w._h or 12)
+	end
+	local order = { C.age.error, C.priceHelp, C.apply, C.priceStatus, C.panelHeader, C.mini, C.showPanel, C.resetPanel, C.pinsLabel, C.pins[1].remove,
+		C.pins[3].remove, C.statusHeader, C.auctionator, C.disenchant, C.scope, C.closeButton }
+	for i = 2, #order do
+		check(bottom(order[i - 1]) >= order[i]._point[5], "settings blocks do not overlap: " .. i)
+	end
+	check(C.fee._point[4] > C.feeLabel._point[4] + measure(C.feeLabel:GetText(), C.feeLabel._font) and C.feeStatus._point[4] >= C.fee._point[4] + C.fee._w,
+		"fee label, input and source do not overlap")
+	C.closeButton._scripts.OnClick(C.closeButton)
+	unchanged(events0, s.active, "the settings window")
+end
+
+-- Mini view: the same frame, much smaller, the report's essential figures.
+do
+	local C = LazyPharmConfig
+	local F = UI.Format
+	local events0, active0 = #s.events, s.active
+	slash("config")
+	C.mini._scripts.OnClick(C.mini)
+	check(Panel.Mode() == "mini" and LazyPharmDB.ui.panel.mode == "mini" and C.mini._locked and not C.standard._locked, "Mini selected and saved")
+	check(P:IsShown() and P.mini:IsShown() and not P.std:IsShown() and P._w <= 240 and P._h <= 80, "one small frame, Standard widgets hidden")
+	check(P._point[1] == "TOPRIGHT" and P._point[4] == -220, "mode change keeps the anchor")
+	local R = M.Build(s)
+	local b = P.mini.body
+	check(b.value:GetText():find(F.goldRate(R.netPerHour), 1, true) == 1, "Mini net/h is the report's")
+	check(b.sub:GetText():find(F.gold(R.net, true), 1, true), "Mini total is the report's")
+	check(P.state:GetText():find("Recording") and P.state:GetText():find(ns.Duration(R.active), 1, true), "Mini shows state and elapsed time")
+	local tip = table.concat(b.tip, "\n")
+	check(tip:find("Last 10m", 1, true) and tip:find("Coverage", 1, true) and tip:find("/h)", 1, true) and tip:find("Click to expand", 1, true),
+		"Mini hover: recent pace, coverage, item rates")
+	for _, fs in ipairs({ P.state, b.value, b.sub }) do
+		check(not fs:IsTruncated(), "Mini text fits: " .. tostring(fs:GetText()))
+	end
+	-- Hit regions: drag header, buttons and body are separate and inside.
+	local W = P._w
+	local handleRight = W + P.handle._point[4]
+	local expandLeft = W + P.mini.expand._point[4] - P.mini.expand._w
+	local settingsLeft = W + P.settings._point[4] - P.settings._w
+	local closeLeft = W + P.close._point[4] - P.close._w
+	check(handleRight <= expandLeft and expandLeft + P.mini.expand._w <= settingsLeft and settingsLeft + P.settings._w <= closeLeft, "header controls clear of the drag region and each other")
+	check(b._point[5] <= -P.handle._h and b._point[5] - b._h >= -P._h, "body below the drag header, inside the frame")
+	check(P.state._point[4] + P.state._w <= handleRight, "state text within the header")
+	P.handle._scripts.OnDragStart(P.handle)
+	P._point = { "TOPLEFT", UIParent, "BOTTOMLEFT", 70, 80 }
+	P.handle._scripts.OnDragStop(P.handle)
+	check(Panel.Mode() == "mini" and LazyPharmDB.ui.panel.point[3] == 70, "dragging Mini moves it without expanding")
+
+	-- Honest values: losses, large amounts, warming, incomplete, idle and stopped.
+	local realBuild, realCurrent = M.Build, M.Current
+	local fake = M.Build(s)
+	M.Build = function()
+		return fake
+	end
+	fake.netPerHour, fake.net, fake.complete, fake.warming = -98765432, -123456789, false, true
+	Panel.Refresh()
+	check(b.value:GetText():find("^%-9876") and b.value:GetText():find("*", 1, true) and not b.value:IsTruncated(), "large loss keeps its sign and marker without truncation")
+	check(b.sub:GetText():find("-12345", 1, true) and not b.sub:IsTruncated(), "large negative total fits")
+	fake.netPerHour, fake.net, fake.complete, fake.warming = 1234, 1234, true, true
+	Panel.Refresh()
+	check(b.sub:GetText():find("warming") and not b.value:GetText():find("*", 1, true), "warming shown, complete estimate unmarked")
+	fake.netPerHour = nil
+	Panel.Refresh()
+	check(b.value:GetText():find("warming") and not b.value:GetText():find("0 ", 1, true), "no fictitious zero rate before time exists")
+	for _, st in ipairs({ "paused", "stopped" }) do
+		M.Current = function()
+			return setmetatable({ state = st }, { __index = s })
+		end
+		Panel.Refresh()
+		check(P.state:GetText():lower():find(st), "Mini shows the " .. st .. " state")
+	end
+	M.Current = function()
+		return nil
+	end
+	Panel.Refresh()
+	check(P.state:GetText() == "Idle" and b.value:GetText():find("No session") and not b.value:GetText():find("/h", 1, true), "idle Mini invents no earnings")
+	M.Build, M.Current = realBuild, realCurrent
+	Panel.Refresh()
+
+	-- Expanding, by body or button, only changes the view.
+	b._scripts.OnClick(b)
+	check(Panel.Mode() == "standard" and P._w == 300 and P.std:IsShown() and not P.mini:IsShown() and P:IsShown(), "clicking the body expands")
+	check(C.standard._locked and not C.mini._locked, "settings selector follows the panel")
+	check(LazyPharmDB.ui.panel.point[3] == 70, "expanding keeps the saved anchor")
+	Panel.SetMode("mini")
+	P.mini.expand._scripts.OnClick(P.mini.expand)
+	check(Panel.Mode() == "standard", "Expand button expands")
+	Panel.SetMode("mini")
+	C.resetPanel._scripts.OnClick(C.resetPanel)
+	check(LazyPharmDB.ui.panel.point == nil and P._point[1] == "TOPRIGHT" and Panel.Mode() == "mini", "reset position applies to Mini")
+	P.close._scripts.OnClick(P.close)
+	check(not P:IsShown() and Panel.Mode() == "mini", "closing Mini hides it")
+	slash("")
+	check(P:IsShown() and Panel.Mode() == "mini" and P._w <= 240, "/lph reopens the saved Mini view")
+	check(M.Current() == s and s.state == "recording" and #s.events == events0 and s.active == active0 and UI.viewIndex == nil, "Mini actions leave the run alone")
+	-- One refresh lifecycle: ticks refresh the Mini figures.
+	tick(1)
+	check(P.state:GetText():find(ns.Duration(s.active), 1, true), "Mini ticks with the run")
+	C.standard._scripts.OnClick(C.standard)
+	check(Panel.Mode() == "standard" and P._w == 300, "Standard restored from settings")
+	C:Hide()
+end
+
 -- Render every section and tooltips.
 UI.OpenReport()
 for _, sec in ipairs(ns.Report.SECTIONS) do
@@ -767,6 +1081,9 @@ local function layoutChecks(label)
 		x = x + b._w
 	end
 	check(x <= L.width - 12, label .. "controls fit one row")
+	local st = F.settings
+	check(st._point[1] == "TOPRIGHT" and L.width + st._point[4] - st._w >= x + 8 and st._point[5] == F.primary._point[5]
+		and measure(st:GetText(), "GameFontNormal") <= st._w - 12, label .. "Settings button right of the session controls")
 	for _, sec in ipairs(ns.Report.SECTIONS) do
 		LazyPharmDB.ui.section = sec.key
 		UI.Refresh()
@@ -901,6 +1218,19 @@ check(s2.items[4304] and s2.items[4304].inBy.unknown == 1 and s.items[4304].inBy
 Panel.Refresh()
 check(P.state:GetText():find("Recording") and P.items[1].name:GetText() == "Thick Leather" and P.items[1].tip[#P.items[1].tip - 1] == "From Unknown source 1",
 	"panel shows the current run while the report shows history; unknown sources are labeled")
+-- Settings from a historical report: the view and the recording run stay.
+do
+	local C = LazyPharmConfig
+	UI.Show()
+	local events0 = #s2.events
+	LazyPharmFrame.settings._scripts.OnClick(LazyPharmFrame.settings)
+	M.TogglePin(4304)
+	ns.Config.Refresh()
+	C.pins[1].remove._scripts.OnClick(C.pins[1].remove)
+	C:Hide()
+	check(UI.viewIndex == 1 and #M.Pins() == 0 and #s2.events == events0 and s2.state == "recording" and LazyPharmFrame:IsShown(),
+		"settings and pin removal while viewing history keep the view and the run")
+end
 LazyPharmFrame.live._scripts.OnClick()
 check(UI.viewIndex == nil, "back to latest")
 
@@ -1065,6 +1395,7 @@ do
 end
 
 -- Reload: the recording run pauses at its last saved moment.
+Panel.SetMode("mini")
 tick(10)
 fire("PLAYER_LOGOUT")
 local saved = LazyPharmDB
@@ -1079,6 +1410,8 @@ check(again.summary and again.summary.live and again.savedAt, "logout keeps a li
 check(#again.events > 0 and again.events[#again.events].state == "paused", "reload pause logged")
 check(saved == LazyPharmDB, "same saved table")
 P = LazyPharmPanel
+check(Panel.Mode() == "mini" and P._w <= 240 and P.mini:IsShown() and not P.std:IsShown(), "reload restores the Mini view")
+Panel.SetMode("standard")
 check(P:IsShown() and P._point[1] == "TOPLEFT" and P._point[3] == "BOTTOMLEFT" and P._point[4] == 333 and P._point[5] == 444, "reload restores panel visibility and position")
 check(not LazyPharmFrame:IsShown(), "reload does not open the report")
 Panel.Refresh()
