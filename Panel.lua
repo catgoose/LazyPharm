@@ -4,9 +4,10 @@ local _, ns = ...
 -- ladder on one frame. Normal shows the recording state, the estimated net per
 -- hour and total, the last 10 minutes' net per hour, a price coverage badge,
 -- the most valuable acquired items of the current session, Start/Pause/Resume
--- and Stop. Mini shows only state, time, net per hour and total (the rest on
--- hover). It reads the same Report model as the report. Header + and - move one
--- step along the ladder; only one farming view is shown at a time.
+-- and Stop. Mini shows state, time, net per hour and total (the rest on hover)
+-- above small Start/Pause/Resume, Stop and Clear buttons. It reads the same
+-- Report model as the report. Header + and - move one step along the ladder;
+-- only one farming view is shown at a time.
 local Panel = {}
 ns.Panel = Panel
 
@@ -15,7 +16,9 @@ local Money, Report, F = ns.Money, ns.Report, ns.UI.Format
 local frame, db
 local dirty = true
 local WIDTH, HEIGHT = 300, 202
-local MINI_W, MINI_H = 232, 72
+local MINI_W, MINI_H = 232, 100
+local MINI_BODY_H = 44 -- the metric body below the header; the control row is under it
+local MINI_BUTTON_H, MINI_GAP = 20, 4
 local HEADER_BUTTON = 20 -- collapse, expand and settings buttons; the close button is 24
 local ITEM_LINES = 3
 local LIST_Y = -86 -- list header and price badge; item lines follow
@@ -79,9 +82,9 @@ local function place()
 	end
 end
 
-local function button(parent, text, width, onClick)
+local function button(parent, text, width, onClick, height)
 	local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
-	b:SetSize(width, 22)
+	b:SetSize(width, height or 22)
 	b:SetText(text)
 	b:SetScript("OnClick", onClick)
 	return b
@@ -117,6 +120,44 @@ local function iconButton(parent, texture, tip, onClick)
 	return b
 end
 
+-- Saving a run to history shifts the older runs; keep an open history view on
+-- the run it showed.
+local function keepHistoryView(fn)
+	local before = #main().History()
+	fn()
+	local added = #main().History() - before
+	if ns.UI.viewIndex and added > 0 then
+		ns.UI.viewIndex = ns.UI.viewIndex + added
+		ns.UI.Refresh()
+	end
+end
+
+-- The one primary control of Normal and Mini: Start a run (archiving a stopped
+-- one), Pause it while recording, Resume it while paused.
+local function primary()
+	local M = main()
+	local cur = M.Current()
+	if cur and cur.state == "recording" then
+		act(M.Pause)
+	elseif cur and cur.state == "paused" then
+		act(M.Resume)
+	else
+		keepHistoryView(function()
+			act(M.Start)
+		end)
+	end
+end
+
+local function stop()
+	act(main().Stop)
+end
+
+local function clear()
+	keepHistoryView(function()
+		act(main().Clear)
+	end)
+end
+
 function Panel.Mode()
 	return db and db.ui.panel.mode or "standard"
 end
@@ -127,7 +168,7 @@ local function createMini()
 	-- The metric body expands to Normal; it sits below the drag header.
 	local body = CreateFrame("Button", nil, mini)
 	body:SetPoint("TOPLEFT", frame, "TOPLEFT", 8, -24)
-	body:SetSize(MINI_W - 16, MINI_H - 28)
+	body:SetSize(MINI_W - 16, MINI_BODY_H)
 	body.value = text(body, "GameFontHighlightLarge", 0, -1, MINI_W - 16)
 	body.sub = text(body, "GameFontHighlightSmall", 0, -24, MINI_W - 16)
 	hover(body)
@@ -135,11 +176,27 @@ local function createMini()
 		Panel.SetMode("standard")
 	end)
 	mini.body = body
+	-- Session controls along the bottom, below the body and clear of the header.
+	local w = math.floor((MINI_W - 16 - 2 * MINI_GAP) / 3)
+	local function control(label, x, onClick)
+		local b = button(mini, label, w, onClick, MINI_BUTTON_H)
+		b:SetNormalFontObject("GameFontNormalSmall")
+		b:SetHighlightFontObject("GameFontHighlightSmall")
+		b:SetDisabledFontObject("GameFontDisableSmall")
+		b:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 8 + x * (w + MINI_GAP), 8)
+		b:SetMotionScriptsWhileDisabled(true) -- disabled buttons still explain themselves
+		hover(b)
+		return b
+	end
+	mini.start = control("Start", 0, primary)
+	mini.stop = control("Stop", 1, stop)
+	mini.stop.tip = { "Stop", "End the run and freeze its final figures" }
+	mini.clear = control("Clear", 2, clear)
 	frame.mini = mini
 end
 
 local EXPAND_TIP = {
-	mini = { "Expand to Normal", "Items, price coverage and session buttons" },
+	mini = { "Expand to Normal", "Recent pace, price coverage and top items" },
 	standard = { "Expand to Report", "The report of the current run" },
 }
 
@@ -221,7 +278,7 @@ local function create()
 		end
 	end)
 	frame.expand:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -2 - 24 - HEADER_BUTTON, -4)
-	frame.collapse = iconButton(frame, "Interface\\Buttons\\UI-MinusButton-Up", { "Collapse to Mini", "Net per hour, total, time and state" }, function()
+	frame.collapse = iconButton(frame, "Interface\\Buttons\\UI-MinusButton-Up", { "Collapse to Mini", "Net per hour, total and session buttons" }, function()
 		Panel.SetMode("mini")
 	end)
 	frame.collapse:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -2 - 24 - HEADER_BUTTON * 2, -4)
@@ -279,27 +336,10 @@ local function create()
 	hover(more)
 	frame.more = more
 
-	-- One primary control: Start a run, Pause it while recording, Resume it.
 	local half = (WIDTH - 16 - 4) / 2
-	frame.start = button(std, "Start", half, function()
-		local M = main()
-		local cur = M.Current()
-		local before = #M.History()
-		if cur and cur.state == "recording" then
-			act(M.Pause)
-			return
-		end
-		act(cur and cur.state == "paused" and M.Resume or M.Start)
-		-- Starting archives a stopped run; keep an open history view on the same run.
-		if ns.UI.viewIndex and #M.History() > before then
-			ns.UI.viewIndex = ns.UI.viewIndex + (#M.History() - before)
-			ns.UI.Refresh()
-		end
-	end)
+	frame.start = button(std, "Start", half, primary)
 	frame.start:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 8, 8)
-	frame.stop = button(std, "Stop", half, function()
-		act(main().Stop)
-	end)
+	frame.stop = button(std, "Stop", half, stop)
 	frame.stop:SetPoint("LEFT", frame.start, "RIGHT", 4, 0)
 
 	createMini()
@@ -444,7 +484,7 @@ local function showMini(R)
 	if not R then
 		b.value:SetFontObject("GameFontHighlightLarge")
 		b.value:SetText(Money.Colorize("No session", "unknown"))
-		b.sub:SetText("Click to expand, then press Start")
+		b.sub:SetText("Press Start to begin recording")
 		b.tip = { "No session yet", Money.Colorize("Click to expand to Normal", "unknown") }
 		return
 	end
@@ -478,6 +518,28 @@ local function showMini(R)
 	b.tip = tip
 end
 
+local PRIMARY = {
+	recording = { "Pause", "Time and flows are excluded until you resume" },
+	paused = { "Resume", "Continue recording this run" },
+	stopped = { "Start", "Save the stopped run to history and record a new one" },
+	idle = { "Start", "Record a new run until you stop it" },
+}
+
+-- Normal's and Mini's session buttons, both kept current whichever is shown.
+local function showControls(cur)
+	local state = cur and cur.state
+	local p = PRIMARY[state or "idle"]
+	local active = state == "recording" or state == "paused"
+	local m = frame.mini
+	frame.start:SetText(p[1])
+	frame.stop:SetEnabled(active)
+	m.start:SetText(p[1])
+	m.start.tip = p
+	m.stop:SetEnabled(active)
+	m.clear:SetEnabled(cur ~= nil)
+	m.clear.tip = { "Clear", "Save session to history and clear the panel", active and "Stops the run first" or nil }
+end
+
 function Panel.Refresh()
 	if not frame or not frame:IsShown() then
 		return
@@ -487,12 +549,11 @@ function Panel.Refresh()
 	local R = cur and main().Build(cur)
 	local state = cur and cur.state
 	frame.state:SetText(R and ("%s  %s"):format(STATE[state] or state, ns.Duration(R.active)) or "Idle")
+	showControls(cur)
 	if Panel.Mode() == "mini" then
 		showMini(R)
 		return
 	end
-	frame.start:SetText(state == "recording" and "Pause" or (state == "paused" and "Resume" or "Start"))
-	frame.stop:SetEnabled(cur ~= nil and state ~= "stopped")
 	showRecent(R)
 	showBadge(R)
 	if not R then

@@ -69,8 +69,10 @@ remembers where you put it, whether it was open and its view.
   below it. Losses keep their minus sign, a `*` marks an incomplete estimate and
   **warming** shows until there is enough time for a rate. Hover for the last
   10 minutes' pace, price coverage and your top items with their quantities and
-  units per hour. Click the figures, or **+**, to expand to Normal. Drag Mini by
-  its header; dragging never expands it.
+  units per hour. Small **Start**/**Pause**/**Resume**, **Stop** and **Clear**
+  buttons run the session without expanding (see below). Click the figures, or
+  **+**, to expand to Normal. Drag Mini by its header; dragging never expands
+  it.
 - **Normal**, described below, with the item list and session buttons. **-**
   returns to Mini and **+** opens the report of the current run.
 
@@ -107,7 +109,12 @@ Normal shows:
 The first button is **Start** with no run or a stopped one, **Pause** while
 recording and **Resume** while paused; pausing books any bag change that was
 still settling first. **Stop** freezes the run and keeps the panel open with the
-final figures.
+final figures. Mini has the same two buttons.
+
+Mini also has **Clear**: it saves the session to history and clears the panel
+back to Idle, stopping a recording or paused run first. Nothing is deleted; the
+run stays in **Sessions** with its final figures. Recording stays off until you
+press **Start** again, which begins a new session.
 
 Completed sessions are kept per character until you delete them. **Sessions**
 in the report (or `/lph history`) lists every session, newest first, with

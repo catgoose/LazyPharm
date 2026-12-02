@@ -275,6 +275,29 @@ function Main.Stop()
 	return true, "Stopped. The final report is frozen; /lph start begins a new run."
 end
 
+-- Saves the current run to history and leaves no current run. A recording or
+-- paused run is stopped first; a stopped run keeps its frozen report.
+function Main.Clear()
+	if readOnly or not char then
+		return false, UNAVAILABLE
+	end
+	local s = char.current
+	if not s then
+		return false, "No session to clear."
+	end
+	if s.state ~= "stopped" then
+		local ok, msg = Main.Stop()
+		if not ok then
+			return false, msg
+		end
+	end
+	Store.Archive(char)
+	obs:Reset()
+	lastMoney = GetMoney()
+	changed()
+	return true, ("Saved %s to history; /lph start begins a new run."):format(s:Label())
+end
+
 -- Applies a price edit only if every field is valid (see Store.ProposePrices).
 -- Returns true and the new settings, or false and per-field messages
 -- ({ data = message } when settings cannot be changed at all).

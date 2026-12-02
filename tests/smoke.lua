@@ -509,7 +509,7 @@ local function ladder(label)
 	local panelPoint, reportPoint = ns.Copy(LazyPharmDB.ui.panel.point), ns.Copy(LazyPharmDB.ui.point)
 	local printed0 = #printed
 	Panel.SetMode("mini")
-	check(visibleView() == "mini" and P._w == 232 and P._h == 72 and not P.collapse:IsShown() and P.expand.tip[1] == "Expand to Normal", label .. "Mini: + only")
+	check(visibleView() == "mini" and P._w == 232 and P._h == 100 and not P.collapse:IsShown() and P.expand.tip[1] == "Expand to Normal", label .. "Mini: + only")
 	P.expand._scripts.OnClick(P.expand)
 	check(visibleView() == "standard" and P._w == 300 and P._h == 202 and P.collapse:IsShown() and P.collapse.tip[1] == "Collapse to Mini"
 		and P.expand.tip[1] == "Expand to Report", label .. "Mini + -> Normal")
@@ -979,7 +979,7 @@ do
 	slash("config")
 	C.mini._scripts.OnClick(C.mini)
 	check(Panel.Mode() == "mini" and LazyPharmDB.ui.panel.mode == "mini" and C.mini._locked and not C.standard._locked, "Mini selected and saved")
-	check(P:IsShown() and P.mini:IsShown() and not P.std:IsShown() and P._w <= 240 and P._h <= 80, "one small frame, Standard widgets hidden")
+	check(P:IsShown() and P.mini:IsShown() and not P.std:IsShown() and P._w <= 240 and P._h <= 104, "one small frame, Standard widgets hidden")
 	check(P._point[1] == "TOPRIGHT" and P._point[4] == -220, "mode change keeps the anchor")
 	local R = M.Build(s)
 	local b = P.mini.body
@@ -1707,10 +1707,148 @@ do
 	check(shown["Iron Ore"] and shown["Mana Potion"], "gathered and created items on the panel")
 end
 
+-- Mini session controls: Start/Pause/Resume, Stop and Clear without leaving Mini.
+do
+	local F = UI.Format
+	local mini, b = P.mini, P.mini.body
+	local function click(btn)
+		btn._scripts.OnClick(btn)
+	end
+	-- What the controls offer: primary label, Stop enabled, Clear enabled.
+	local function offers(label, stopOn, clearOn, msg)
+		check(mini.start:GetText() == label and mini.stop:IsEnabled() == stopOn and mini.clear:IsEnabled() == clearOn
+			and P.start:GetText() == label and P.stop:IsEnabled() == stopOn, msg)
+	end
+	slash("")
+	Panel.SetMode("mini")
+	local point = ns.Copy(LazyPharmDB.ui.panel.point)
+	local function stillMini(msg)
+		local pp = LazyPharmDB.ui.panel.point
+		check(visibleView() == "mini" and LazyPharmDB.ui.panel.shown and pp[3] == point[3] and pp[4] == point[4], msg .. ": Mini stays, anchor kept")
+	end
+
+	-- Layout: three buttons in a row below the body, inside the frame, labels fit.
+	local buttons = { mini.start, mini.stop, mini.clear }
+	local bodyBottom = b._point[5] - b._h
+	for i, btn in ipairs(buttons) do
+		local x, y = btn._point[4], btn._point[5]
+		check(btn._point[1] == "BOTTOMLEFT" and x >= 8 and x + btn._w <= P._w - 8 and y >= 8, "Mini control inside the frame: " .. i)
+		check(-(P._h - y - btn._h) <= bodyBottom and btn._h >= 18, "Mini control below the click-to-expand body: " .. i)
+		check(i == 1 or buttons[i - 1]._point[4] + buttons[i - 1]._w < x, "Mini controls do not overlap: " .. i)
+		check(btn._parent == mini and btn._scripts.OnEnter, "Mini control hovers and hides with Mini: " .. i)
+	end
+	for _, label in ipairs({ "Start", "Pause", "Resume", "Stop", "Clear" }) do
+		check(measure(label, "GameFontNormal") <= mini.start._w - 12, "Mini control label fits: " .. label)
+	end
+	check(bodyBottom <= -P.handle._h, "body stays below the drag header")
+
+	-- Recording: Pause and Resume from Mini, nothing else changes.
+	local cur = M.Current()
+	offers("Pause", true, true, "recording offers Pause, Stop and Clear")
+	click(mini.start)
+	check(cur.state == "paused" and M.Current() == cur, "Mini Pause")
+	offers("Resume", true, true, "paused offers Resume")
+	check(hintText(mini.start) == "Resume", "primary hover follows the state")
+	click(mini.start)
+	check(cur.state == "recording" and M.Current() == cur, "Mini Resume")
+	stillMini("pause and resume")
+
+	-- Clear while recording: a settling gain counted once, the run stopped and
+	-- saved, an open history view kept on its run.
+	UI.ViewHistory(1)
+	local viewed, nhist = M.History()[1], #M.History()
+	setBag(4304, 2, 1, 5)
+	fire("BAG_UPDATE_DELAYED")
+	local before = cur.items[4304] and cur.items[4304].inBy.unknown or 0
+	check(hintText(mini.clear) == "Clear" and table.concat(mini.clear.tip, " "):find("Save session to history and clear the panel", 1, true), "Clear explains itself")
+	click(mini.clear)
+	check(M.Current() == nil and cur.state == "stopped" and cur.snapshot and cur.summary and M.History()[1] == cur and #M.History() == nhist + 1,
+		"Clear from Recording stops and saves the run")
+	check(cur.items[4304].inBy.unknown == before + 2, "settling gain counted at Clear")
+	check(M.History()[UI.viewIndex] == viewed, "open history view stays on its run")
+	stillMini("Clear")
+	check(P.state:GetText() == "Idle" and b.value:GetText():find("No session") and not b.value:GetText():find("/h", 1, true), "cleared Mini is idle, no invented earnings")
+	offers("Start", false, false, "idle offers Start only")
+	-- Disabled or repeated actions change nothing.
+	local events0 = #cur.events
+	click(mini.clear)
+	click(mini.stop)
+	check(M.Current() == nil and #M.History() == nhist + 1 and #cur.events == events0, "repeated Clear and Stop do nothing")
+	-- Nothing records until Start.
+	setBag(4304, 5, 1, 5)
+	fire("BAG_UPDATE_DELAYED")
+	tick(10)
+	chatLoot("You receive loot: " .. link(4304) .. ".")
+	check(M.Current() == nil and cur.items[4304].inBy.unknown == before + 2 and #cur.events == events0, "nothing records after Clear")
+
+	-- Start from idle: a distinct run with a clean baseline.
+	click(mini.start)
+	local s3 = M.Current()
+	check(s3 and s3 ~= cur and s3.state == "recording" and #M.History() == nhist + 1
+		and s3.items[4304].opening == 5 and not next(s3.items[4304].inBy) and M.Build(s3).net == 0, "Start after Clear: a new run, clean baseline")
+	offers("Pause", true, true, "new run offers Pause, Stop and Clear")
+	stillMini("Start")
+
+	-- Clear while paused.
+	click(mini.start)
+	check(s3.state == "paused", "paused before Clear")
+	click(mini.clear)
+	check(M.Current() == nil and s3.state == "stopped" and M.History()[1] == s3 and #M.History() == nhist + 2, "Clear from Paused")
+	check(M.History()[UI.viewIndex] == viewed, "history view still on its run")
+
+	-- Stop keeps the final figures on Mini; Clear then keeps them frozen.
+	click(mini.start)
+	local s4 = M.Current()
+	chatLoot("You receive loot: " .. link(4304) .. ".")
+	tick(30)
+	click(mini.stop)
+	check(s4.state == "stopped" and M.Current() == s4 and P.state:GetText():find("Stopped"), "Mini Stop freezes the run")
+	stillMini("Stop")
+	local R = M.Build(s4)
+	check(b.value:GetText():find(F.goldRate(R.netPerHour), 1, true) == 1 and b.sub:GetText():find(F.gold(R.net, true), 1, true), "stopped Mini keeps the final figures")
+	offers("Start", false, true, "stopped offers Start and Clear")
+	local snap, sum, net = s4.snapshot, s4.summary, R.net
+	click(mini.stop)
+	check(s4.snapshot == snap and #M.History() == nhist + 2, "Stop again does nothing")
+	click(mini.clear)
+	check(M.Current() == nil and M.History()[1] == s4 and s4.snapshot == snap and s4.summary == sum and M.Build(s4).net == net
+		and #M.History() == nhist + 3, "Clear of a stopped run keeps its frozen values")
+	check(M.History()[UI.viewIndex] == viewed, "history view still on its run after three saves")
+	UI.viewIndex = nil
+
+	-- Reload after Clear: idle, history kept, Mini restored.
+	fire("PLAYER_LOGOUT")
+	fire("ADDON_LOADED", "LazyPharm")
+	fire("PLAYER_LOGIN")
+	P = LazyPharmPanel
+	mini = P.mini
+	check(M.Current() == nil and #M.History() == nhist + 3 and M.History()[1] == s4, "reload after Clear: idle, history kept")
+	check(visibleView() == "mini" and P.state:GetText() == "Idle", "reload after Clear restores idle Mini")
+	offers("Start", false, false, "reloaded idle Mini offers Start only")
+	-- An uncleared recording run comes back paused.
+	click(mini.start)
+	local s5 = M.Current()
+	tick(5)
+	fire("PLAYER_LOGOUT")
+	fire("ADDON_LOADED", "LazyPharm")
+	fire("PLAYER_LOGIN")
+	P = LazyPharmPanel
+	mini = P.mini
+	check(M.Current() and M.Current().state == "paused" and M.Current().startedAt == s5.startedAt and #M.History() == nhist + 3, "reload keeps an uncleared run, paused")
+	offers("Resume", true, true, "reloaded paused Mini offers Resume, Stop and Clear")
+	click(mini.start)
+	check(M.Current().state == "recording", "Resume from Mini after reload")
+end
+
 -- A newer saved schema disables recording without touching data.
 LazyPharmDB = { schema = 3, keep = true }
 fire("ADDON_LOADED", "LazyPharm")
 check(LazyPharmDB.keep == true and LazyPharmDB.settings == nil, "newer schema left untouched")
+do
+	local cur, nhist = M.Current(), #M.History()
+	local ok = M.Clear()
+	check(not ok and M.Current() == cur and #M.History() == nhist, "Clear refuses newer saved data")
+end
 
 if failures > 0 then
 	print(("smoke: %d failure(s)"):format(failures))
