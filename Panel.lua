@@ -5,7 +5,7 @@ local _, ns = ...
 -- hour and total, the last 10 minutes' net per hour, a price coverage badge,
 -- the most valuable acquired items of the current session, Start/Pause/Resume
 -- and Stop. Mini shows state, time, net per hour and total (the rest on hover)
--- above small Start/Pause/Resume, Stop and Clear buttons. It reads the same
+-- above small Start/Pause/Resume, Stop and Clear icons. It reads the same
 -- Report model as the report. Header + and - move one step along the ladder;
 -- only one farming view is shown at a time.
 local Panel = {}
@@ -18,8 +18,8 @@ local dirty = true
 local WIDTH, HEIGHT = 300, 202
 local MINI_W, MINI_H = 232, 100
 local MINI_BODY_H = 44 -- the metric body below the header; the control row is under it
-local MINI_BUTTON_H, MINI_GAP = 20, 4
-local HEADER_BUTTON = 20 -- collapse, expand and settings buttons; the close button is 24
+local HEADER_BUTTON = 20 -- collapse, expand, settings and Mini session icons; the close button is 24
+local MINI_GAP = 4
 local ITEM_LINES = 3
 local LIST_Y = -86 -- list header and price badge; item lines follow
 
@@ -82,9 +82,9 @@ local function place()
 	end
 end
 
-local function button(parent, text, width, onClick, height)
+local function button(parent, text, width, onClick)
 	local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
-	b:SetSize(width, height or 22)
+	b:SetSize(width, 22)
 	b:SetText(text)
 	b:SetScript("OnClick", onClick)
 	return b
@@ -108,7 +108,7 @@ local function text(parent, font, x, y, width, justify)
 	return fs
 end
 
--- A small textured header button with a hover label.
+-- A small textured button with a hover label: the header's and Mini's.
 local function iconButton(parent, texture, tip, onClick)
 	local b = CreateFrame("Button", nil, parent)
 	b:SetSize(HEADER_BUTTON, HEADER_BUTTON)
@@ -158,6 +158,49 @@ local function clear()
 	end)
 end
 
+-- Mini's session icon art: the client's square button, play arrow and refresh
+-- arrows, with pause bars and the stop square drawn on the square button.
+local SQUARE = {
+	up = "Interface\\Buttons\\UI-SquareButton-Up",
+	down = "Interface\\Buttons\\UI-SquareButton-Down",
+	disabled = "Interface\\Buttons\\UI-SquareButton-Disabled",
+}
+local PLAY = {
+	up = "Interface\\Buttons\\UI-SpellbookIcon-NextPage-Up",
+	down = "Interface\\Buttons\\UI-SpellbookIcon-NextPage-Down",
+}
+
+local GOLD = { 1, 0.82, 0 }
+local WHITE = { 1, 1, 1 }
+
+-- Gold rectangles { x, y, w, h } about the button's centre.
+local function glyph(b, rects)
+	local parts = {}
+	for i, r in ipairs(rects) do
+		local t = b:CreateTexture(nil, "OVERLAY")
+		t:SetColorTexture(1, 1, 1)
+		t:SetSize(r[3], r[4])
+		t:SetPoint("CENTER", b, "CENTER", r[1], r[2])
+		t.color = GOLD
+		t:SetVertexColor(unpack(GOLD))
+		parts[i] = t
+	end
+	return parts
+end
+
+-- Enables a Mini icon and greys its glyph while disabled.
+local function setIconEnabled(b, on)
+	b:SetEnabled(on)
+	for _, t in ipairs(b.glyph) do
+		t:SetDesaturated(not on)
+		if on then
+			t:SetVertexColor(unpack(t.color))
+		else
+			t:SetVertexColor(0.5, 0.5, 0.5)
+		end
+	end
+end
+
 function Panel.Mode()
 	return db and db.ui.panel.mode or "standard"
 end
@@ -176,22 +219,26 @@ local function createMini()
 		Panel.SetMode("standard")
 	end)
 	mini.body = body
-	-- Session controls along the bottom, below the body and clear of the header.
-	local w = math.floor((MINI_W - 16 - 2 * MINI_GAP) / 3)
-	local function control(label, x, onClick)
-		local b = button(mini, label, w, onClick, MINI_BUTTON_H)
-		b:SetNormalFontObject("GameFontNormalSmall")
-		b:SetHighlightFontObject("GameFontHighlightSmall")
-		b:SetDisabledFontObject("GameFontDisableSmall")
-		b:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 8 + x * (w + MINI_GAP), 8)
-		b:SetMotionScriptsWhileDisabled(true) -- disabled buttons still explain themselves
-		hover(b)
+	-- Session icons along the bottom, below the body and clear of the header.
+	local function control(x, tip, onClick)
+		local b = iconButton(mini, SQUARE.up, tip, onClick)
+		b:SetPushedTexture(SQUARE.down)
+		b:SetDisabledTexture(SQUARE.disabled)
+		b:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 8 + x * (HEADER_BUTTON + MINI_GAP), 8)
+		b:SetMotionScriptsWhileDisabled(true) -- disabled icons still explain themselves
 		return b
 	end
-	mini.start = control("Start", 0, primary)
-	mini.stop = control("Stop", 1, stop)
-	mini.stop.tip = { "Stop", "End the run and freeze its final figures" }
-	mini.clear = control("Clear", 2, clear)
+	mini.start = control(0, nil, primary) -- art and hover set by showControls()
+	mini.start.glyph = glyph(mini.start, { { -3, 0, 3, 10 }, { 3, 0, 3, 10 } }) -- pause bars
+	mini.stop = control(1, { "Stop", "End the run and freeze its final figures" }, stop)
+	mini.stop.glyph = glyph(mini.stop, { { 0, 0, 9, 9 } })
+	mini.clear = control(2, nil, clear)
+	local reset = mini.clear:CreateTexture(nil, "OVERLAY")
+	reset:SetTexture("Interface\\Buttons\\UI-RefreshButton")
+	reset:SetSize(12, 12)
+	reset:SetPoint("CENTER", mini.clear, "CENTER", 0, 0)
+	reset.color = WHITE
+	mini.clear.glyph = { reset }
 	frame.mini = mini
 end
 
@@ -484,7 +531,7 @@ local function showMini(R)
 	if not R then
 		b.value:SetFontObject("GameFontHighlightLarge")
 		b.value:SetText(Money.Colorize("No session", "unknown"))
-		b.sub:SetText("Press Start to begin recording")
+		b.sub:SetText("Click play below to start recording")
 		b.tip = { "No session yet", Money.Colorize("Click to expand to Normal", "unknown") }
 		return
 	end
@@ -533,10 +580,17 @@ local function showControls(cur)
 	local m = frame.mini
 	frame.start:SetText(p[1])
 	frame.stop:SetEnabled(active)
-	m.start:SetText(p[1])
+	-- Mini's primary: the play arrow for Start and Resume, pause bars while recording.
+	local pausing = state == "recording"
+	local art = pausing and SQUARE or PLAY
+	m.start:SetNormalTexture(art.up)
+	m.start:SetPushedTexture(art.down)
+	for _, t in ipairs(m.start.glyph) do
+		t:SetShown(pausing)
+	end
 	m.start.tip = p
-	m.stop:SetEnabled(active)
-	m.clear:SetEnabled(cur ~= nil)
+	setIconEnabled(m.stop, active)
+	setIconEnabled(m.clear, cur ~= nil)
 	m.clear.tip = { "Clear", "Save session to history and clear the panel", active and "Stops the run first" or nil }
 end
 

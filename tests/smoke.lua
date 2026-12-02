@@ -153,8 +153,40 @@ local function widget(name)
 	function w:GetScale()
 		return self._scale or 1
 	end
-	function w:CreateTexture()
-		return widget()
+	function w:CreateTexture(n, layer)
+		local t = widget(n)
+		t._parent, t._layer = self, layer
+		self._textures = rawget(self, "_textures") or {}
+		self._textures[#self._textures + 1] = t
+		return t
+	end
+	-- Texture state, recorded so layout checks can read the art a button shows.
+	function w:SetNormalTexture(t)
+		self._normalTex = t
+	end
+	function w:SetPushedTexture(t)
+		self._pushedTex = t
+	end
+	function w:SetDisabledTexture(t)
+		self._disabledTex = t
+	end
+	function w:SetHighlightTexture(t, mode)
+		self._highlightTex, self._highlightMode = t, mode
+	end
+	function w:SetTexture(t)
+		self._tex = t
+	end
+	function w:SetColorTexture(...)
+		self._colorTex = { ... }
+	end
+	function w:SetVertexColor(...)
+		self._vertex = { ... }
+	end
+	function w:SetDesaturated(v)
+		self._desaturated = v
+	end
+	function w:SetMotionScriptsWhileDisabled(v)
+		self._motionWhileDisabled = v
 	end
 	function w:SetSize(x, y)
 		self._w, self._h = x, y
@@ -1714,9 +1746,33 @@ do
 	local function click(btn)
 		btn._scripts.OnClick(btn)
 	end
-	-- What the controls offer: primary label, Stop enabled, Clear enabled.
+	-- Independent expectations for the icon art (client textures; the pause bars
+	-- and stop square are drawn on the square button).
+	local SQUARE_UP, SQUARE_OFF = "Interface\\Buttons\\UI-SquareButton-Up", "Interface\\Buttons\\UI-SquareButton-Disabled"
+	local PLAY_UP = "Interface\\Buttons\\UI-SpellbookIcon-NextPage-Up"
+	-- An icon reads as disabled: not enabled, grey overlay art, disabled base.
+	local function looks(btn, on)
+		for _, t in ipairs(btn._textures) do
+			local v = t._vertex or {}
+			local grey = v[1] == 0.5 and v[2] == 0.5 and v[3] == 0.5 and t._desaturated == true
+			if on == grey then
+				return false
+			end
+		end
+		return btn:IsEnabled() == on and btn._disabledTex == SQUARE_OFF
+	end
+	-- What the controls offer: primary action, Stop enabled, Clear enabled.
 	local function offers(label, stopOn, clearOn, msg)
-		check(mini.start:GetText() == label and mini.stop:IsEnabled() == stopOn and mini.clear:IsEnabled() == clearOn
+		local pausing = label == "Pause"
+		local art = mini.start._normalTex == (pausing and SQUARE_UP or PLAY_UP)
+		local bars = 0
+		for _, t in ipairs(mini.start._textures) do
+			if t._shown then
+				bars = bars + 1
+			end
+		end
+		check(art and bars == (pausing and 2 or 0) and hintText(mini.start) == label and mini.start:IsEnabled()
+			and looks(mini.stop, stopOn) and looks(mini.clear, clearOn)
 			and P.start:GetText() == label and P.stop:IsEnabled() == stopOn, msg)
 	end
 	slash("")
@@ -1727,18 +1783,30 @@ do
 		check(visibleView() == "mini" and LazyPharmDB.ui.panel.shown and pp[3] == point[3] and pp[4] == point[4], msg .. ": Mini stays, anchor kept")
 	end
 
-	-- Layout: three buttons in a row below the body, inside the frame, labels fit.
+	-- Layout: three icons in a row below the body, inside the frame, sized and
+	-- highlighted like the header's + and gear, with no text.
 	local buttons = { mini.start, mini.stop, mini.clear }
 	local bodyBottom = b._point[5] - b._h
 	for i, btn in ipairs(buttons) do
 		local x, y = btn._point[4], btn._point[5]
 		check(btn._point[1] == "BOTTOMLEFT" and x >= 8 and x + btn._w <= P._w - 8 and y >= 8, "Mini control inside the frame: " .. i)
-		check(-(P._h - y - btn._h) <= bodyBottom and btn._h >= 18, "Mini control below the click-to-expand body: " .. i)
+		check(-(P._h - y - btn._h) <= bodyBottom, "Mini control below the click-to-expand body: " .. i)
 		check(i == 1 or buttons[i - 1]._point[4] + buttons[i - 1]._w < x, "Mini controls do not overlap: " .. i)
 		check(btn._parent == mini and btn._scripts.OnEnter, "Mini control hovers and hides with Mini: " .. i)
+		check(rawget(btn, "_template") == nil and btn._text == "" and btn._w == 20 and btn._h == 20 and btn._w == P.expand._w and btn._h == P.settings._h,
+			"Mini control is an untemplated 20 x 20 icon with no label: " .. i)
+		check(btn._highlightTex == P.expand._highlightTex and btn._highlightTex == "Interface\\Buttons\\ButtonHilight-Square" and btn._highlightMode == "ADD",
+			"Mini control highlights like +: " .. i)
+		check(btn._motionWhileDisabled == true, "disabled Mini control still hovers: " .. i)
 	end
-	for _, label in ipairs({ "Start", "Pause", "Resume", "Stop", "Clear" }) do
-		check(measure(label, "GameFontNormal") <= mini.start._w - 12, "Mini control label fits: " .. label)
+	local square = mini.stop._textures[1]
+	check(mini.stop._normalTex == SQUARE_UP and #mini.stop._textures == 1 and square._colorTex and square._w == square._h,
+		"Stop is a square on the square button")
+	local reset = mini.clear._textures[1]
+	check(mini.clear._normalTex == SQUARE_UP and #mini.clear._textures == 1 and reset._tex == "Interface\\Buttons\\UI-RefreshButton"
+		and rawget(reset, "_colorTex") == nil, "Clear shows the client's refresh arrows, distinct from the Stop square")
+	for _, t in ipairs(mini.start._textures) do
+		check(t._colorTex and t._w < t._h, "pause bars are tall bars")
 	end
 	check(bodyBottom <= -P.handle._h, "body stays below the drag header")
 
@@ -1769,6 +1837,7 @@ do
 	stillMini("Clear")
 	check(P.state:GetText() == "Idle" and b.value:GetText():find("No session") and not b.value:GetText():find("/h", 1, true), "cleared Mini is idle, no invented earnings")
 	offers("Start", false, false, "idle offers Start only")
+	check(hintText(mini.stop) == "Stop" and hintText(mini.clear) == "Clear", "disabled Stop and Clear still explain themselves")
 	-- Disabled or repeated actions change nothing.
 	local events0 = #cur.events
 	click(mini.clear)
