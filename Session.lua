@@ -23,7 +23,15 @@ Session.SCHEMA = 2
 -- metadata on a crafting receipt, never a second source for the same quantity.
 -- Farm sources: newly obtained in the world during the run.
 Session.FARM = { loot = true, skinning = true, mining = true, herbalism = true, fishing = true }
-Session.TRANSFER = { mail = true, bank = true, trade = true }
+-- Economically neutral flows: true transfers (mail, bank, trade) and auction
+-- house escrow. An item posted to the AH ("ah-post") is still an owned asset
+-- until its sale is collected (see SettleSale); an expired or cancelled listing
+-- coming back ("ah-return") restores it. Stock bought or listed outside the
+-- recorded time ("ah-owned" deliveries, "ah-prior" sale cash) is owned stock
+-- changing form, never session income or an invented acquisition cost.
+-- Mailbox cash no observed take explains ("mail-unresolved") is left out and
+-- reported, never guessed to be a sale or a personal transfer.
+Session.TRANSFER = { mail = true, bank = true, trade = true, ["ah-post"] = true, ["ah-return"] = true, ["ah-owned"] = true, ["ah-prior"] = true, ["mail-unresolved"] = true }
 Session.UNKNOWN_AREA = "Unknown area"
 
 local MAX_LOCATIONS = 500
@@ -179,7 +187,7 @@ end
 --               Valuation.Best; route is nil if item data was still loading);
 --               nil when nothing was captured (opening stock), in which case
 --               the report uses the current (or frozen Stop) quote
---   draw = { lot = index or nil, n, why, tr, t }
+--   draw = { lot = index or nil, n, why, tr, t, val }
 -- `t` is the active-time offset of the acquisition or outflow (see Recent);
 -- facts recorded before recent pace tracking have none.
 -- Outflows draw first-in first-out, in event order, from the copies gained
@@ -188,7 +196,10 @@ end
 -- more is used than was gained. A draw with no lot (more went out than the
 -- lots hold) is valued like opening stock.
 local HELD = { opening = true, paused = true }
-local function draw(it, qty, why, tr, t)
+-- `val`: values captured when the outflow was observed, kept on draws from a
+-- lot without pickup values (opening or paused stock) so they are never
+-- repriced later.
+local function draw(it, qty, why, tr, t, val)
 	for pass = 1, 2 do
 		for i, lot in ipairs(it.lots) do
 			if qty <= 0 then
@@ -197,13 +208,24 @@ local function draw(it, qty, why, tr, t)
 			if lot.left > 0 and (HELD[lot.src] and 2 or 1) == pass then
 				local n = math.min(lot.left, qty)
 				lot.left, qty = lot.left - n, qty - n
-				it.draws[#it.draws + 1] = { lot = i, n = n, why = why, tr = tr, t = t }
+				it.draws[#it.draws + 1] = { lot = i, n = n, why = why, tr = tr, t = t, val = (not lot.val) and val or nil }
 			end
 		end
 	end
 	if qty > 0 then
-		it.draws[#it.draws + 1] = { n = qty, why = why, tr = tr, t = t }
+		it.draws[#it.draws + 1] = { n = qty, why = why, tr = tr, t = t, val = val }
 	end
+end
+
+-- Quantity currently listed on the AH: posted and neither returned nor sold.
+local function listed(it)
+	local n = 0
+	for _, d in ipairs(it.draws or {}) do
+		if d.why == "ah-post" then
+			n = n + d.n
+		end
+	end
+	return n
 end
 
 -- Returns the most recent draws for `why` to their lots.
@@ -222,6 +244,19 @@ local function undraw(it, qty, why)
 			if d.n == 0 then
 				table.remove(it.draws, i)
 			end
+		end
+	end
+end
+
+-- Returned copies close the oldest open listings of the item.
+local function closeListings(self, id, qty)
+	for _, l in ipairs(self.ahListings or {}) do
+		if qty <= 0 then
+			break
+		end
+		if l.id == id and l.left > 0 then
+			local n = math.min(l.left, qty)
+			l.left, qty = l.left - n, qty - n
 		end
 	end
 end
@@ -424,13 +459,30 @@ function Session:In(id, qty, source, meta)
 	local it = self:Item(id)
 	bounds(it)
 	it.inBy[source] = (it.inBy[source] or 0) + qty
-	if Session.FARM[source] then
-		it.fMax = it.fMax + qty
-	else
-		it.nMax = it.nMax + qty
-	end
 	lots(it)
-	it.lots[#it.lots + 1] = { src = source, q = qty, left = qty, val = meta.val, tr = meta.transform, t = self.recent and self:Offset(meta.at) or nil }
+	local fresh = qty
+	if source == "ah-return" then
+		-- A returned listing restores the posted copies to their own lots (with
+		-- their pickup values); only copies listed before recording are new stock.
+		local back = math.min(qty, listed(it))
+		closeListings(self, id, back)
+		if back > 0 then
+			undraw(it, back, "ah-post")
+			it.fMax, it.nMax = it.fMax + back, it.nMax + back
+			fresh = qty - back
+		end
+	end
+	if Session.FARM[source] then
+		it.fMax = it.fMax + fresh
+	else
+		it.nMax = it.nMax + fresh
+	end
+	if fresh > 0 then
+		it.lots[#it.lots + 1] = { src = source, q = fresh, left = fresh, val = meta.val, tr = meta.transform, t = self.recent and self:Offset(meta.at) or nil }
+	end
+	if fresh < qty then
+		self:ClampBounds(id)
+	end
 	if meta.profession then
 		it.prof[meta.profession] = (it.prof[meta.profession] or 0) + qty
 	end
@@ -559,10 +611,131 @@ function Session:Out(id, qty, reason, meta)
 	end
 	it.outBy[reason] = (it.outBy[reason] or 0) + qty
 	lots(it)
-	draw(it, qty, reason, meta.transform, self.recent and self:Offset(meta.at) or nil)
+	draw(it, qty, reason, meta.transform, self.recent and self:Offset(meta.at) or nil, meta.val)
 	self:ClampBounds(id)
 	self:Log("out", meta.at, { id = id, q = -qty, why = reason, link = meta.link, tr = meta.transform, found = found, ev = meta.ev, conf = meta.conf })
 	return true
+end
+
+function Session:Listed(id)
+	local it = self.items[id]
+	return it and listed(it) or 0
+end
+
+-- A collected AH sale: up to `qty` listed copies (oldest first) stop being an
+-- owned asset now. Quantities are unchanged (the copies left at posting); the
+-- draws become valued "ah-sold" outflows dated to the collection. Returns the
+-- number settled.
+function Session:SettleSale(id, qty, now)
+	local it = self.items[id]
+	if self.state ~= "recording" or not it or not qty or qty <= 0 then
+		return 0
+	end
+	local t = self.recent and self:Offset(now) or nil
+	local left = qty
+	local i = 1
+	while i <= #it.draws and left > 0 do
+		local d = it.draws[i]
+		if d.why == "ah-post" then
+			local n = math.min(d.n, left)
+			if n < d.n then
+				table.insert(it.draws, i, { lot = d.lot, n = n, why = "ah-sold", tr = d.tr, t = t, val = d.val })
+				d.n = d.n - n
+				i = i + 1
+			else
+				d.why, d.t = "ah-sold", t
+			end
+			left = left - n
+		end
+		i = i + 1
+	end
+	local n = qty - left
+	if n > 0 then
+		it.ahSold = (it.ahSold or 0) + n
+		self:Log("settle", now, { id = id, q = n, why = "ah-sold" })
+	end
+	return n
+end
+
+-- AH debits observed while recording that may still be delivered by mail:
+-- { m = copper paid, id = itemID or nil, q = quantity or nil, at }.
+function Session:AuctionDebit(amount, info, now)
+	self.ahBuys = self.ahBuys or {}
+	info = info or {}
+	self.ahBuys[#self.ahBuys + 1] = { m = amount, id = info.itemID, q = info.qty, at = now }
+end
+
+-- Mail older than a transaction cannot be its result. The send time is an
+-- estimate (see the adapter's readTake), so only a mail dated at or after the
+-- transaction supports a match; anything earlier, however close, stays
+-- unresolved rather than risk pairing an older mail.
+local function sentAfter(sentAt, at)
+	return sentAt ~= nil and at ~= nil and sentAt >= at
+end
+
+-- Removes and returns the pending debit a delivery or refund proves, or nil.
+-- The paid amount must match exactly (when given), item and quantity must
+-- agree when both sides know them, and something beyond the amount must tie
+-- them: the same item, or a mail sent after the debit. An equal amount alone
+-- is no identity: an older mail stays unmatched (owned stock) instead.
+function Session:MatchAuctionBuy(id, qty, paid, sentAt)
+	local list = self.ahBuys
+	if not list then
+		return nil
+	end
+	local function fits(b)
+		if paid and b.m ~= paid then
+			return false
+		end
+		if (b.id and id and b.id ~= id) or (b.q and qty and b.q ~= qty) then
+			return false
+		end
+		if sentAt ~= nil and b.at and not sentAfter(sentAt, b.at) then
+			return false
+		end
+		return (b.id ~= nil and b.id == id) or (paid ~= nil and sentAfter(sentAt, b.at))
+	end
+	for i, b in ipairs(list) do
+		if fits(b) then
+			table.remove(list, i)
+			return b
+		end
+	end
+	return nil
+end
+
+-- Listings posted while recording, as the post call described them:
+-- { id, q, left, unit (commodity price each) or buyout (item auction), at }.
+function Session:AuctionPosted(info, now)
+	if self.state ~= "recording" or not info or not info.itemID or not info.qty or info.qty <= 0 then
+		return
+	end
+	self.ahListings = self.ahListings or {}
+	self.ahListings[#self.ahListings + 1] = { id = info.itemID, q = info.qty, left = info.qty, unit = info.unit, buyout = info.buyout, at = now }
+end
+
+-- The listing a sale invoice (count, gross, mail sent time) settles, consumed
+-- by `count`; nil when nothing supports it. Evidence beyond the item name is
+-- required: a price that fits the listing (commodity unit price x count, or no
+-- more than the item auction's buyout), or a mail sent after the listing. A
+-- known price that does not fit rules the listing out.
+function Session:MatchListing(id, count, gross, sentAt)
+	for _, l in ipairs(self.ahListings or {}) do
+		if l.id == id and l.left >= count and not (sentAt ~= nil and not sentAfter(sentAt, l.at)) then
+			local priced = l.unit ~= nil or l.buyout ~= nil
+			local fits
+			if l.unit then
+				fits = gross == l.unit * count
+			elseif l.buyout then
+				fits = gross ~= nil and gross <= l.buyout * count / l.q
+			end
+			if (priced and fits) or (not priced and sentAfter(sentAt, l.at)) then
+				l.left = l.left - count
+				return l
+			end
+		end
+	end
+	return nil
 end
 
 -- An observed transformation (disenchant). Input and outputs are attached as

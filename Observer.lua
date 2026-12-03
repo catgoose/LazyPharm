@@ -27,6 +27,8 @@ Observer.SETTLE = 3 -- seconds an unexplained count change must persist
 Observer.CLAIM_TTL = 6
 Observer.MONEY_WINDOW = 3
 Observer.DAMAGE_WINDOW = 15
+Observer.AUCTION_WINDOW = 10 -- seconds from a post/bid/buy call to its wallet change
+Observer.MAIL_TAKE_TTL = 30 -- seconds a mailbox take waits for its delivery
 local SEEN_MAX = 256
 
 function Observer.New()
@@ -38,8 +40,10 @@ end
 
 -- valuer(itemID, link) -> acquisition-time values (see Session valuation lots), set by
 -- the event adapter; nil in tests that do not price receipts.
-function Observer:Value(itemID, link)
-	return self.valuer and self.valuer(itemID, link) or nil
+-- held: the value of stock leaving (opening or paused copies), for which
+-- disenchanting is never assumed.
+function Observer:Value(itemID, link, held)
+	return self.valuer and self.valuer(itemID, link, held) or nil
 end
 
 -- Clears every transient correlation (pause, stop, new run, reload). Receipt
@@ -52,6 +56,7 @@ function Observer:Reset()
 	self.stable = {}
 	self.coins = {}
 	self.looseMoney = {}
+	self.mailTakes = {}
 	self.lastHit = nil
 end
 
@@ -195,7 +200,8 @@ local function fromLoot(self, itemID, qty, now)
 end
 
 -- kind: "loot" (you receive loot), "pushed" (you receive item), "created".
--- ctx: transfer context { merchant, mail, bank, trade }. Returns source, meta.
+-- ctx: transfer context { merchant, mail, bank, trade }. Returns source, meta
+-- and, for a mailbox delivery, its parts (see MailItemParts).
 function Observer:Classify(itemID, qty, kind, now, ctx)
 	ctx = ctx or {}
 	local craft = self:Context("craft", now)
@@ -209,8 +215,11 @@ function Observer:Classify(itemID, qty, kind, now, ctx)
 	if kind == "pushed" then
 		if ctx.merchant then
 			return "purchase"
-		elseif ctx.mail then
-			return "mail"
+		elseif ctx.mail or self:AwaitingMail(itemID, now) then
+			local parts = self:MailItemParts(itemID, qty, now)
+			return parts[1].src, nil, parts
+		elseif ctx.auction then
+			return self:AuctionDeliverySource(itemID, qty)
 		elseif ctx.trade then
 			return "trade"
 		elseif ctx.bank then
@@ -222,23 +231,11 @@ function Observer:Classify(itemID, qty, kind, now, ctx)
 	return "unknown"
 end
 
--- Books a receipt line once per identity. Returns the source, or nil for a
--- duplicate or a receipt outside recording.
-function Observer:Receipt(session, r, now, ctx)
-	if not self:FirstSeen(r.identity) then
-		return nil, "duplicate"
-	end
-	if not session or not session:Recording() then
-		return nil, "not-recording"
-	end
-	local source, shared = self:Classify(r.itemID, r.qty, r.kind, now, ctx)
-	local meta = { link = r.link, at = now, ref = r.identity, ev = "receipt", conf = source == "unknown" and "unknown" or "linked", val = self:Value(r.itemID, r.link) }
-	for k, v in pairs(shared or {}) do
-		meta[k] = v
-	end
-	-- A bag gain already booked as unexplained is this receipt arriving late.
-	local left = r.qty
-	local it = session.items[r.itemID]
+-- Books `qty` of a receipt under `source`. A bag gain already booked as
+-- unexplained is this receipt arriving late: it takes that gain's quantity.
+local function bookReceipt(session, id, qty, source, meta)
+	local left = qty
+	local it = session.items[id]
 	local pool = it and it.unexplainedIn
 	if pool then
 		for _, src in ipairs(ns.SortedKeys(pool)) do
@@ -246,7 +243,7 @@ function Observer:Receipt(session, r, now, ctx)
 				break
 			end
 			local take = math.min(left, pool[src])
-			if take > 0 and session:Reclassify(r.itemID, take, src, source, meta) then
+			if take > 0 and session:Reclassify(id, take, src, source, meta) then
 				pool[src] = pool[src] - take
 				if pool[src] <= 0 then
 					pool[src] = nil
@@ -259,7 +256,57 @@ function Observer:Receipt(session, r, now, ctx)
 		end
 	end
 	if left > 0 then
-		session:In(r.itemID, left, source, meta)
+		session:In(id, left, source, meta)
+	end
+end
+
+-- Mailbox deliveries the bags showed before their receipt line: booked from
+-- the mails' evidence, so a late "You receive item" line for them is no new
+-- item. Returns the quantity of `qty` they already account for.
+local function bookedFromMail(it, qty, now)
+	local list = it and it.mailIn
+	if not list then
+		return 0
+	end
+	local n, live = 0, {}
+	for _, e in ipairs(list) do
+		if now - e.at <= Observer.MAIL_TAKE_TTL then
+			local k = math.min(e.q, qty - n)
+			e.q, n = e.q - k, n + k
+			if e.q > 0 then
+				live[#live + 1] = e
+			end
+		end
+	end
+	it.mailIn = #live > 0 and live or nil
+	return n
+end
+
+-- Books a receipt line once per identity. Returns the source, or nil for a
+-- duplicate or a receipt outside recording. A mailbox delivery may be split
+-- across several mails' sources.
+function Observer:Receipt(session, r, now, ctx)
+	if not self:FirstSeen(r.identity) then
+		return nil, "duplicate"
+	end
+	if not session or not session:Recording() then
+		return nil, "not-recording"
+	end
+	self.session = session
+	local qty = r.qty
+	if r.kind == "pushed" then
+		qty = qty - bookedFromMail(session.items[r.itemID], qty, now)
+		if qty <= 0 then
+			return "mail", "booked"
+		end
+	end
+	local source, shared, parts = self:Classify(r.itemID, qty, r.kind, now, ctx)
+	local meta = { link = r.link, at = now, ref = r.identity, ev = "receipt", conf = source == "unknown" and "unknown" or "linked", val = self:Value(r.itemID, r.link) }
+	for k, v in pairs(shared or {}) do
+		meta[k] = v
+	end
+	for _, p in ipairs(parts or { { src = source, q = qty } }) do
+		bookReceipt(session, r.itemID, p.q, p.src, meta)
 	end
 	return source
 end
@@ -305,17 +352,21 @@ function Observer:SpellSucceeded(spellID, name)
 	return false
 end
 
-local function residualSource(self, now, ctx)
+local function residualSource(self, now, ctx, id, qty)
 	if ctx.merchant then
 		return "purchase"
-	elseif ctx.mail then
-		return "mail"
+	elseif ctx.mail or (not (ctx.auction or ctx.bank or ctx.trade) and self:AwaitingMail(id, now)) then
+		-- An item taken from the mailbox may arrive after the mailbox closed.
+		local parts = self:MailItemParts(id, qty, now)
+		return parts[1].src, nil, parts
+	elseif ctx.auction then
+		return self:AuctionDeliverySource(id, qty)
 	elseif ctx.bank then
 		return "bank"
 	elseif ctx.trade then
 		return "trade"
 	end
-	local craft = self:Context("craft", now)
+	local craft = ctx.craft or self:Context("craft", now)
 	if craft then
 		return "crafting", { profession = craft.meta and craft.meta.profession }
 	end
@@ -327,13 +378,16 @@ end
 -- when its change was observed; a window opened later cannot relabel it. If
 -- the residual grew under a different window, it carries both and is
 -- ambiguous.
-local CONTEXT_KEYS = { "merchant", "mail", "bank", "trade", "destroyedAt" }
-local TRANSFER_KEYS = { "merchant", "mail", "bank", "trade" }
-local function witness(prev, ctx)
+-- A craft cast seen with the change is witnessed the same way, so an input
+-- that settles after the craft window still counts as craft input.
+local CONTEXT_KEYS = { "merchant", "mail", "auction", "bank", "trade", "destroyedAt" }
+local TRANSFER_KEYS = { "merchant", "mail", "auction", "bank", "trade" }
+local function witness(self, prev, ctx, now)
 	local w = {}
 	for _, k in ipairs(CONTEXT_KEYS) do
 		w[k] = (prev and prev[k]) or ctx[k] or nil
 	end
+	w.craft = (prev and prev.craft) or self:Context("craft", now)
 	return w
 end
 
@@ -352,13 +406,15 @@ local function residualReason(self, now, ctx)
 		return "vendor-sale"
 	elseif ctx.mail then
 		return "mail"
+	elseif ctx.auction then
+		return "ah-post" -- listed, still owned until the sale is collected
 	elseif ctx.bank then
 		return "bank"
 	elseif ctx.trade then
 		return "trade"
 	elseif ctx.destroyedAt and now - ctx.destroyedAt <= Observer.SETTLE + 2 then
 		return "destroyed"
-	elseif self:Context("craft", now) then
+	elseif ctx.craft or self:Context("craft", now) then
 		return "craft-input"
 	end
 	return "unclassified"
@@ -373,6 +429,7 @@ function Observer:Reconcile(session, observed, now, ctx)
 		self.stable = {}
 		return booked
 	end
+	self.session = session
 	local ids = {}
 	for id in pairs(observed) do
 		ids[id] = true
@@ -401,7 +458,7 @@ function Observer:Reconcile(session, observed, now, ctx)
 						take = math.min(take, drop)
 						c.base = c.base - take
 					end
-					local meta = { at = now, ev = "claim", conf = "linked" }
+					local meta = { at = now, ev = "claim", conf = "linked", val = self:Value(id, nil, true) }
 					for k, v in pairs(c.meta or {}) do
 						meta[k] = v
 					end
@@ -443,23 +500,31 @@ function Observer:Reconcile(session, observed, now, ctx)
 					end
 					local mixed = ambiguous(wctx)
 					if r > 0 then
-						local src, shared
+						local src, shared, parts
 						if mixed then
 							src = "unknown"
 						else
-							src, shared = residualSource(self, now, wctx)
+							src, shared, parts = residualSource(self, now, wctx, id, r)
 						end
 						local meta = { at = now, ev = "bags", conf = mixed and "ambiguous" or (src == "unknown" and "unknown" or "context"), val = self:Value(id) }
 						for k, v in pairs(shared or {}) do
 							meta[k] = v
 						end
-						session:In(id, r, src, meta)
-						it.unexplainedIn = it.unexplainedIn or {}
-						it.unexplainedIn[src] = (it.unexplainedIn[src] or 0) + r
-						booked[#booked + 1] = { itemID = id, qty = r, kind = "in", tag = src }
+						for _, p in ipairs(parts or { { src = src, q = r } }) do
+							session:In(id, p.q, p.src, meta)
+							if p.take then
+								-- Explained by a mail taken: a late receipt line is this delivery.
+								it.mailIn = it.mailIn or {}
+								it.mailIn[#it.mailIn + 1] = { q = p.q, at = now }
+							else
+								it.unexplainedIn = it.unexplainedIn or {}
+								it.unexplainedIn[p.src] = (it.unexplainedIn[p.src] or 0) + p.q
+							end
+							booked[#booked + 1] = { itemID = id, qty = p.q, kind = "in", tag = p.src }
+						end
 					elseif r < 0 then
 						local reason = mixed and "unclassified" or residualReason(self, now, wctx)
-						session:Out(id, -r, reason, { at = now, ev = "bags", conf = mixed and "ambiguous" or (reason == "unclassified" and "unknown" or "context") })
+						session:Out(id, -r, reason, { at = now, ev = "bags", conf = mixed and "ambiguous" or (reason == "unclassified" and "unknown" or "context"), val = self:Value(id, nil, true) })
 						if reason == "unclassified" then
 							it.unexplainedOut = (it.unexplainedOut or 0) - r
 						end
@@ -468,7 +533,7 @@ function Observer:Reconcile(session, observed, now, ctx)
 					self.stable[id] = nil
 				end
 			else
-				self.stable[id] = { r = r, since = now, ctx = witness(st and st.ctx, ctx) }
+				self.stable[id] = { r = r, since = now, ctx = witness(self, st and st.ctx, ctx, now) }
 			end
 		end
 	end
@@ -503,7 +568,158 @@ function Observer:Coins(session, amount, now)
 	return "pending"
 end
 
--- ctx: { lootOpen, merchant, repairAt, mail, trade, taxiAt, trainer, questAt }
+------------------------------------------------------------------------------
+-- Mailbox and auction house
+------------------------------------------------------------------------------
+
+-- A mailbox take the player just asked for (TakeInboxItem/Money,
+-- AutoLootMailItem), read from the row at that moment. Nothing is booked
+-- here: only an observed wallet or bag change consumes it, and an unanswered
+-- take expires. take = { kind = "buyer" | "seller" | "return" | "refund" |
+-- "cod" | "mail" | "invoice", money, cod, items = {[itemID] = n}, name,
+-- count, paid (buyer total), gross (seller total), sentAt (estimated) }.
+function Observer:MailTake(take, now)
+	local live = {}
+	for _, t in ipairs(self.mailTakes) do
+		if now - t.at <= Observer.MAIL_TAKE_TTL then
+			live[#live + 1] = t
+		end
+	end
+	take.at = now
+	take.items = take.items or {}
+	live[#live + 1] = take
+	self.mailTakes = live
+end
+
+local function liveTake(self, now, fits)
+	for _, t in ipairs(self.mailTakes) do
+		if now - t.at <= Observer.MAIL_TAKE_TTL and fits(t) then
+			return t
+		end
+	end
+end
+
+-- Whether a recent take still waits for this item.
+function Observer:AwaitingMail(itemID, now)
+	return liveTake(self, now, function(t)
+		return (t.items[itemID] or 0) > 0
+	end) ~= nil
+end
+
+-- The recent takes whose money (delta > 0) or COD charge (delta < 0) add up to
+-- one wallet change: several collections can arrive as one update. Mails are
+-- collected in order, so the shortest run of consecutive takes (earliest
+-- first) that adds up is tried first, at any batch size. Only when no run
+-- fits are the first MAX_COMBINE takes searched for a subset (fewest takes,
+-- then oldest). Returns { {take, amount} } or nil.
+local MAX_COMBINE = 12
+function Observer:MatchTakes(delta, now)
+	local cands = {}
+	for _, t in ipairs(self.mailTakes) do
+		local amt = delta > 0 and t.money or (delta < 0 and t.cod) or nil
+		if amt and amt > 0 and now - t.at <= Observer.MAIL_TAKE_TTL then
+			cands[#cands + 1] = { take = t, amount = amt }
+		end
+	end
+	local want = math.abs(delta)
+	local from, to
+	for i = 1, #cands do
+		local total = 0
+		for j = i, #cands do
+			total = total + cands[j].amount
+			if total == want then
+				if not from or j - i < to - from then
+					from, to = i, j
+				end
+				break
+			elseif total > want then
+				break
+			end
+		end
+	end
+	if from then
+		local run = {}
+		for i = from, to do
+			run[#run + 1] = cands[i]
+		end
+		return run
+	end
+	local n = math.min(#cands, MAX_COMBINE)
+	local best, bestCount
+	for mask = 1, 2 ^ n - 1 do
+		local total, count, m, pick = 0, 0, mask, {}
+		for i = 1, n do
+			if m % 2 == 1 then
+				total, count = total + cands[i].amount, count + 1
+				pick[#pick + 1] = cands[i]
+			end
+			m = math.floor(m / 2)
+		end
+		if total == want and (not bestCount or count < bestCount) then
+			best, bestCount = pick, count
+		end
+	end
+	return best
+end
+
+local MAIL_ITEM_SOURCE = { ["return"] = "ah-return", cod = "cod" }
+
+-- Sources of `qty` of an item arriving from the mailbox, split across the
+-- recent takes that hold it (oldest first): { {src, q, take = true} }, plus
+-- { src = "mail", q } for any quantity no take explains. An AH buyer invoice
+-- is an in-session purchase only if it matches an AH debit recorded while
+-- recording (see Session:MatchAuctionBuy); otherwise it is owned stock.
+function Observer:MailItemParts(itemID, qty, now)
+	local parts, bySrc, left = {}, {}, qty or 1
+	local function add(src, n, take)
+		local key = src .. (take and "+" or "")
+		if bySrc[key] then
+			bySrc[key].q = bySrc[key].q + n
+		else
+			bySrc[key] = { src = src, q = n, take = take }
+			parts[#parts + 1] = bySrc[key]
+		end
+	end
+	for _, t in ipairs(self.mailTakes) do
+		if left <= 0 then
+			break
+		end
+		local have = t.items[itemID] or 0
+		if have > 0 and now - t.at <= Observer.MAIL_TAKE_TTL then
+			local n = math.min(have, left)
+			t.items[itemID], left = have - n, left - n
+			local src = MAIL_ITEM_SOURCE[t.kind] or "mail"
+			if t.kind == "buyer" then
+				if t.pair == nil then
+					t.pair = (self.session and self.session:MatchAuctionBuy(itemID, t.count, t.paid, t.sentAt)) or false
+				end
+				src = t.pair and "ah-purchase" or "ah-owned"
+			end
+			add(src, n, true)
+		end
+	end
+	if left > 0 then
+		add("mail", left, false)
+	end
+	return parts
+end
+
+-- An item arriving in the bags at the AH (a client that delivers purchases
+-- directly): an in-session purchase only when an AH debit names this item.
+-- A debit without an item stays unmatched; timing alone is no identity.
+function Observer:AuctionDeliverySource(itemID, qty)
+	local s = self.session
+	if s and s:MatchAuctionBuy(itemID, qty, nil) then
+		return "ah-purchase"
+	end
+	return "ah-owned"
+end
+
+-- ctx: { lootOpen, merchant, repairAt, mail, auction, postAt, buyAt, buy,
+--        trade, taxiAt, trainer, questAt, closedAt = {[window] = time} }
+-- A window closed within MONEY_WINDOW still explains a late wallet change
+-- when no window is open. Returns the category and, for mailbox takes and AH
+-- debits, the evidence (see BookMoney).
 function Observer:ClassifyMoney(delta, now, ctx)
 	ctx = ctx or {}
 	if delta > 0 then
@@ -517,20 +733,60 @@ function Observer:ClassifyMoney(delta, now, ctx)
 	local function within(at)
 		return at and now - at <= Observer.MONEY_WINDOW
 	end
+	local open = {}
+	local any = false
+	for _, k in ipairs({ "merchant", "mail", "auction", "trade", "trainer" }) do
+		open[k] = ctx[k] and true or nil
+		any = any or open[k] ~= nil
+	end
+	if not any and ctx.closedAt then
+		for k, at in pairs(ctx.closedAt) do
+			open[k] = within(at) or nil
+		end
+	end
 	if ctx.lootOpen and delta > 0 then
 		return "loot"
-	elseif ctx.merchant then
+	elseif open.merchant then
 		if delta > 0 then
 			return "vendor-sale"
 		end
 		return within(ctx.repairAt) and "repair" or "purchase"
-	elseif ctx.mail then
-		return "mail"
-	elseif ctx.trade then
+	end
+	-- Mailbox collections, also when the wallet updates after the mailbox closed.
+	if open.mail or not any then
+		local takes = self:MatchTakes(delta, now)
+		if takes then
+			for _, p in ipairs(takes) do
+				if delta > 0 then
+					p.take.money = nil
+				else
+					p.take.cod = nil
+				end
+			end
+			return "mailbox", takes
+		elseif open.mail then
+			-- Mailbox cash no observed take explains: kept apart and reported,
+			-- neither a sale nor a personal transfer.
+			return "mail-unresolved"
+		end
+	end
+	if open.auction then
+		if delta > 0 then
+			return "auction"
+		end
+		local aw = function(at)
+			return at and now - at <= Observer.AUCTION_WINDOW
+		end
+		if aw(ctx.postAt) and not (aw(ctx.buyAt) and ctx.buyAt > ctx.postAt) then
+			return "ah-deposit"
+		end
+		local buy = aw(ctx.buyAt) and (ctx.buy or {}) or nil
+		return buy and "ah-purchase" or "auction", { debit = buy or {} }
+	elseif open.trade then
 		return "trade"
 	elseif delta < 0 and within(ctx.taxiAt) then
 		return "travel"
-	elseif delta < 0 and ctx.trainer then
+	elseif delta < 0 and open.trainer then
 		return "training"
 	elseif delta > 0 and within(ctx.questAt) then
 		return "quest"
@@ -542,6 +798,64 @@ function Observer:ClassifyMoney(delta, now, ctx)
 		end
 	end
 	return "unclassified"
+end
+
+-- Books the cash of one mailbox take. A collected AH sale settles the listed
+-- copies it sold when a listing recorded this session supports it (see
+-- Session:MatchListing); proceeds for an unsupported or unidentified sale,
+-- like a refund of a bid not recorded this session, are owned stock turned
+-- into cash ("ah-prior"), never new earnings. Returns the category.
+local function bookTake(self, session, t, amount, now)
+	if t.kind == "seller" then
+		local count = t.count or 0
+		local id = t.name and self.resolveName and self.resolveName(t.name, session)
+		local listing = id and count > 0 and session:MatchListing(id, count, t.gross, t.sentAt)
+		local n = listing and session:SettleSale(id, math.min(count, session:Listed(id)), now) or 0
+		if n >= count and n > 0 then
+			session:Money(amount, "ah-sale", now)
+			return "ah-sale"
+		elseif n > 0 then
+			-- Fewer copies still listed than the invoice sold: the rest left
+			-- the bags before recording.
+			local part = math.floor(amount * n / count + 0.5)
+			session:Money(part, "ah-sale", now)
+			session:Money(amount - part, "ah-prior", now)
+			return "ah-sale"
+		end
+		session:Money(amount, "ah-prior", now)
+		return "ah-prior"
+	elseif t.kind == "refund" then
+		local cat = session:MatchAuctionBuy(nil, nil, amount, t.sentAt) and "ah-refund" or "ah-prior"
+		session:Money(amount, cat, now)
+		return cat
+	elseif t.kind == "cod" and amount < 0 then
+		session:Money(amount, "cod", now)
+		return "cod"
+	end
+	session:Money(amount, "mail", now)
+	return "mail"
+end
+
+-- Classifies and books one observed wallet change; one change may collect
+-- several mails at once. An AH debit may later be matched by its delivery.
+-- Returns the category booked last.
+function Observer:BookMoney(session, delta, now, ctx)
+	if not session or not session:Recording() or delta == 0 then
+		return nil
+	end
+	self.session = session
+	local cat, ev = self:ClassifyMoney(delta, now, ctx)
+	if cat == "mailbox" then
+		local last
+		for _, p in ipairs(ev) do
+			last = bookTake(self, session, p.take, delta > 0 and p.amount or -p.amount, now)
+		end
+		return last
+	elseif (cat == "ah-purchase" or cat == "auction") and delta < 0 then
+		session:AuctionDebit(-delta, ev and ev.debit, now)
+	end
+	session:Money(delta, cat, now)
+	return cat
 end
 
 ------------------------------------------------------------------------------

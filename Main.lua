@@ -114,12 +114,28 @@ function Main.CanDisenchant()
 	return known == true
 end
 
--- Values captured at the moment of each acquisition (see Report.PickupValue).
--- Disenchanting is considered when the character knows it at pickup time.
-function Main.AcquisitionValue(id, link)
-	return Report.PickupValue(id, Main.ItemInfo(id, link), Prices.Quote(id, link), Main.Env(), Main.CanDisenchant())
+-- Values captured at the moment of each acquisition (see Report.PickupValue),
+-- or as held stock leaves (`held`). Disenchanting is considered for a pickup
+-- when the character knows it at that time, never for held stock.
+function Main.AcquisitionValue(id, link, held)
+	return Report.PickupValue(id, Main.ItemInfo(id, link), Prices.Quote(id, link), Main.Env(), not held and Main.CanDisenchant())
 end
 obs.valuer = Main.AcquisitionValue
+
+-- AH invoices name the item; the run's own items (listed ones first) say which.
+function obs.resolveName(name, s)
+	local found
+	for id, it in pairs(s.items) do
+		local info = Main.ItemInfo(id, it.link)
+		if info and info.name == name then
+			if s:Listed(id) > 0 then
+				return id
+			end
+			found = found or id
+		end
+	end
+	return found
+end
 
 local function container()
 	return C_Container or _G
@@ -560,7 +576,7 @@ function handlers.PLAYER_MONEY()
 		return
 	end
 	ctx.lootOpen = obs:LootOpen()
-	s:Money(d, obs:ClassifyMoney(d, now(), ctx), now())
+	obs:BookMoney(s, d, now(), ctx)
 	changed()
 end
 
@@ -741,6 +757,8 @@ local function flag(key, value)
 		end
 		ctx[key] = value
 		if not value then
+			ctx.closedAt = ctx.closedAt or {}
+			ctx.closedAt[key] = now()
 			reconcile()
 		end
 	end
@@ -751,6 +769,8 @@ handlers.BANKFRAME_OPENED = flag("bank", true)
 handlers.BANKFRAME_CLOSED = flag("bank", false)
 handlers.MAIL_SHOW = flag("mail", true)
 handlers.MAIL_CLOSED = flag("mail", false)
+handlers.AUCTION_HOUSE_SHOW = flag("auction", true)
+handlers.AUCTION_HOUSE_CLOSED = flag("auction", false)
 handlers.TRADE_SHOW = flag("trade", true)
 handlers.TRADE_CLOSED = flag("trade", false)
 handlers.TRAINER_SHOW = flag("trainer", true)
@@ -809,7 +829,7 @@ end
 ------------------------------------------------------------------------------
 
 local function transferOpen()
-	return ctx.merchant or ctx.bank or ctx.mail or ctx.trade
+	return ctx.merchant or ctx.bank or ctx.mail or ctx.trade or ctx.auction
 end
 
 -- A deliberate item use: either the target of a pending Disenchant or a use
@@ -883,6 +903,157 @@ if TakeTaxiNode then
 		ctx.taxiAt = now()
 	end)
 end
+-- Auction house calls (native UI, Auctionator or any other caller): context
+-- for the wallet change that follows, never proof the post or purchase
+-- happened. Only the observed wallet and bag changes are booked.
+local function hookAll(list, fn)
+	for _, t in ipairs(list) do
+		local tbl, name = t[1], t[2]
+		if tbl and type(tbl[name]) == "function" then
+			hooksecurefunc(tbl, name, fn)
+		end
+	end
+end
+local function locationItem(location)
+	if C_Item and C_Item.GetItemID and location then
+		local ok, id = pcall(C_Item.GetItemID, location)
+		return ok and tonumber(id) or nil
+	end
+end
+-- A post also records the listing (item, quantity, price) so a later sale
+-- invoice can be tied to it (see Session:MatchListing).
+local function posted(info)
+	ctx.postAt = now()
+	local s = recording()
+	if s and info then
+		s:AuctionPosted(info, now())
+	end
+end
+hookAll({ { C_AuctionHouse, "PostItem" } }, function(location, _, quantity, _, buyout)
+	local id = locationItem(location)
+	posted(id and { itemID = id, qty = tonumber(quantity), buyout = tonumber(buyout) })
+end)
+hookAll({ { C_AuctionHouse, "PostCommodity" } }, function(location, _, quantity, unitPrice)
+	local id = locationItem(location)
+	posted(id and { itemID = id, qty = tonumber(quantity), unit = tonumber(unitPrice) })
+end)
+hookAll({ { _G, "PostAuction" }, { _G, "StartAuction" } }, function()
+	posted(nil)
+end)
+hookAll({ { C_AuctionHouse, "ConfirmCommoditiesPurchase" } }, function(itemID, quantity)
+	ctx.buyAt, ctx.buy = now(), { itemID = tonumber(itemID), qty = tonumber(quantity) }
+end)
+-- An item auction bid names only the auction; the client may know its item.
+hookAll({ { C_AuctionHouse, "PlaceBid" } }, function(auctionID)
+	local id
+	if C_AuctionHouse.GetAuctionInfoByID then
+		local ok, info = pcall(C_AuctionHouse.GetAuctionInfoByID, auctionID)
+		if ok and type(info) == "table" then
+			id = (type(info.itemKey) == "table" and tonumber(info.itemKey.itemID)) or ns.ItemID(info.itemLink)
+		end
+	end
+	ctx.buyAt, ctx.buy = now(), { itemID = id }
+end)
+hookAll({ { _G, "PlaceAuctionBid" } }, function()
+	ctx.buyAt, ctx.buy = now(), {}
+end)
+
+-- Mailbox takes: the row is read when the player takes from it, before the
+-- server answers (row numbers are reused afterwards). Viewing the inbox books
+-- nothing; only the wallet and bag changes that follow do.
+local function subjectPattern(fmt)
+	if type(fmt) ~= "string" or fmt == "" then
+		return nil
+	end
+	local p = fmt:gsub("([%(%)%.%+%-%*%?%[%]%^%$])", "%%%1")
+	p = p:gsub("%%s", "(.+)") -- the item name in "Auction expired: %s"
+	return "^" .. p .. "$"
+end
+local RETURNED = { subjectPattern(_G.AUCTION_EXPIRED_MAIL_SUBJECT), subjectPattern(_G.AUCTION_REMOVED_MAIL_SUBJECT) }
+local OUTBID = subjectPattern(_G.AUCTION_OUTBID_MAIL_SUBJECT)
+local AH_MAIL_DAYS = 30
+
+local function readTake(i, only)
+	if not GetInboxHeaderInfo then
+		return nil
+	end
+	local ok, _, _, _, subject, money, cod, daysLeft = pcall(GetInboxHeaderInfo, i)
+	if not ok then
+		return nil
+	end
+	local take = { kind = "mail", items = {} }
+	local invoiceType, itemName, _, bid, _, _, _, _, _, _, count
+	if GetInboxInvoiceInfo then
+		local okI
+		okI, invoiceType, itemName, _, bid, _, _, _, _, _, _, count = pcall(GetInboxInvoiceInfo, i)
+		if not okI then
+			invoiceType = nil
+		end
+	end
+	if invoiceType == "buyer" then
+		take.kind, take.paid, take.count, take.name = "buyer", bid, count, itemName
+	elseif invoiceType == "seller" then
+		take.kind, take.count, take.name, take.gross = "seller", count, itemName, bid
+	elseif invoiceType then
+		take.kind = "invoice" -- seller_temp_invoice: no money is collected yet
+	elseif type(subject) == "string" then
+		for _, p in ipairs(RETURNED) do
+			if subject:match(p) then
+				take.kind = "return"
+			end
+		end
+		if OUTBID and subject:match(OUTBID) then
+			take.kind = "refund"
+		end
+	end
+	-- Auction house mail is kept AH_MAIL_DAYS: what is left dates when it was
+	-- sent, so a mail older than a transaction is never taken for its result.
+	if take.kind ~= "mail" and type(daysLeft) == "number" and daysLeft > 0 and daysLeft <= AH_MAIL_DAYS then
+		take.sentAt = now() - (AH_MAIL_DAYS - daysLeft) * 86400
+	end
+	if type(cod) == "number" and cod > 0 and take.kind == "mail" then
+		take.kind, take.cod = "cod", cod
+	end
+	if only ~= "items" and type(money) == "number" and money > 0 then
+		take.money = money
+	end
+	if only ~= "money" and GetInboxItem then
+		for a = 1, ATTACHMENTS_MAX_RECEIVE or 16 do
+			if type(only) ~= "number" or only == a then
+				local okA, name, itemID, _, n = pcall(GetInboxItem, i, a)
+				if okA and name and itemID then
+					take.items[itemID] = (take.items[itemID] or 0) + (n or 1)
+				end
+			end
+		end
+	end
+	return take
+end
+
+local function onTake(i, only)
+	if recording() then
+		local take = readTake(i, only)
+		if take then
+			obs:MailTake(take, now())
+		end
+	end
+end
+if TakeInboxItem then
+	hooksecurefunc("TakeInboxItem", function(i, a)
+		onTake(i, a or "items")
+	end)
+end
+if TakeInboxMoney then
+	hooksecurefunc("TakeInboxMoney", function(i)
+		onTake(i, "money")
+	end)
+end
+if AutoLootMailItem then
+	hooksecurefunc("AutoLootMailItem", function(i)
+		onTake(i)
+	end)
+end
+
 if DeleteCursorItem then
 	hooksecurefunc("DeleteCursorItem", function()
 		ctx.destroyedAt = now()

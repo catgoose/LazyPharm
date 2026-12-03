@@ -69,11 +69,12 @@ remembers where you put it, whether it was open and its view.
   below it. Losses keep their minus sign, a `*` marks an incomplete estimate and
   **warming** shows until there is enough time for a rate. Hover for the last
   10 minutes' pace, price coverage and your top items with their quantities and
-  units per hour. Three small icons run the session without expanding (see
+  units per hour. The session icons run the session without expanding (see
   below); hover one for its name and what it does. Click the figures, or
   **+**, to expand to Normal. Drag Mini by its header; dragging never expands
   it.
-- **Normal**, described below, with the item list and session buttons. **-**
+- **Normal**, described below, with the item list and the same session icons,
+  a little larger. **-**
   returns to Mini and **+** opens the report of the current run.
 
 Normal shows:
@@ -100,23 +101,26 @@ Normal shows:
   hour, such as `Thick Leather 27/h`. Any item counts: mob loot, gathered or
   fished items, disenchant materials and things you created. Ranks and rates
   are gross: an item you used or sold later still counts as acquired.
-  Purchases, mail, bank and trade are not counted. An item whose source
-  LazyPharm could not establish still counts, shown as **Unknown source** in
+  Purchases (vendor, AH or COD), mail, bank and trade are not counted. An item
+  whose source LazyPharm could not establish still counts, shown as **Unknown source** in
   its hover. An item with no price at pickup is listed after priced ones, never
   as worth zero; a `*` marks a partly or wholly unpriced item. Hover an item for
   stacks per hour, value acquired and its sources. `+N more` lists the rest.
 
-The first button is **Start** with no run or a stopped one, **Pause** while
-recording and **Resume** while paused; pausing books any bag change that was
-still settling first. **Stop** freezes the run and keeps the panel open with the
-final figures. On Mini they are icons: a play arrow for **Start** and
-**Resume**, pause bars while recording, and a square for **Stop**, greyed out
-when there is no run to stop.
+Mini and Normal have the same three session icons along the bottom, with the
+same hover labels; they are only smaller on Mini. Clicking one never changes
+the view or moves the panel.
 
-Mini also has **Clear**, the circular arrows icon: it saves the session to
-history and clears the panel back to Idle, stopping a recording or paused run
-first. Nothing is deleted; the run stays in **Sessions** with its final figures. Recording stays off until you
-press **Start** (play) again, which begins a new session.
+- The first is **Start** (a play arrow) with no run or a stopped one, **Pause**
+  (pause bars) while recording and **Resume** (play) while paused; pausing books
+  any bag change that was still settling first.
+- **Stop** (a square) freezes the run and keeps the panel open with the final
+  figures. It is greyed out when there is no run to stop.
+- **Clear** (circular arrows) saves the session to history and returns the
+  panel to Idle, stopping a recording or paused run first. Nothing is deleted;
+  the run stays in **Sessions** with its final figures. It is greyed out with no
+  session. Recording stays off until you press **Start** again, which begins a
+  new session.
 
 Completed sessions are kept per character until you delete them. **Sessions**
 in the report (or `/lph history`) lists every session, newest first, with
@@ -175,9 +179,9 @@ account-wide; runs and history belong to each character.
 
 The inventory LazyPharm tracks is your carried bags plus your equipped items.
 Moving items between bags, or equipping them, is not a gain or loss. Moving items
-into or out of the bank, mail or a trade is a transfer, even when the bag count
-settles after you close that window. Opening another window afterwards does not
-change that; a change spread over two different windows is left unexplained.
+into or out of the bank, personal mail or a trade is a transfer, even when the
+bag count settles after you close that window. Opening another window
+afterwards does not change that; a change spread over two different windows is left unexplained.
 Transfers are shown but do not count as farming.
 
 - **Receipts** come from your own "You receive loot/item" and "You create" lines.
@@ -206,8 +210,46 @@ Transfers are shown but do not count as farming.
   be in your bags, in the order things happened. A farmed copy you sold before
   buying another is not it. When farmed and other copies are both held, the link
   is marked ambiguous, and the intact versus DE comparison is marked incomplete.
+- **Auction house and mailbox.** Only what actually changes your wallet and
+  bags is booked; a post, bid or buy call (from the Blizzard UI, Auctionator or
+  any addon) only says what the change that follows was. Looking at the inbox
+  books nothing; taking from a mail does, and the mail's invoice says what it is:
+  - **Buying**: the AH debit is an **AH purchase**. The item, collected from the
+    mailbox (or put in your bags directly), is that purchase only when its
+    invoice amount matches a debit recorded during the session and something
+    more ties them: the same item, or a mail sent after the debit (dated from
+    the mail's days left). An equal amount alone is not enough. Anything else
+    arrives as owned stock (**AH delivery not matched to a payment this
+    session**): neither income nor an invented cost, and the unmatched payment
+    stays listed in the report. Items taken from a mail still count as that mail
+    when they land in your bags after you close the mailbox.
+  - **Selling**: the deposit is a cost. Posted items leave your bags as
+    **Posted to AH** and stay counted as yours at their recorded value while
+    listed. Collecting the sale's gold settles the listed copies once when a
+    listing posted this session supports the invoice: same item, a price that
+    fits the listing (or, without a recorded price, a mail sent after it). Their
+    value is then replaced by the actual proceeds (already net of the AH cut,
+    with the deposit back), and no cut is taken again. Several mails collected
+    in one wallet update are split back into their own amounts. An expired or
+    cancelled listing that comes back is restored to its copies, so it earns nothing; the
+    lost deposit stays a cost. Proceeds the session's listings do not support
+    (listings posted before the session, or an invoice that does not fit), and
+    refunds of bids not recorded this session, are treated as your own stock
+    turned into cash and left out of the estimate; the listing stays open.
+    Outbid refunds of bids made during the session cancel the bid.
+  - **COD** payments are purchases of the attached items. Gold and items from any
+    other mail are personal transfers. Mails collected together are matched to
+    one wallet update in the order you took them, however many there are.
+    Mailbox gold that no mail you took explains is left out of the estimate
+    and named in the coverage note, rather than guessed to be a sale or a
+    transfer. An invoice or bag delivery is matched only by an item or a mail
+    dated at or after the payment or listing; anything less certain stays
+    unmatched and visible.
 - **Gold** is split into coins looted, vendor sales, quest rewards, repairs,
-  purchases, flights, training, mail and trade. Anything else is unclassified.
+  vendor purchases, AH purchases, deposits, sales and refunds, COD payments,
+  flights, training, mail and trade. A wallet change just after you close a
+  vendor, mailbox, AH, trade or trainer window still counts for it. Anything
+  else is unclassified.
 - **Deaths** count one per death. Dead and ghost time, including the corpse run,
   lasts until you are resurrected. A death counts as PvP only when the last damage
   came from a player or a player's pet, and as NPC only for creature damage.
@@ -238,7 +280,8 @@ the table. Hover a cut-off name to read it in full. The sections are:
    their values, and the modeled range next to them.
 5. **Consumables**: opening, gained, used and current amounts, use per hour and the
    value used.
-6. **Gold**: actual cash in and out by category.
+6. **Gold**: actual cash in and out by category, cash earned and spent (transfers
+   left out), and the AH listings and uncollected purchases.
 7. **Intact vs DE**: selling the gear you found as it is, compared with
    disenchanting all eligible gear and selling the materials.
 8. **Deaths**: deaths by cause, dead time and its share, notes, and net
@@ -249,14 +292,23 @@ and the materials section. Do not add section totals together.
 
 ## Values
 
-- **Estimated net value** = wallet change, minus mail and trade cash, plus the
-  value of the net change in each item (gained minus used, transfers left out).
+- **Estimated net value** = wallet change, minus transfer cash (personal mail,
+  trade and AH cash for activity outside the session), plus the value of the
+  net change in each item (gained minus used; transfers, AH listings and
+  returns left out). It is an estimate of what the session changed, not a
+  realized-profit ledger and not your cash spending: the overview and **Gold**
+  show **cash earned / spent** separately, so profession costs stay obvious.
   The per-hour rate divides by all active recording time, including deaths, corpse
   runs, travel and vendor trips.
 - Each copy is valued the same way when gained and when used. A
-  potion you found and drank adds nothing. A potion you bought and drank costs only
-  its purchase price. Repairs come out once. Selling an item swaps its value for the
-  actual cash. Disenchanting swaps the item's value for the materials' value. Items
+  potion you found and drank adds nothing. A potion or material you bought and
+  used costs only its purchase price: buying swaps cash for the item's value,
+  and using it removes that value once. For example, mats bought for 100g and
+  valued at 100g, crafted into an item valued at 125g, then vendored for 80g:
+  the wallet reads -100g, -100g, -20g, and the estimate 0g, +25g, -20g.
+  Crafting and disenchanting remove the inputs once and add the actual outputs
+  once; a failed or interrupted craft costs nothing. Repairs come out once.
+  Selling an item swaps its value for the actual cash. Disenchanting swaps the item's value for the materials' value. Items
   you already had at the start are never revalued.
 - **Best value when you pick an item up.** Each pickup is valued at the best of
   selling it to a vendor or selling it on the AH after the AH cut. If this
@@ -277,9 +329,13 @@ and the materials section. Do not add section totals together.
   price and, for gear, the modeled DE value from that moment. Two pickups at 1g
   and 3g are worth 4g, whatever the quote, cut or professions are later. Uses and
   sales take the copies you gained during the session first, oldest first, at
-  their own pickup values. Only stock you already had at the start, when you
-  use more than you gained, takes the best current vendor or AH value. A
-  stopped report keeps everything as it was.
+  their own pickup values. Stock you already had at the start, when you use
+  more than you gained, is valued once, at its best vendor or AH value when it
+  leaves, and is never repriced afterwards (sessions recorded before this
+  version keep their old behavior of using the current quote). A stopped
+  report keeps everything as it was.
+- **Trades** with other players are shown as transfers; what you gave or got is
+  not valued, and the coverage note says so.
 - AH values use Auctionator's last scan price less a **5% AH cut, which is an
   assumption** (change it in [Settings](#settings) or with `/lph fee <percent>`).
   Vendor values use the item's sell-to-vendor price. Quotes older than 3 days

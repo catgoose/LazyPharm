@@ -2,11 +2,11 @@ local _, ns = ...
 
 -- The session panel: the Mini and Normal steps of the Mini / Normal / Report
 -- ladder on one frame. Normal shows the recording state, the estimated net per
--- hour and total, the last 10 minutes' net per hour, a price coverage badge,
--- the most valuable acquired items of the current session, Start/Pause/Resume
--- and Stop. Mini shows state, time, net per hour and total (the rest on hover)
--- above small Start/Pause/Resume, Stop and Clear icons. It reads the same
--- Report model as the report. Header + and - move one step along the ladder;
+-- hour and total, the last 10 minutes' net per hour, a price coverage badge
+-- and the most valuable acquired items of the current session. Mini shows
+-- state, time, net per hour and total (the rest on hover). Both views end in
+-- the same Start/Pause/Resume, Stop and Clear icons, smaller on Mini. It reads
+-- the same Report model as the report. Header + and - move one step along the ladder;
 -- only one farming view is shown at a time.
 local Panel = {}
 ns.Panel = Panel
@@ -18,8 +18,9 @@ local dirty = true
 local WIDTH, HEIGHT = 300, 202
 local MINI_W, MINI_H = 232, 100
 local MINI_BODY_H = 44 -- the metric body below the header; the control row is under it
-local HEADER_BUTTON = 20 -- collapse, expand, settings and Mini session icons; the close button is 24
-local MINI_GAP = 4
+local HEADER_BUTTON = 20 -- collapse, expand and settings icons; the close button is 24
+local MINI_ICON, NORMAL_ICON = 20, 24 -- session icons: the same set, smaller on Mini
+local ICON_GAP = 4
 local ITEM_LINES = 3
 local LIST_Y = -86 -- list header and price badge; item lines follow
 
@@ -80,14 +81,6 @@ local function place()
 	else
 		frame:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", -220, -220)
 	end
-end
-
-local function button(parent, text, width, onClick)
-	local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
-	b:SetSize(width, 22)
-	b:SetText(text)
-	b:SetScript("OnClick", onClick)
-	return b
 end
 
 local function act(fn)
@@ -158,7 +151,7 @@ local function clear()
 	end)
 end
 
--- Mini's session icon art: the client's square button, play arrow and refresh
+-- Session icon art: the client's square button, play arrow and refresh
 -- arrows, with pause bars and the stop square drawn on the square button.
 local SQUARE = {
 	up = "Interface\\Buttons\\UI-SquareButton-Up",
@@ -173,14 +166,16 @@ local PLAY = {
 local GOLD = { 1, 0.82, 0 }
 local WHITE = { 1, 1, 1 }
 
--- Gold rectangles { x, y, w, h } about the button's centre.
+-- Gold rectangles { x, y, w, h } about the button's centre, drawn for a
+-- 20-unit icon and scaled to the button.
 local function glyph(b, rects)
 	local parts = {}
+	local k = b:GetWidth() / MINI_ICON
 	for i, r in ipairs(rects) do
 		local t = b:CreateTexture(nil, "OVERLAY")
 		t:SetColorTexture(1, 1, 1)
-		t:SetSize(r[3], r[4])
-		t:SetPoint("CENTER", b, "CENTER", r[1], r[2])
+		t:SetSize(r[3] * k, r[4] * k)
+		t:SetPoint("CENTER", b, "CENTER", r[1] * k, r[2] * k)
 		t.color = GOLD
 		t:SetVertexColor(unpack(GOLD))
 		parts[i] = t
@@ -188,7 +183,7 @@ local function glyph(b, rects)
 	return parts
 end
 
--- Enables a Mini icon and greys its glyph while disabled.
+-- Enables a session icon and greys its glyph while disabled.
 local function setIconEnabled(b, on)
 	b:SetEnabled(on)
 	for _, t in ipairs(b.glyph) do
@@ -205,6 +200,36 @@ function Panel.Mode()
 	return db and db.ui.panel.mode or "standard"
 end
 
+-- One view's Start/Pause/Resume, Stop and Clear icons along the bottom, below
+-- its body and clear of the header. Both views get the same set and handlers;
+-- `size` is the only difference. Hover labels come from showControls().
+local function sessionIcons(view, size)
+	local function control(x, onClick)
+		local b = CreateFrame("Button", nil, view)
+		b:SetSize(size, size)
+		b:SetNormalTexture(SQUARE.up)
+		b:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+		b:SetPushedTexture(SQUARE.down)
+		b:SetDisabledTexture(SQUARE.disabled)
+		b:SetScript("OnClick", onClick)
+		hover(b)
+		b:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 8 + x * (size + ICON_GAP), 8)
+		b:SetMotionScriptsWhileDisabled(true) -- disabled icons still explain themselves
+		return b
+	end
+	view.start = control(0, primary)
+	view.start.glyph = glyph(view.start, { { -3, 0, 3, 10 }, { 3, 0, 3, 10 } }) -- pause bars
+	view.stop = control(1, stop)
+	view.stop.glyph = glyph(view.stop, { { 0, 0, 9, 9 } })
+	view.clear = control(2, clear)
+	local reset = view.clear:CreateTexture(nil, "OVERLAY")
+	reset:SetTexture("Interface\\Buttons\\UI-RefreshButton")
+	reset:SetSize(size * 0.6, size * 0.6)
+	reset:SetPoint("CENTER", view.clear, "CENTER", 0, 0)
+	reset.color = WHITE
+	view.clear.glyph = { reset }
+end
+
 local function createMini()
 	local mini = CreateFrame("Frame", nil, frame)
 	mini:SetAllPoints(frame)
@@ -219,26 +244,7 @@ local function createMini()
 		Panel.SetMode("standard")
 	end)
 	mini.body = body
-	-- Session icons along the bottom, below the body and clear of the header.
-	local function control(x, tip, onClick)
-		local b = iconButton(mini, SQUARE.up, tip, onClick)
-		b:SetPushedTexture(SQUARE.down)
-		b:SetDisabledTexture(SQUARE.disabled)
-		b:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 8 + x * (HEADER_BUTTON + MINI_GAP), 8)
-		b:SetMotionScriptsWhileDisabled(true) -- disabled icons still explain themselves
-		return b
-	end
-	mini.start = control(0, nil, primary) -- art and hover set by showControls()
-	mini.start.glyph = glyph(mini.start, { { -3, 0, 3, 10 }, { 3, 0, 3, 10 } }) -- pause bars
-	mini.stop = control(1, { "Stop", "End the run and freeze its final figures" }, stop)
-	mini.stop.glyph = glyph(mini.stop, { { 0, 0, 9, 9 } })
-	mini.clear = control(2, nil, clear)
-	local reset = mini.clear:CreateTexture(nil, "OVERLAY")
-	reset:SetTexture("Interface\\Buttons\\UI-RefreshButton")
-	reset:SetSize(12, 12)
-	reset:SetPoint("CENTER", mini.clear, "CENTER", 0, 0)
-	reset.color = WHITE
-	mini.clear.glyph = { reset }
+	sessionIcons(mini, MINI_ICON)
 	frame.mini = mini
 end
 
@@ -383,11 +389,8 @@ local function create()
 	hover(more)
 	frame.more = more
 
-	local half = (WIDTH - 16 - 4) / 2
-	frame.start = button(std, "Start", half, primary)
-	frame.start:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 8, 8)
-	frame.stop = button(std, "Stop", half, stop)
-	frame.stop:SetPoint("LEFT", frame.start, "RIGHT", 4, 0)
+	sessionIcons(std, NORMAL_ICON)
+	frame.start, frame.stop, frame.clear = std.start, std.stop, std.clear
 
 	createMini()
 	layout()
@@ -572,26 +575,38 @@ local PRIMARY = {
 	idle = { "Start", "Record a new run until you stop it" },
 }
 
--- Normal's and Mini's session buttons, both kept current whichever is shown.
-local function showControls(cur)
+-- The one action state both views show: hover labels and what is enabled.
+local function actions(cur)
 	local state = cur and cur.state
-	local p = PRIMARY[state or "idle"]
 	local active = state == "recording" or state == "paused"
-	local m = frame.mini
-	frame.start:SetText(p[1])
-	frame.stop:SetEnabled(active)
-	-- Mini's primary: the play arrow for Start and Resume, pause bars while recording.
-	local pausing = state == "recording"
-	local art = pausing and SQUARE or PLAY
-	m.start:SetNormalTexture(art.up)
-	m.start:SetPushedTexture(art.down)
-	for _, t in ipairs(m.start.glyph) do
-		t:SetShown(pausing)
+	return {
+		pausing = state == "recording",
+		primary = PRIMARY[state or "idle"],
+		stop = active,
+		stopTip = { "Stop", active and "End the run and freeze its final figures" or "No run is recording or paused" },
+		clear = cur ~= nil,
+		clearTip = { "Clear", cur and "Save the session to history and return to Idle; history is kept" or "No session to clear",
+			active and "Stops the run first" or nil },
+	}
+end
+
+-- Normal's and Mini's session icons, both kept current whichever is shown.
+local function showControls(cur)
+	local a = actions(cur)
+	for _, view in ipairs({ frame.std, frame.mini }) do
+		-- The primary: the play arrow for Start and Resume, pause bars while recording.
+		local art = a.pausing and SQUARE or PLAY
+		view.start:SetNormalTexture(art.up)
+		view.start:SetPushedTexture(art.down)
+		for _, t in ipairs(view.start.glyph) do
+			t:SetShown(a.pausing)
+		end
+		view.start.tip = a.primary
+		setIconEnabled(view.stop, a.stop)
+		view.stop.tip = a.stopTip
+		setIconEnabled(view.clear, a.clear)
+		view.clear.tip = a.clearTip
 	end
-	m.start.tip = p
-	setIconEnabled(m.stop, active)
-	setIconEnabled(m.clear, cur ~= nil)
-	m.clear.tip = { "Clear", "Save session to history and clear the panel", active and "Stops the run first" or nil }
 end
 
 function Panel.Refresh()
@@ -613,7 +628,7 @@ function Panel.Refresh()
 	if not R then
 		frame.headLabel:SetText("No session yet")
 		frame.headValue:SetText("")
-		frame.sub:SetText("Press Start; it records until you Stop.")
+		frame.sub:SetText("Press play below; it records until you Stop.")
 		frame.head.tip = nil
 		showItems(nil)
 		return

@@ -148,6 +148,22 @@ local function coverageText(R)
 	if R.wallet.unclassifiedIn + R.wallet.unclassifiedOut > 0 then
 		parts[#parts + 1] = "unclassified wallet movement"
 	end
+	local ah = R.ah
+	if ah.listed > 0 then
+		parts[#parts + 1] = ("%d unit(s) listed on the AH, still counted as owned until a sale is collected"):format(ah.listed)
+	end
+	if ah.pendingBuys > 0 then
+		parts[#parts + 1] = ("%d AH payment(s) (%s) not yet matched to a collected delivery"):format(ah.pendingBuys, gold(ah.pendingCash))
+	end
+	if ah.prior > 0 then
+		parts[#parts + 1] = ("%s AH cash not linked to this session's listings or bids, not counted as earnings"):format(gold(ah.prior))
+	end
+	if ah.unresolvedMail > 0 then
+		parts[#parts + 1] = ("%s mailbox cash not matched to a collected mail, left out"):format(gold(ah.unresolvedMail))
+	end
+	if c.trade then
+		parts[#parts + 1] = "trades shown but not valued"
+	end
 	if not ns.Prices.Available() and not R.frozen then
 		parts[#parts + 1] = "Auctionator not loaded"
 	end
@@ -179,6 +195,7 @@ function sections.overview(R)
 	kv(lines, "Estimated net value", gold(R.net, true) .. "  " .. goldRate(R.netPerHour) .. (R.complete and "" or Money.Colorize("  incomplete", "risk")))
 	kv(lines, "Last 10 minutes", recentText(R))
 	kv(lines, "  Actual wallet change", gold(R.wallet.change, true) .. (R.wallet.transfers ~= 0 and ("  (transfers " .. gold(R.wallet.transfers, true) .. " excluded)") or ""))
+	kv(lines, "  Cash earned / spent", gold(R.wallet.earned) .. " / " .. gold(R.wallet.spent))
 	kv(lines, "  Estimated inventory change", gold(R.inventory, true) .. ("  (vendor %s, AH %s, DE %s)"):format(gold(R.vendorPart, true), gold(R.ahPart, true), gold(R.dePart, true)))
 	local sc = R.scenarios
 	if #sc.gear > 0 then
@@ -365,9 +382,17 @@ local MONEY_LABEL = {
 	["vendor-sale"] = "Vendor sales (actual cash)",
 	quest = "Quest rewards",
 	mail = "Mail (transfer)",
+	["mail-unresolved"] = "Mailbox, not matched to a mail (excluded)",
 	trade = "Trade (transfer)",
 	repair = "Repairs",
 	purchase = "Vendor purchases",
+	["ah-purchase"] = "AH purchases and bids",
+	["ah-deposit"] = "AH deposits",
+	["ah-sale"] = "AH sales collected (net of cut, deposit back)",
+	["ah-refund"] = "AH outbid refunds",
+	["ah-prior"] = "AH cash not linked to this session's listings or bids (excluded)",
+	auction = "AH, unidentified",
+	cod = "COD payments",
 	travel = "Flight paths",
 	training = "Training",
 	unclassified = "Unclassified",
@@ -385,10 +410,16 @@ function sections.gold(R)
 		kv(lines, "  " .. (MONEY_LABEL[k] or k), gold(w.outBy[k]))
 	end
 	kv(lines, "Wallet change", gold(w.change, true))
+	kv(lines, "Cash earned / spent", gold(w.earned) .. " / " .. gold(w.spent))
 	kv(lines, "Excluded transfers", gold(w.transfers, true))
+	if R.ah.listed > 0 or R.ah.sold > 0 or R.ah.pendingBuys > 0 then
+		kv(lines, "AH listed / sold", ("%d / %d unit(s)"):format(R.ah.listed, R.ah.sold))
+		kv(lines, "AH paid, not matched to a delivery", ("%d (%s)"):format(R.ah.pendingBuys, gold(R.ah.pendingCash)))
+	end
 	kv(lines, "Estimated inventory change", gold(R.inventory, true))
 	kv(lines, "Estimated net value", gold(R.net, true) .. "  " .. goldRate(R.netPerHour))
 	span(lines, "Expenses are part of the wallet change once; the breakdown is not subtracted again. Item values are estimates, not sales.")
+	span(lines, "A purchase swaps cash for an item valued at its best return, so buying alone barely moves the estimate; using, selling or listing the item settles it once.")
 	return { columns = KV, lines = lines }
 end
 
@@ -517,6 +548,16 @@ local function button(parent, text, width, onClick)
 	return b
 end
 
+local OUT_LABEL = {
+	["vendor-sale"] = "Vendor sale",
+	consumed = "Used",
+	["craft-input"] = "Crafting input",
+	["de-input"] = "Disenchanted",
+	["ah-post"] = "Posted to AH",
+	destroyed = "Destroyed",
+	unclassified = "Unexplained",
+}
+
 local function tooltip(owner, row)
 	if not row or not GameTooltip then
 		return
@@ -524,7 +565,10 @@ local function tooltip(owner, row)
 	GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
 	GameTooltip:AddLine(itemText(row))
 	GameTooltip:AddLine("Sources: " .. breakdown(row.inBy, Report.SOURCE_LABEL), 1, 1, 1, true)
-	GameTooltip:AddLine("Out: " .. breakdown(row.outBy), 1, 1, 1, true)
+	GameTooltip:AddLine("Out: " .. breakdown(row.outBy, OUT_LABEL), 1, 1, 1, true)
+	if row.listed > 0 or row.ahSold > 0 then
+		GameTooltip:AddLine(("On the AH: %d listed (still owned), %d sold"):format(row.listed, row.ahSold), 0.8, 0.8, 0.8)
+	end
 	GameTooltip:AddLine(("Opening %d, current %d%s"):format(row.opening, row.current, row.paused ~= 0 and (", changed while paused " .. signed(row.paused)) or ""), 0.8, 0.8, 0.8)
 	GameTooltip:AddLine(("Gained/h %s, used/h %s, net/h %s"):format(rate(row.gainedPerHour), rate(row.usedPerHour), rate(row.netPerHour, true)), 0.8, 0.8, 0.8)
 	if row.ahUnit then

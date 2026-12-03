@@ -1724,6 +1724,588 @@ test("panel view preference", function()
 	check(ro and db.ui.panel.mode == "huge", "a newer schema is left untouched")
 end)
 
+------------------------------------------------------------------------------
+-- 17. Profession leveling flows: AH, mail, vendors, crafting and DE
+------------------------------------------------------------------------------
+
+-- Every expected figure below is worked out by hand from the stated captured
+-- values (copper), never read back from the helpers under test.
+local ROBE = 10050
+INFO[ROBE] = { name = "Mageweave Robe", quality = 2, stackSize = 1, sellPrice = 800000, classID = 4, subclassID = 1, itemLevel = 40, equipLoc = "INVTYPE_ROBE" }
+local G = 10000 -- one gold
+
+-- A captured acquisition value: best route already chosen at pickup.
+local function V(unit)
+	return { best = true, route = "AH", unit = unit, st = "ok" }
+end
+-- Observer valuer returning fixed captured unit values per item.
+local function fixed(units)
+	return function(id)
+		return units[id] and V(units[id]) or nil
+	end
+end
+local function byName(name, s)
+	for id in pairs(s.items) do
+		if INFO[id] and INFO[id].name == name then
+			return id
+		end
+	end
+end
+local function build(s, t)
+	return Report.Build(s, env({}, nil, { now = t or 600 }))
+end
+-- Inventory identity for every item: opening + paused + in - out = observed.
+local function identity(s, counts, label)
+	for id in pairs(s.items) do
+		eq(s:Expected(id), counts[id] or 0, label .. ": balance of " .. id)
+	end
+end
+
+test("spec example: buy mats on the AH, craft, vendor the result", function()
+	local s, o = fresh({}, 500 * G, 0)
+	o.valuer = fixed({ [CLOTH] = 5 * G, [ROBE] = 125 * G })
+	-- 1. Buy 20 cloth for 100g: the wallet change only; the mats are in the mail.
+	eq(o:BookMoney(s, -100 * G, 10, { auction = true, buyAt = 9, buy = { itemID = CLOTH, qty = 20 } }), "ah-purchase", "AH debit after a confirmed buy call")
+	local R = build(s)
+	eq(R.wallet.change, -100 * G, "stage 1 wallet")
+	eq(R.net, -100 * G, "paid, not yet collected: nothing to value yet")
+	eq(R.ah.pendingBuys, 1, "one purchase awaiting the mailbox")
+	-- Collect the buyer invoice's attachment: an in-session AH purchase, valued 100g.
+	o:MailTake({ kind = "buyer", paid = 100 * G, count = 20, name = "Mageweave", items = { [CLOTH] = 20 } }, 20)
+	settle(o, s, { [CLOTH] = 20 }, 21, { mail = true })
+	eq(s.items[CLOTH].inBy["ah-purchase"], 20, "delivery is an AH purchase, not mail")
+	R = build(s)
+	eq(R.wallet.change, -100 * G, "collection moves no cash")
+	eq(R.net, 0, "cash swapped for an asset of the same captured value")
+	eq(R.ah.pendingBuys, 0, "purchase delivered")
+	eq(R.wallet.spent, 100 * G, "cash spent stays visible")
+	-- 2. Craft: 20 cloth in, one robe (125g) out.
+	o:CastSucceeded("craft", 40, { profession = "Tailoring" })
+	o:Receipt(s, { itemID = ROBE, qty = 1, link = "item:" .. ROBE, kind = "created", identity = "loot:c1" }, 41, {})
+	settle(o, s, { [ROBE] = 1 }, 41, {})
+	eq(s.items[CLOTH].outBy["craft-input"], 20, "inputs consumed once")
+	R = build(s)
+	eq(R.wallet.change, -100 * G, "stage 2 wallet")
+	eq(R.net, 25 * G, "after output: -100 cash + 125 robe; the mats are not charged again")
+	eq(R.byID[ROBE].inBy.crafting, 1, "robe is a crafting output")
+	-- 3. Vendor the robe for 80g.
+	eq(o:BookMoney(s, 80 * G, 60, { merchant = true }), "vendor-sale", "vendor cash")
+	settle(o, s, {}, 61, { merchant = true })
+	R = build(s)
+	eq(R.wallet.change, -20 * G, "stage 3 wallet")
+	eq(R.net, -20 * G, "after sale: actual cash only, the robe's 125g estimate is gone")
+	eq(R.recent.net, R.net, "last 10 minutes use the same accounting")
+	identity(s, {}, "spec example")
+	checkReplay(s, "spec example")
+end)
+
+test("AH green -> collect -> disenchant -> keep or sell the materials", function()
+	local s, o = fresh({}, 100 * G, 0)
+	o.valuer = fixed({ [SWORD] = 6 * G, [SHARD] = 4 * G })
+	o:BookMoney(s, -5 * G, 10, { auction = true, buyAt = 9, buy = {} }) -- item bid: no item named
+	o:MailTake({ kind = "buyer", paid = 5 * G, count = 1, name = "Green Sword", items = { [SWORD] = 1 }, sentAt = 15 }, 20)
+	settle(o, s, { [SWORD] = 1 }, 21, { mail = true })
+	eq(s.items[SWORD].inBy["ah-purchase"], 1, "bought gear arrives as an AH purchase")
+	eq(build(s).net, 1 * G, "-5g cash +6g captured value")
+	disenchant(o, s, SWORD, 30, { [SHARD] = 2 }, "de")
+	settle(o, s, { [SHARD] = 2 }, 33, {})
+	eq(s.items[SWORD].outBy["de-input"], 1, "the green is the DE input once")
+	local R = build(s)
+	eq(R.net, -5 * G + 8 * G, "the sword's value is replaced by the shards (2 x 4g), never both")
+	eq(R.byID[SHARD].inBy.disenchant, 2, "shards come from disenchanting")
+	check(R.byID[SHARD].acquiredQty == 2 and R.byID[SWORD].acquiredQty == 0, "bought gear is not a farmed yield; DE output is")
+	-- Sell one shard to a vendor for 1g, keep the other.
+	o:BookMoney(s, 1 * G, 50, { merchant = true })
+	settle(o, s, { [SHARD] = 1 }, 51, { merchant = true })
+	R = build(s)
+	eq(R.wallet.change, -4 * G, "wallet: -5 + 1")
+	eq(R.net, -4 * G + 4 * G, "one shard kept at 4g; the sold one is its cash")
+	checkReplay(s, "AH green DE")
+end)
+
+test("mixed lots and overlapping crafts: each copy charged at its own value once", function()
+	local s, o = fresh({ [CLOTH] = 4 }, 50 * G, 0)
+	o.valuer = fixed({ [CLOTH] = 1 * G, [ROBE] = 30 * G })
+	-- 4 opening cloth, 6 looted (1g), 10 bought from a vendor for 20g (valued 1g each).
+	o:Receipt(s, { itemID = CLOTH, qty = 6, link = "item:" .. CLOTH, kind = "loot", identity = "loot:l1" }, 5, {})
+	o:BookMoney(s, -20 * G, 10, { merchant = true })
+	settle(o, s, { [CLOTH] = 20 }, 11, { merchant = true })
+	eq(s.items[CLOTH].inBy.purchase, 10, "vendor purchase delivered to the bags")
+	-- Two crafts of 8 cloth each; one robe each.
+	for i, t in ipairs({ 30, 40 }) do
+		o:CastSucceeded("craft", t, { profession = "Tailoring" })
+		o:Receipt(s, { itemID = ROBE, qty = 1, link = "item:" .. ROBE, kind = "created", identity = "loot:r" .. i }, t + 1, {})
+		settle(o, s, { [CLOTH] = 20 - 8 * i, [ROBE] = i }, t + 1, {})
+	end
+	-- Opening cloth (4) is valued as it leaves: the craft drew the 16 gained copies first.
+	local R = build(s)
+	eq(s.items[CLOTH].outBy["craft-input"], 16, "16 inputs")
+	eq(R.byID[CLOTH].contribution, 0, "16 gained copies used: 6 looted + 10 bought net to zero")
+	eq(R.net, -20 * G + 6 * G + 60 * G - 6 * G, "cash -20, loot +6, robes +60, the looted cloth used -6 (the bought cloth nets against its own value)")
+	identity(s, { [CLOTH] = 4, [ROBE] = 2 }, "mixed lots")
+	checkReplay(s, "mixed lots")
+end)
+
+test("AH post, deposit, pending listing, collected sale and returned listing", function()
+	local s, o = fresh({}, 10 * G, 0)
+	o.valuer = fixed({ [LEATHER] = 950 })
+	o.resolveName = byName
+	for i = 1, 10 do
+		o:Receipt(s, { itemID = LEATHER, qty = 1, link = "item:" .. LEATHER, kind = "loot", identity = "loot:k" .. i }, i, {})
+	end
+	eq(build(s).net, 9500, "ten farmed leather at 950")
+	-- Post 6 and 4 at the AH at 1000 each: deposits are a cost, the listed
+	-- copies stay owned.
+	s:AuctionPosted({ itemID = LEATHER, qty = 6, unit = 1000 }, 20)
+	eq(o:BookMoney(s, -120, 20, { auction = true, postAt = 20 }), "ah-deposit", "first deposit")
+	s:AuctionPosted({ itemID = LEATHER, qty = 4, unit = 1000 }, 22)
+	eq(o:BookMoney(s, -80, 22, { auction = true, postAt = 22 }), "ah-deposit", "second deposit")
+	settle(o, s, {}, 23, { auction = true })
+	eq(s.items[LEATHER].outBy["ah-post"], 10, "ten copies left the bags to the AH")
+	eq(s:Listed(LEATHER), 10, "ten listed")
+	local R = build(s)
+	eq(R.net, 9500 - 200, "posting is not a sale and not a loss; only the deposits cost")
+	eq(R.byID[LEATHER].used, 0, "listing is not use")
+	-- Viewing the mailbox and a take that never pays books nothing.
+	o:MailTake({ kind = "seller", money = 5820, gross = 6000, count = 6, name = "Thick Leather" }, 100)
+	eq(build(s).net, 9300, "an invoice in the inbox is not cash")
+	-- The 6 sell for 6000: the invoice pays 5700 after the 5% cut plus the 120 deposit back.
+	eq(o:BookMoney(s, 5820, 101, { mail = true }), "ah-sale", "collected sale proceeds")
+	eq(s:Listed(LEATHER), 4, "four still listed")
+	eq(s.items[LEATHER].ahSold, 6, "six sold")
+	R = build(s)
+	eq(R.wallet.change, -200 + 5820, "actual cash")
+	eq(R.net, -200 + 5820 + 4 * 950, "six copies replaced by their actual proceeds once; no second AH cut")
+	-- The other 4 expire and return by mail: restored to their lots, no new earnings.
+	o:MailTake({ kind = "return", items = { [LEATHER] = 4 } }, 200)
+	settle(o, s, { [LEATHER] = 4 }, 201, { mail = true })
+	eq(s.items[LEATHER].inBy["ah-return"], 4, "returned copies visible as a return")
+	eq(s:Listed(LEATHER), 0, "nothing listed")
+	R = build(s)
+	eq(R.net, -200 + 5820 + 4 * 950, "a return creates no value; the lost deposit stays a cost")
+	check(s.ahListings[2].left == 0, "the returned listing is closed: no later invoice can settle it")
+	eq(R.byID[LEATHER].acquiredQty, 10, "farmed yield unchanged by the round trip")
+	-- Vendor the returned 4 for 150 each: drawn from the original farmed lots.
+	o:BookMoney(s, 600, 300, { merchant = true })
+	settle(o, s, {}, 301, { merchant = true })
+	R = build(s)
+	eq(R.net, -200 + 5820 + 600, "everything sold: actual cash only")
+	eq(R.recent.net, R.net, "recent pace agrees")
+	identity(s, {}, "post and sale")
+	checkReplay(s, "post and sale")
+end)
+
+test("AH sale and refund cash for activity outside recording is not earnings", function()
+	local s, o = fresh({}, 0, 0)
+	o.resolveName = byName
+	o.valuer = fixed({ [LEATHER] = 950 })
+	-- Proceeds for a listing posted before Start: owned stock turned into cash.
+	o:MailTake({ kind = "seller", money = 5000, count = 5, name = "Thick Leather" }, 10)
+	eq(o:BookMoney(s, 5000, 11, { mail = true }), "ah-prior", "unlinked proceeds")
+	-- Two looted and listed this run at 1000 each.
+	o:Receipt(s, { itemID = LEATHER, qty = 2, link = "item:" .. LEATHER, kind = "loot", identity = "loot:p" }, 20, {})
+	s:AuctionPosted({ itemID = LEATHER, qty = 2, unit = 1000 }, 21)
+	settle(o, s, {}, 21, { auction = true })
+	-- An invoice for 4 cannot come from that listing of 2: excluded, still listed.
+	o:MailTake({ kind = "seller", money = 3800, gross = 4000, count = 4, name = "Thick Leather" }, 30)
+	eq(o:BookMoney(s, 3800, 31, { mail = true }), "ah-prior", "more copies sold than listed this run")
+	eq(s:Listed(LEATHER), 2, "this run's listing stays open")
+	-- A same-name invoice at another price is not this listing either.
+	o:MailTake({ kind = "seller", money = 1425, gross = 1500, count = 2, name = "Thick Leather" }, 32)
+	eq(o:BookMoney(s, 1425, 33, { mail = true }), "ah-prior", "price does not fit the listing")
+	-- The real sale of the two: 2000 gross, 1900 after the cut.
+	o:MailTake({ kind = "seller", money = 1900, gross = 2000, count = 2, name = "Thick Leather" }, 34)
+	eq(o:BookMoney(s, 1900, 35, { mail = true }), "ah-sale", "the listing's own sale")
+	local R = build(s)
+	eq(s.money.inBy["ah-sale"], 1900, "linked cash")
+	eq(s.money.inBy["ah-prior"], 5000 + 3800 + 1425, "unsupported proceeds excluded")
+	eq(R.net, 1900, "two farmed copies sold for their proceeds; nothing else counts")
+	-- An outbid refund for a bid made before Start.
+	o:MailTake({ kind = "refund", money = 700 }, 40)
+	eq(o:BookMoney(s, 700, 41, { mail = true }), "ah-prior", "refund of an unrecorded bid is excluded")
+	-- A bid placed and refunded while recording nets to zero.
+	o:BookMoney(s, -900, 50, { auction = true, buyAt = 50, buy = {} })
+	o:MailTake({ kind = "refund", money = 900, sentAt = 55 }, 60)
+	eq(o:BookMoney(s, 900, 61, { mail = true }), "ah-refund", "outbid refund sent after the bid")
+	R = build(s)
+	eq(R.net, 1900, "bid and refund cancel")
+	eq(R.ah.pendingBuys, 0, "refunded bid no longer pending")
+	eq(R.ah.prior, 5000 + 3800 + 1425 + 700, "excluded owned-stock cash reported")
+	checkReplay(s, "prior AH cash")
+end)
+
+test("ordinary mail, identical invoices, repeated takes and bought-before-Start deliveries", function()
+	local s, o = fresh({}, 50 * G, 0)
+	o.valuer = fixed({ [ORE] = 200 })
+	-- Two identical purchases of 10 ore for 2000 each, then three identical buyer mails.
+	o:BookMoney(s, -2000, 10, { auction = true, buyAt = 10, buy = { itemID = ORE, qty = 10 } })
+	o:BookMoney(s, -2000, 12, { auction = true, buyAt = 12, buy = { itemID = ORE, qty = 10 } })
+	local function invoice(t)
+		o:MailTake({ kind = "buyer", paid = 2000, count = 10, name = "Iron Ore", items = { [ORE] = 10 }, sentAt = t - 5 }, t)
+	end
+	invoice(20)
+	invoice(20) -- the same row clicked twice: one delivery follows
+	settle(o, s, { [ORE] = 10 }, 21, { mail = true })
+	invoice(30)
+	settle(o, s, { [ORE] = 20 }, 31, { mail = true })
+	invoice(40) -- a third identical mail: no debit left to match
+	settle(o, s, { [ORE] = 30 }, 41, { mail = true })
+	local it = s.items[ORE]
+	eq(it.inBy["ah-purchase"], 20, "two deliveries pair with the two recorded debits")
+	eq(it.inBy["ah-owned"], 10, "the third is owned stock, not a purchase or free loot")
+	local R = build(s)
+	eq(R.net, -4000 + 20 * 200, "no acquisition cost or income invented for the earlier purchase")
+	eq(R.byID[ORE].acquiredQty, 0, "purchases are not farmed yields")
+	-- Using the owned delivery is a resource cost, like opening stock.
+	o:ExpectOut(ORE, 10, "consumed", 50, nil, nil, { confirmed = true })
+	settle(o, s, { [ORE] = 20 }, 51, {})
+	-- Personal mail: money and items are transfers.
+	o:MailTake({ kind = "mail", money = 300, items = { [HERB] = 2 } }, 60)
+	eq(o:BookMoney(s, 300, 61, { mail = true }), "mail", "personal mail cash is a transfer")
+	settle(o, s, { [ORE] = 20, [HERB] = 2 }, 62, { mail = true })
+	eq(s.items[HERB].inBy.mail, 2, "personal mail item")
+	eq(o:BookMoney(s, 450, 63, { mail = true }), "mail-unresolved", "mailbox cash without a take is unresolved, not a transfer")
+	R = build(s)
+	eq(R.wallet.transfers, 750, "mail and unresolved mailbox cash excluded")
+	eq(R.ah.unresolvedMail, 450, "and the unresolved part reported")
+	eq(R.net, -4000 + 20 * 200 - 10 * 200, "only the used owned ore costs; mail neither earns nor costs")
+	identity(s, { [ORE] = 20, [HERB] = 2 }, "mail kinds")
+	checkReplay(s, "mail kinds")
+end)
+
+test("AH debit and delivery across pause and Stop", function()
+	local s, o = fresh({}, 10 * G, 0)
+	o.valuer = fixed({ [ORE] = 200 })
+	o:BookMoney(s, -2000, 10, { auction = true, buyAt = 10, buy = { itemID = ORE, qty = 10 } })
+	s:Pause(20)
+	o:Reset()
+	-- Delivered while paused: rebased, not a flow.
+	s:Resume(100, { [ORE] = 10 }, 10 * G - 2000)
+	local R = build(s, 200)
+	eq(s.items[ORE].paused, 10, "delivery while paused is outside the run")
+	eq(R.net, -2000, "the paid cash stays; no value invented for the pause")
+	eq(R.ah.pendingBuys, 1, "the boundary is visible as an uncollected purchase")
+	s:Stop(300, { [ORE] = 10 }, 10 * G - 2000)
+	local frozen = build(s, 300).net
+	o:MailTake({ kind = "buyer", paid = 2000, count = 10, name = "Iron Ore", items = { [ORE] = 10 } }, 400)
+	eq(o:BookMoney(s, 5, 401, { mail = true }), nil, "nothing books after Stop")
+	eq(build(s, 500).net, frozen, "the stopped report is not rewritten")
+end)
+
+test("COD purchase, direct AH delivery and late wallet change after a window closes", function()
+	local s, o = fresh({}, 10 * G, 0)
+	o.valuer = fixed({ [ORE] = 200, [GEM] = 5000 })
+	o:MailTake({ kind = "cod", cod = 1500, items = { [ORE] = 5 } }, 10)
+	eq(o:BookMoney(s, -1500, 11, { mail = true }), "cod", "COD payment")
+	settle(o, s, { [ORE] = 5 }, 12, { mail = true })
+	eq(s.items[ORE].inBy.cod, 5, "COD item is a purchase")
+	eq(build(s).net, -1500 + 1000, "cash for an asset")
+	-- A client that puts AH purchases straight into the bags.
+	o:BookMoney(s, -4000, 20, { auction = true, buyAt = 20, buy = { itemID = GEM, qty = 1 } })
+	settle(o, s, { [ORE] = 5, [GEM] = 1 }, 21, { auction = true })
+	eq(s.items[GEM].inBy["ah-purchase"], 1, "direct delivery pairs with its debit")
+	-- Late wallet change just after the vendor closed.
+	eq(o:ClassifyMoney(300, 31, { closedAt = { merchant = 30 } }), "vendor-sale", "vendor cash just after closing")
+	eq(o:ClassifyMoney(300, 40, { closedAt = { merchant = 30 } }), "unclassified", "not long after")
+	eq(o:ClassifyMoney(-50, 31, { mail = true, closedAt = { merchant = 30 } }), "mail-unresolved", "an open window wins over a closed one")
+	-- An unidentified AH debit (no hook seen) is still a cost and may pair later.
+	eq(o:BookMoney(s, -700, 50, { auction = true }), "auction", "unidentified AH debit")
+	eq(#s.ahBuys, 1, "kept as a possible purchase")
+	checkReplay(s, "COD and direct")
+end)
+
+test("opening stock used: valued when it leaves, never repriced; failed crafts cost nothing", function()
+	local s, o = fresh({ [CLOTH] = 10, [HERB] = 3 }, 0, 0)
+	o.valuer = fixed({ [CLOTH] = 100 })
+	o:CastSucceeded("craft", 10, { profession = "Tailoring" })
+	-- The bag drop is seen inside the craft window but settles after it.
+	o:Reconcile(s, { [CLOTH] = 4, [HERB] = 3 }, 14, {})
+	o:Reconcile(s, { [CLOTH] = 4, [HERB] = 3 }, 17, {})
+	eq(s.items[CLOTH].outBy["craft-input"], 6, "witnessed craft input after the window")
+	local R1 = Report.Build(s, env({ [CLOTH] = 50 }, nil, { now = 60 }))
+	local R2 = Report.Build(s, env({ [CLOTH] = 99999 }, nil, { now = 60 }))
+	eq(R1.byID[CLOTH].contribution, -600, "valued at the 100 captured when it left")
+	eq(R2.byID[CLOTH].contribution, -600, "a later quote does not reprice it")
+	-- A failed craft or a use that never happened changes nothing.
+	o:CastSucceeded("craft", 30, {})
+	o:CastFailed("craft")
+	o:ExpectOut(HERB, 1, "consumed", 30, nil, 3, {})
+	settle(o, s, { [CLOTH] = 4, [HERB] = 3 }, 40, {})
+	eq(s:Expected(HERB), 3, "no herb booked out")
+	eq(build(s).net, -600, "no loss for the failed attempts")
+	-- An old run's draw without a captured value still follows the env quote.
+	local old = fresh({ [CLOTH] = 2 }, 0, 0)
+	old:Out(CLOTH, 2, "consumed", { at = 5 })
+	eq(Report.Build(old, env({ [CLOTH] = 1000 }, nil, { now = 60 })).byID[CLOTH].contribution, -2 * 950, "uncaptured draws keep their original semantics")
+	checkReplay(s, "opening captured")
+end)
+
+------------------------------------------------------------------------------
+-- 18. Review: delayed deliveries, combined collections, matching evidence
+------------------------------------------------------------------------------
+
+test("mail items arriving after the mailbox closed keep their mail evidence", function()
+	local s, o = fresh({}, 10 * G, 0)
+	o.valuer = fixed({ [ORE] = 200, [LEATHER] = 950 })
+	-- Bought before Start (no debit): taken, mailbox closed, bags update later.
+	o:MailTake({ kind = "buyer", paid = 3000, count = 10, name = "Iron Ore", items = { [ORE] = 10 }, sentAt = -86400 }, 10)
+	settle(o, s, { [ORE] = 10 }, 14, { closedAt = { mail = 11 } })
+	eq(s.items[ORE].inBy["ah-owned"], 10, "late delivery is still the AH delivery, not Unknown source")
+	eq(s.items[ORE].inBy.unknown, nil, "nothing under Unknown source")
+	eq(build(s).net, 0, "an earlier purchase adds no earnings")
+	-- A receipt line after the mailbox closed: same evidence.
+	o:MailTake({ kind = "mail", items = { [LEATHER] = 2 } }, 20)
+	o:Receipt(s, { itemID = LEATHER, qty = 2, link = "item:" .. LEATHER, kind = "pushed", identity = "loot:m1" }, 25, {})
+	eq(s.items[LEATHER].inBy.mail, 2, "late personal mail receipt stays a transfer")
+	-- Once the take has expired the item is unexplained again, as before.
+	o:MailTake({ kind = "mail", items = { [HERB] = 1 } }, 30)
+	settle(o, s, { [ORE] = 10, [LEATHER] = 2, [HERB] = 1 }, 30 + Observer.MAIL_TAKE_TTL + 1, {})
+	eq(s.items[HERB].inBy.unknown, 1, "an expired take explains nothing")
+	eq(build(s).net, INFO[HERB].sellPrice, "only the unexplained herb is valued (vendor 50)")
+	checkReplay(s, "late mail")
+end)
+
+test("several collections in one wallet update, in either order, without duplicates", function()
+	local s, o = fresh({}, 0, 0)
+	o.valuer = fixed({ [LEATHER] = 950 })
+	o.resolveName = byName
+	o:Receipt(s, { itemID = LEATHER, qty = 3, link = "item:" .. LEATHER, kind = "loot", identity = "loot:c" }, 1, {})
+	s:AuctionPosted({ itemID = LEATHER, qty = 1, unit = 100 }, 5)
+	s:AuctionPosted({ itemID = LEATHER, qty = 2, unit = 100 }, 6)
+	settle(o, s, {}, 6, { auction = true })
+	-- Two sales collected (95 and 190 after the cut), one 285 wallet update.
+	o:MailTake({ kind = "seller", money = 95, gross = 100, count = 1, name = "Thick Leather" }, 50)
+	o:MailTake({ kind = "seller", money = 190, gross = 200, count = 2, name = "Thick Leather" }, 51)
+	eq(o:BookMoney(s, 285, 52, { mail = true }), "ah-sale", "one update settles both collections")
+	eq(s.money.inBy["ah-sale"], 285, "cash booked once")
+	eq(s.money.inBy.mail, nil, "no neutral mail left over")
+	eq(s:Listed(LEATHER), 0, "both listings settled")
+	eq(build(s).net, 285, "three copies replaced by their proceeds")
+	-- Identical collections: two mails of 50 each, updates arriving after the mailbox closed.
+	local s2, o2 = fresh({}, 0, 0)
+	o2.valuer, o2.resolveName = fixed({ [LEATHER] = 950 }), byName
+	o2:Receipt(s2, { itemID = LEATHER, qty = 2, link = "item:" .. LEATHER, kind = "loot", identity = "loot:d" }, 1, {})
+	s2:AuctionPosted({ itemID = LEATHER, qty = 1, unit = 50 }, 5)
+	s2:AuctionPosted({ itemID = LEATHER, qty = 1, unit = 50 }, 5)
+	settle(o2, s2, {}, 6, { auction = true })
+	for _, t in ipairs({ 50, 51 }) do
+		o2:MailTake({ kind = "seller", money = 50, gross = 50, count = 1, name = "Thick Leather" }, t)
+	end
+	eq(o2:BookMoney(s2, 50, 52, { closedAt = { mail = 51 } }), "ah-sale", "first of two identical collections")
+	eq(o2:BookMoney(s2, 50, 60, {}), "ah-sale", "the second arrives later, mailbox closed")
+	eq(s2.money.inBy["ah-sale"], 100, "each identical collection counted once")
+	eq(o2:BookMoney(s2, 50, 61, {}), "unclassified", "a third equal amount has no take left")
+	eq(s2:Listed(LEATHER), 0, "both settled")
+	-- A personal mail and a sale combined: each keeps its own category.
+	local s3, o3 = fresh({}, 0, 0)
+	o3.valuer, o3.resolveName = fixed({ [LEATHER] = 950 }), byName
+	o3:Receipt(s3, { itemID = LEATHER, qty = 1, link = "item:" .. LEATHER, kind = "loot", identity = "loot:e" }, 1, {})
+	s3:AuctionPosted({ itemID = LEATHER, qty = 1, unit = 400 }, 5)
+	settle(o3, s3, {}, 6, { auction = true })
+	o3:MailTake({ kind = "mail", money = 1000 }, 50)
+	o3:MailTake({ kind = "seller", money = 380, gross = 400, count = 1, name = "Thick Leather" }, 51)
+	o3:BookMoney(s3, 1380, 52, { mail = true })
+	check(s3.money.inBy.mail == 1000 and s3.money.inBy["ah-sale"] == 380, "combined update split by take")
+	eq(build(s3).net, 380, "only the sale earns")
+	checkReplay(s, "combined")
+	checkReplay(s2, "identical")
+	checkReplay(s3, "mixed combined")
+end)
+
+test("old mail with an equal amount or the same item name is not this session's transaction", function()
+	local s, o = fresh({}, 50 * G, 1000000)
+	o.valuer = fixed({ [ORE] = 200, [LEATHER] = 950 })
+	o.resolveName = byName
+	-- A bid this session (no item known) for 2000, and an older mail for 2000.
+	o:BookMoney(s, -2000, 1000010, { auction = true, buyAt = 1000010, buy = {} })
+	o:MailTake({ kind = "buyer", paid = 2000, count = 10, name = "Iron Ore", items = { [ORE] = 10 }, sentAt = 1000010 - 2 * 86400 }, 1000020)
+	settle(o, s, { [ORE] = 10 }, 1000021, { mail = true })
+	eq(s.items[ORE].inBy["ah-owned"], 10, "older mail is owned stock, not the new bid's delivery")
+	eq(#s.ahBuys, 1, "the bid stays an explicit unmatched payment")
+	eq(build(s, 1000100).ah.pendingBuys, 1, "and the report says so")
+	-- Same amount, no sent-time and no item on either side: unresolved too.
+	o:MailTake({ kind = "buyer", paid = 2000, count = 10, name = "Iron Ore", items = { [ORE] = 10 } }, 1000030)
+	settle(o, s, { [ORE] = 20 }, 1000031, { mail = true })
+	eq(s.items[ORE].inBy["ah-owned"], 20, "an equal amount alone is no identity")
+	eq(#s.ahBuys, 1, "still unmatched")
+	-- The real delivery, sent after the bid, pairs.
+	o:MailTake({ kind = "buyer", paid = 2000, count = 10, name = "Iron Ore", items = { [ORE] = 10 }, sentAt = 1000012 }, 1000040)
+	settle(o, s, { [ORE] = 30 }, 1000041, { mail = true })
+	eq(s.items[ORE].inBy["ah-purchase"], 10, "mail sent after the debit is its delivery")
+	eq(#s.ahBuys, 0, "matched once")
+	-- A sale invoice for a listing older than this session's, same item and price.
+	o:Receipt(s, { itemID = LEATHER, qty = 1, link = "item:" .. LEATHER, kind = "loot", identity = "loot:o" }, 1000050, {})
+	s:AuctionPosted({ itemID = LEATHER, qty = 1, unit = 500 }, 1000060)
+	settle(o, s, { [ORE] = 30 }, 1000061, { auction = true })
+	o:MailTake({ kind = "seller", money = 475, gross = 500, count = 1, name = "Thick Leather", sentAt = 1000060 - 86400 }, 1000070)
+	eq(o:BookMoney(s, 475, 1000071, { mail = true }), "ah-prior", "a sale mailed before this listing existed is not its sale")
+	eq(s:Listed(LEATHER), 1, "listing stays open")
+	-- A listing recorded without a price needs the mail's age.
+	s:AuctionPosted({ itemID = LEATHER, qty = 1 }, 1000080)
+	s.ahListings[1].left = 0
+	o:MailTake({ kind = "seller", money = 600, gross = 640, count = 1, name = "Thick Leather" }, 1000090)
+	eq(o:BookMoney(s, 600, 1000091, { mail = true }), "ah-prior", "no price and no age: unresolved")
+	o:MailTake({ kind = "seller", money = 600, gross = 640, count = 1, name = "Thick Leather", sentAt = 1000085 }, 1000092)
+	eq(o:BookMoney(s, 600, 1000093, { mail = true }), "ah-sale", "mail sent after the listing settles it")
+	eq(s:Listed(LEATHER), 0, "settled once")
+	checkReplay(s, "matching evidence")
+end)
+
+------------------------------------------------------------------------------
+-- 19. Second review: no timing-only identity, uncertain dates, bulk mail
+------------------------------------------------------------------------------
+
+test("a direct AH delivery needs the debit's item; timing alone matches nothing", function()
+	local s, o = fresh({}, 10 * G, 0)
+	o.valuer = fixed({ [GEM] = 5000, [ORE] = 200 })
+	o:BookMoney(s, -4000, 20, { auction = true, buyAt = 20, buy = {} }) -- item unknown
+	settle(o, s, { [GEM] = 1 }, 21, { auction = true })
+	eq(s.items[GEM].inBy["ah-owned"], 1, "an untyped debit seconds earlier is not this item's payment")
+	eq(#s.ahBuys, 1, "the debit stays unmatched and reported")
+	eq(build(s).net, -4000, "no value invented for the unmatched pair")
+	-- A debit naming another item does not match either.
+	o:BookMoney(s, -1000, 30, { auction = true, buyAt = 30, buy = { itemID = ORE, qty = 5 } })
+	settle(o, s, { [GEM] = 2 }, 31, { auction = true })
+	eq(s.items[GEM].inBy["ah-owned"], 2, "item mismatch stays unmatched")
+	eq(#s.ahBuys, 2, "both debits still open")
+	checkReplay(s, "direct delivery")
+end)
+
+test("mail dated even slightly before the payment or listing stays unresolved", function()
+	local s, o = fresh({}, 10 * G, 0)
+	o.valuer = fixed({ [ORE] = 200, [LEATHER] = 950 })
+	o.resolveName = byName
+	o:BookMoney(s, -2000, 1000, { auction = true, buyAt = 1000, buy = {} })
+	o:MailTake({ kind = "buyer", paid = 2000, count = 10, name = "Iron Ore", items = { [ORE] = 10 }, sentAt = 1000 - 600 }, 1010)
+	settle(o, s, { [ORE] = 10 }, 1011, { mail = true })
+	eq(s.items[ORE].inBy["ah-owned"], 10, "a mail 10 minutes older than the bid is not its delivery")
+	eq(#s.ahBuys, 1, "bid unmatched")
+	o:MailTake({ kind = "refund", money = 2000, sentAt = 999 }, 1020)
+	eq(o:BookMoney(s, 2000, 1021, { mail = true }), "ah-prior", "a refund mailed a second before the bid is not its refund")
+	-- Listing without a price: a sale mailed 10 minutes before it is not its sale.
+	o:Receipt(s, { itemID = LEATHER, qty = 1, link = "item:" .. LEATHER, kind = "loot", identity = "loot:x" }, 1030, {})
+	s:AuctionPosted({ itemID = LEATHER, qty = 1 }, 1040)
+	settle(o, s, { [ORE] = 10 }, 1041, { auction = true })
+	o:MailTake({ kind = "seller", money = 900, gross = 950, count = 1, name = "Thick Leather", sentAt = 1040 - 600 }, 1050)
+	eq(o:BookMoney(s, 900, 1051, { mail = true }), "ah-prior", "older sale mail does not settle the newer listing")
+	eq(s:Listed(LEATHER), 1, "listing stays open")
+	-- The same with a price that fits is still ruled out by the older date.
+	s:AuctionPosted({ itemID = LEATHER, qty = 1, unit = 950 }, 1060)
+	o:MailTake({ kind = "seller", money = 900, gross = 950, count = 1, name = "Thick Leather", sentAt = 1035 }, 1070)
+	eq(o:BookMoney(s, 900, 1071, { mail = true }), "ah-prior", "a fitting price cannot override an older mail")
+	eq(s:Listed(LEATHER), 1, "still listed")
+	checkReplay(s, "uncertain dates")
+end)
+
+test("bulk collections: thirteen or more sales in one wallet update", function()
+	local s, o = fresh({}, 0, 0)
+	o.valuer = fixed({ [LEATHER] = 90 })
+	o.resolveName = byName
+	o:Receipt(s, { itemID = LEATHER, qty = 20, link = "item:" .. LEATHER, kind = "loot", identity = "loot:b" }, 1, {})
+	for i = 1, 20 do
+		s:AuctionPosted({ itemID = LEATHER, qty = 1, unit = 100 }, 2)
+	end
+	settle(o, s, {}, 3, { auction = true })
+	for i = 1, 13 do
+		o:MailTake({ kind = "seller", money = 100, gross = 100, count = 1, name = "Thick Leather" }, 10 + i)
+	end
+	eq(o:BookMoney(s, 1300, 30, { mail = true }), "ah-sale", "13 collections in one update")
+	eq(s.money.inBy["ah-sale"], 1300, "all sale income booked once")
+	eq(s.money.inBy["mail-unresolved"], nil, "nothing left unresolved")
+	eq(s:Listed(LEATHER), 7, "13 copies settled")
+	-- Twenty more, collected as two updates of 700 and 1300 (also personal mail between).
+	for i = 1, 7 do
+		o:MailTake({ kind = "seller", money = 100, gross = 100, count = 1, name = "Thick Leather" }, 40 + i)
+	end
+	o:MailTake({ kind = "mail", money = 5 }, 48)
+	eq(o:BookMoney(s, 705, 49, { mail = true }), "mail", "a run including personal mail keeps each category")
+	check(s.money.inBy["ah-sale"] == 2000 and s.money.inBy.mail == 5, "seven more sales and the personal 5")
+	eq(s:Listed(LEATHER), 0, "all twenty settled")
+	-- Unexplained mailbox cash with takes pending is reported, not a transfer.
+	o:MailTake({ kind = "seller", money = 100, gross = 100, count = 1, name = "Thick Leather" }, 50)
+	eq(o:BookMoney(s, 150, 51, { mail = true }), "mail-unresolved", "an amount no takes add up to")
+	local R = build(s)
+	eq(R.ah.unresolvedMail, 150, "reported as unresolved")
+	eq(R.net, 2000 - 20 * 90 + 20 * 90, "net: actual sale cash only; unresolved cash excluded")
+	-- A large batch still costs at most one pass per run start (no exhaustive search).
+	local o2 = Observer.New()
+	for i = 1, 200 do
+		o2:MailTake({ kind = "mail", money = 7 }, 100)
+	end
+	local takes = o2:MatchTakes(1400, 101)
+	eq(takes and #takes, 200, "200 collections combined")
+	checkReplay(s, "bulk")
+end)
+
+------------------------------------------------------------------------------
+-- 20. Third review: one bulk delivery from several mails
+------------------------------------------------------------------------------
+
+test("a combined bag delivery is split across its mails' sources", function()
+	local s, o = fresh({}, 10 * G, 0)
+	o.valuer = fixed({ [ORE] = 100 })
+	-- 10 ore bought this session (item named), 10 ore from an alt, collected together.
+	o:BookMoney(s, -1000, 10, { auction = true, buyAt = 10, buy = { itemID = ORE, qty = 10 } })
+	o:MailTake({ kind = "buyer", paid = 1000, count = 10, name = "Iron Ore", items = { [ORE] = 10 } }, 20)
+	o:MailTake({ kind = "mail", items = { [ORE] = 10 } }, 21)
+	settle(o, s, { [ORE] = 20 }, 22, { mail = true })
+	local it = s.items[ORE]
+	eq(it.inBy["ah-purchase"], 10, "ten bought")
+	eq(it.inBy.mail, 10, "ten from personal mail")
+	check(not o:AwaitingMail(ORE, 22), "both mails' evidence used")
+	eq(build(s).net, 0, "-1000 cash + 10 x 100 bought; the personal ten are neutral")
+	-- Two purchases of the same item, delivered in one update, plus a return.
+	o:BookMoney(s, -500, 30, { auction = true, buyAt = 30, buy = { itemID = ORE, qty = 5 } })
+	o:BookMoney(s, -600, 31, { auction = true, buyAt = 31, buy = { itemID = ORE, qty = 5 } })
+	o:MailTake({ kind = "buyer", paid = 500, count = 5, name = "Iron Ore", items = { [ORE] = 5 } }, 40)
+	o:MailTake({ kind = "buyer", paid = 600, count = 5, name = "Iron Ore", items = { [ORE] = 5 } }, 41)
+	o:MailTake({ kind = "buyer", paid = 999, count = 3, name = "Iron Ore", items = { [ORE] = 3 } }, 42) -- no debit
+	settle(o, s, { [ORE] = 33 }, 43, { mail = true })
+	eq(it.inBy["ah-purchase"], 20, "both same-item purchases paired, each with its own debit")
+	eq(it.inBy["ah-owned"], 3, "the unpaid third stays owned stock")
+	eq(#(s.ahBuys or {}), 0, "no debit left")
+	eq(build(s).net, -1000 - 1100 + 20 * 100, "cash for 20 bought ore and their value only")
+	-- More bags than the mails hold: the excess is ordinary mail, not a purchase.
+	o:MailTake({ kind = "mail", items = { [ORE] = 2 } }, 50)
+	settle(o, s, { [ORE] = 37 }, 51, { mail = true })
+	eq(it.inBy.mail, 14, "2 from the take, 2 more with only the mailbox open")
+	identity(s, { [ORE] = 37 }, "split delivery")
+	checkReplay(s, "split delivery")
+end)
+
+test("late receipt lines after a split bag delivery are not counted again", function()
+	local s, o = fresh({}, 10 * G, 0)
+	o.valuer = fixed({ [ORE] = 100 })
+	o:BookMoney(s, -1000, 10, { auction = true, buyAt = 10, buy = { itemID = ORE, qty = 10 } })
+	o:MailTake({ kind = "buyer", paid = 1000, count = 10, name = "Iron Ore", items = { [ORE] = 10 } }, 20)
+	o:MailTake({ kind = "mail", items = { [ORE] = 10 } }, 21)
+	settle(o, s, { [ORE] = 20 }, 22, { mail = true })
+	-- The two "You receive item" lines arrive after the bags settled.
+	local function line(id, t, q)
+		return o:Receipt(s, { itemID = ORE, qty = q or 10, link = "item:" .. ORE, kind = "pushed", identity = "loot:" .. id }, t, {})
+	end
+	line("r1", 26)
+	line("r2", 27)
+	local it = s.items[ORE]
+	check(it.inBy["ah-purchase"] == 10 and it.inBy.mail == 10 and s:Expected(ORE) == 20, "late lines change neither quantity nor source")
+	eq(build(s).net, 0, "no extra value")
+	line("r1", 28) -- the same line again
+	eq(s:Expected(ORE), 20, "repeated line ignored")
+	-- Receipt lines first, bags after: each line books from its own mail.
+	o:BookMoney(s, -700, 40, { auction = true, buyAt = 40, buy = { itemID = ORE, qty = 7 } })
+	o:MailTake({ kind = "buyer", paid = 700, count = 7, name = "Iron Ore", items = { [ORE] = 7 } }, 50)
+	o:MailTake({ kind = "mail", items = { [ORE] = 4 } }, 51)
+	line("r3", 52, 7)
+	line("r4", 52, 4)
+	settle(o, s, { [ORE] = 31 }, 52, {})
+	check(it.inBy["ah-purchase"] == 17 and it.inBy.mail == 14 and s:Expected(ORE) == 31, "lines before bags: 7 bought, 4 personal; the bags add nothing")
+	eq(it.inBy.unknown, nil, "nothing unknown")
+	-- A genuine new item after the delivery window still counts.
+	settle(o, s, { [ORE] = 32 }, 52 + Observer.MAIL_TAKE_TTL + 1, {})
+	eq(it.inBy.unknown, 1, "a later unexplained gain is new")
+	checkReplay(s, "late lines")
+end)
+
 print(("%d passed, %d failed"):format(passed, failed))
 if failed > 0 then
 	os.exit(1)

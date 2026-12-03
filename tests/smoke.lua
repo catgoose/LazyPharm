@@ -285,6 +285,42 @@ _G.hooksecurefunc = function(a, b, c)
 	end
 end
 
+-- Auction house and mailbox: the calls do nothing here (no transaction is
+-- ever performed); the addon's post-hooks read the inbox row as the client
+-- still shows it when the call returns.
+_G.C_AuctionHouse = {
+	PostItem = function() end,
+	PostCommodity = function() end,
+	PlaceBid = function() end,
+	ConfirmCommoditiesPurchase = function() end,
+}
+_G.AUCTION_EXPIRED_MAIL_SUBJECT = "Auction expired: %s"
+_G.AUCTION_REMOVED_MAIL_SUBJECT = "Auction cancelled: %s"
+_G.AUCTION_OUTBID_MAIL_SUBJECT = "Outbid on %s"
+local inbox = {} -- [row] = { subject, money, cod, items = {{id, n}}, invoice = {type, name, bid, count} }
+local mailNames = { [2589] = "Linen Cloth", [2580] = "Linen Robe" }
+_G.GetInboxHeaderInfo = function(i)
+	local m = inbox[i]
+	if m then
+		return nil, nil, "Sender", m.subject, m.money or 0, m.cod or 0, 30, #(m.items or {})
+	end
+end
+_G.GetInboxInvoiceInfo = function(i)
+	local v = inbox[i] and inbox[i].invoice
+	if v then
+		return v.type, v.name, "Buyer", v.bid, v.bid, 0, 0, 0, 0, 0, v.count
+	end
+end
+_G.GetInboxItem = function(i, a)
+	local it = inbox[i] and inbox[i].items and inbox[i].items[a]
+	if it then
+		return mailNames[it[1]] or "?", it[1], nil, it[2]
+	end
+end
+_G.TakeInboxItem = function() end
+_G.TakeInboxMoney = function() end
+_G.AutoLootMailItem = function() end
+
 -- Character state.
 local money = 50000
 local bags = {} -- [bag] = { [slot] = {itemID, stackCount, hyperlink} }
@@ -347,6 +383,8 @@ local ITEMS = {
 	[14344] = { "Large Brilliant Shard", 3, 55, 20, "", 0, 7, 0, nil },
 	[2772] = { "Iron Ore", 1, 30, 20, "", 150, 7, 0, nil },
 	[3818] = { "Fadeleaf", 1, 32, 20, "", 50, 7, 0, nil },
+	[2589] = { "Linen Cloth", 1, 10, 20, "", 13, 7, 0, nil },
+	[2580] = { "Linen Robe", 1, 12, 1, "INVTYPE_ROBE", 300, 4, 1, 2 },
 }
 local function link(id)
 	return ("|cffffffff|Hitem:%d::::::::60:::::|h[%s]|h|r"):format(id, ITEMS[id] and ITEMS[id][1] or "?")
@@ -368,6 +406,9 @@ _G.C_Item = {
 		end
 	end,
 	RequestLoadItemDataByID = function() end,
+	GetItemID = function(location)
+		return type(location) == "table" and location.itemID or nil
+	end,
 }
 
 local function setBag(id, qty, bag, slot)
@@ -591,12 +632,12 @@ check(s and s.state == "recording" and s:Label() == "Ogre Camp", "start with far
 slash("start")
 check(M.Current() == s, "repeated start cannot reset")
 Panel.Refresh()
-check(P.start:GetText() == "Pause" and P.start:IsEnabled() and P.stop:IsEnabled(), "primary button offers Pause while recording")
+check(P.start.tip[1] == "Pause" and P.start:IsEnabled() and P.stop:IsEnabled(), "primary button offers Pause while recording")
 P.start._scripts.OnClick(P.start)
-check(M.Current() == s and s.state == "paused" and #M.History() == 0 and P.start:GetText() == "Resume", "panel Pause pauses the same run")
+check(M.Current() == s and s.state == "paused" and #M.History() == 0 and P.start.tip[1] == "Resume", "panel Pause pauses the same run")
 check(printed[#printed]:find("^|cff66cc66LazyPharm|r: Paused"), "pause confirmation")
 P.start._scripts.OnClick(P.start)
-check(M.Current() == s and s.state == "recording" and #M.History() == 0 and P.start:GetText() == "Pause", "panel Resume continues the same run")
+check(M.Current() == s and s.state == "recording" and #M.History() == 0 and P.start.tip[1] == "Pause", "panel Resume continues the same run")
 check(P.state:GetText():find("Recording") and P.headValue:GetText():find("warming"), "zero active time shows warming, not a rate")
 check(P.items[1]:IsShown() and P.items[1].name:GetText():find("No items yet"), "no items yet")
 
@@ -728,16 +769,21 @@ do
 		P.recent.label, P.recent.value, P.badge.text }) do
 		check(not fs:IsTruncated(), "panel text fits: " .. tostring(fs:GetText()))
 	end
-	for _, b in ipairs({ P.start, P.stop }) do
-		check(measure(b:GetText(), "GameFontNormal") <= b._w - 12, "panel button text fits: " .. b:GetText())
-	end
 	check(rawget(P, "popout") == nil and rawget(P, "title") == nil, "no Full report button")
-	check(P.start._w == P.stop._w and P.start._point[4] == 8 and P.start._w * 2 + 4 == 300 - 16, "Start and Stop balance the footer")
+	-- Normal's session icons: Mini's set, larger, untemplated, no text, in a row.
+	local nb = { P.start, P.stop, P.clear }
+	for i, btn in ipairs(nb) do
+		check(btn._parent == P.std and rawget(btn, "_template") == nil and btn._text == "" and btn._w == 24 and btn._h == 24
+			and btn._w > P.mini.start._w and btn._point[1] == "BOTTOMLEFT" and btn._point[5] == 8, "Normal session icon, larger than Mini's: " .. i)
+		check(i == 1 or nb[i - 1]._point[4] + nb[i - 1]._w < btn._point[4], "Normal icons do not overlap: " .. i)
+		check(btn._scripts.OnClick == P.mini[({ "start", "stop", "clear" })[i]]._scripts.OnClick, "Normal and Mini share the handler: " .. i)
+	end
 	check(P._w == 300 and P._h <= 210, "panel stays small")
 	headerChecks("Normal: ")
 	-- The overflow line ends above the buttons; rows, badge and recent line do not overlap.
 	local moreBottom = P.more._point[5] - P.more._h
 	local buttonTop = -(P._h - P.start._point[5] - P.start._h)
+	check(-(P._h - P.badge._point[5]) < 0 and P.clear._point[4] + P.clear._w <= 300 - 8, "Normal icons inside the frame")
 	check(moreBottom > buttonTop, "item list and overflow clear the buttons")
 	local recentBottom = P.recent._point[5] - P.recent._h
 	check(recentBottom >= P.badge._point[5] and P.badge._point[5] - P.badge._h >= P.items[1]._point[5], "recent line, badge and item rows do not overlap")
@@ -1279,15 +1325,110 @@ check(printed[#printed]:find("still recording"), "hide explains recording contin
 slash("")
 check(visibleView() == "standard", "/lph recovers the last panel view")
 
+-- Profession leveling through the real handlers and hooks: AH purchase ->
+-- mailbox -> craft -> AH post -> collected sale; mats posted, expired, returned
+-- and vendored; personal mail on a reused row. Only observed wallet and bag
+-- changes book; every item ends sold or used, so the run's estimated net
+-- moves by exactly the economic cash.
+do
+	local net0, wallet0 = M.Build(s).net, s:Wallet()
+	-- Buy 20 linen for 2000 (Auctionator and the native UI call the same API).
+	fire("AUCTION_HOUSE_SHOW")
+	C_AuctionHouse.ConfirmCommoditiesPurchase(2589, 20)
+	money = money - 2000
+	fire("PLAYER_MONEY")
+	fire("AUCTION_HOUSE_CLOSED")
+	check(s.money.outBy["ah-purchase"] == 2000 and #s.ahBuys == 1, "AH purchase debit recorded, delivery pending")
+	check(M.Build(s).ah.pendingBuys == 1, "report shows the uncollected purchase")
+	-- The invoice in the inbox: viewing it books nothing.
+	fire("MAIL_SHOW")
+	inbox[1] = { subject = "Auction won: Linen Cloth", items = { { 2589, 20 } }, invoice = { type = "buyer", name = "Linen Cloth", bid = 2000, count = 20 } }
+	fire("MAIL_INBOX_UPDATE")
+	tick(4)
+	check(s.items[2589] == nil, "inbox contents are not collected")
+	TakeInboxItem(1, 1)
+	inbox[1] = nil
+	setBag(2589, 20, 3, 1)
+	fire("BAG_UPDATE_DELAYED")
+	tick(4)
+	check(s.items[2589].inBy["ah-purchase"] == 20 and #s.ahBuys == 0, "mailed delivery is the in-session AH purchase")
+	-- Row 1 is reused by a personal mail with money.
+	inbox[1] = { subject = "from my alt", money = 500 }
+	TakeInboxMoney(1)
+	inbox[1] = nil
+	money = money + 500
+	fire("PLAYER_MONEY")
+	check(s.money.inBy.mail == 500, "personal mail on a reused row stays a transfer")
+	fire("MAIL_CLOSED")
+	-- Craft one robe from 10 linen.
+	fire("TRADE_SKILL_SHOW")
+	fire("UNIT_SPELLCAST_SUCCEEDED", "player", "cast-robe", 7623)
+	chatLoot("You create: " .. link(2580) .. ".")
+	setBag(2589, 10, 3, 1)
+	setBag(2580, 1, 3, 2)
+	fire("BAG_UPDATE_DELAYED")
+	tick(4)
+	fire("TRADE_SKILL_CLOSE")
+	check(s.items[2589].outBy["craft-input"] == 10 and s.items[2580].inBy.crafting == 1, "craft: inputs out once, output in once")
+	-- Post the robe and the other 10 linen; deposits cost, listings stay owned.
+	fire("AUCTION_HOUSE_SHOW")
+	C_AuctionHouse.PostItem({ itemID = 2580 }, 12, 1, nil, 5000)
+	money = money - 60
+	fire("PLAYER_MONEY")
+	C_AuctionHouse.PostCommodity({ itemID = 2589 }, 12, 10, 30)
+	money = money - 15
+	fire("PLAYER_MONEY")
+	setBag(2580, 0, 3, 2)
+	setBag(2589, 0, 3, 1)
+	fire("BAG_UPDATE_DELAYED")
+	tick(4)
+	fire("AUCTION_HOUSE_CLOSED")
+	check(s.money.outBy["ah-deposit"] == 75, "deposits classified")
+	check(#s.ahListings == 2 and s.ahListings[1].id == 2580 and s.ahListings[1].buyout == 5000 and s.ahListings[2].unit == 30, "post calls record the listings")
+	check(s:Listed(2580) == 1 and s:Listed(2589) == 10, "posted copies listed, not sold or lost")
+	-- The robe sells: collect 4810 (net of the cut, deposit back); the linen expires.
+	fire("MAIL_SHOW")
+	inbox[1] = { subject = "Auction successful: Linen Robe", money = 4810, invoice = { type = "seller", name = "Linen Robe", bid = 5000, count = 1 } }
+	inbox[2] = { subject = "Auction expired: Linen Cloth", items = { { 2589, 10 } } }
+	AutoLootMailItem(1)
+	inbox[1] = inbox[2]
+	inbox[2] = nil
+	money = money + 4810
+	fire("PLAYER_MONEY")
+	check(s.money.inBy["ah-sale"] == 4810 and s.items[2580].ahSold == 1 and s:Listed(2580) == 0, "collected sale settles the listed robe")
+	AutoLootMailItem(1)
+	inbox[1] = nil
+	fire("MAIL_CLOSED") -- the returned items land after the mailbox closed
+	tick(2)
+	setBag(2589, 10, 3, 1)
+	fire("BAG_UPDATE_DELAYED")
+	tick(4)
+	check(s.items[2589].inBy["ah-return"] == 10 and s:Listed(2589) == 0, "expired listing returned to its lots")
+	-- Vendor the returned linen.
+	fire("MERCHANT_SHOW")
+	setBag(2589, 0, 3, 1)
+	money = money + 130
+	fire("PLAYER_MONEY")
+	fire("BAG_UPDATE_DELAYED")
+	tick(4)
+	fire("MERCHANT_CLOSED")
+	local R = M.Build(s)
+	check(R.byID[2589].contribution == 0 and R.byID[2580].contribution == 0, "every linen and robe copy valued in and out once")
+	check(R.net - net0 == -2000 - 75 + 4810 + 130, "estimated net moves by the economic cash only")
+	check(s:Wallet() - wallet0 == -2000 + 500 - 75 + 4810 + 130 and s:Wallet() == money, "wallet identity holds")
+	check(R.byID[2589].acquiredQty == 0 and R.byID[2580].acquiredQty == 1, "bought mats are not a farmed yield; the crafted robe is")
+	check(s:Expected(2589) == 0 and s:Expected(2580) == 0, "inventory identity holds")
+end
+
 -- Pause, resume, stop.
 slash("pause")
 check(s.state == "paused", "paused")
 Panel.Refresh()
-check(P.start:GetText() == "Resume" and P.start:IsEnabled() and P.stop:IsEnabled(), "panel offers Resume while paused")
+check(P.start.tip[1] == "Resume" and P.start:IsEnabled() and P.stop:IsEnabled(), "panel offers Resume while paused")
 setBag(4304, 0, 1, 1) -- mailed while paused
 P.start._scripts.OnClick(P.start)
 check(s.state == "recording" and s.items[4304].paused == -5, "resume rebased")
-check(P.start:GetText() == "Pause" and P.start:IsEnabled(), "panel back to recording")
+check(P.start.tip[1] == "Pause" and P.start:IsEnabled(), "panel back to recording")
 slash("note Ganked at the bonfire")
 slash("gank")
 check(#s.notes == 2, "notes")
@@ -1298,7 +1439,7 @@ LazyPharmFrame:Hide()
 P.stop._scripts.OnClick(P.stop)
 local stoppedAt = s.stoppedAt
 check(s.state == "stopped" and P:IsShown() and not LazyPharmFrame:IsShown(), "panel Stop keeps the panel, does not open the report")
-check(P.state:GetText():find("Stopped") and not P.stop:IsEnabled() and P.start:GetText() == "Start", "panel shows the stopped run")
+check(P.state:GetText():find("Stopped") and not P.stop:IsEnabled() and P.start.tip[1] == "Start", "panel shows the stopped run")
 P.stop._scripts.OnClick(P.stop)
 check(s.stoppedAt == stoppedAt and s.state == "stopped", "Stop applies once")
 check(s.items[5000].inBy.unknown == 1, "settling residual booked before the freeze")
@@ -1532,7 +1673,7 @@ Panel.SetMode("standard")
 check(P:IsShown() and P._point[1] == "TOPLEFT" and P._point[3] == "BOTTOMLEFT" and P._point[4] == 333 and P._point[5] == 444, "reload restores panel visibility and position")
 check(not LazyPharmFrame:IsShown(), "reload does not open the report")
 Panel.Refresh()
-check(P.state:GetText():find("Paused") and P.start:GetText() == "Resume", "reloaded panel shows the paused run")
+check(P.state:GetText():find("Paused") and P.start.tip[1] == "Resume", "reloaded panel shows the paused run")
 check(LazyPharmDB.settings.disenchant == nil, "retired Disenchant flag dropped on reload")
 check(not M.AcquisitionValue(15001, link(15001)).deOn, "after reload the current character's spells decide, not an old flag")
 do
@@ -1739,10 +1880,16 @@ do
 	check(shown["Iron Ore"] and shown["Mana Potion"], "gathered and created items on the panel")
 end
 
--- Mini session controls: Start/Pause/Resume, Stop and Clear without leaving Mini.
-do
+-- Session controls: Mini and Normal offer the same Start/Pause/Resume, Stop
+-- and Clear icons with the same handlers and state; only the size differs.
+local function lifecycle(mode)
 	local F = UI.Format
-	local mini, b = P.mini, P.mini.body
+	local V = mode == "mini" and "Mini" or "Normal"
+	local function viewOf()
+		return mode == "mini" and P.mini or P.std
+	end
+	local view, b = viewOf(), P.mini.body
+	local size = mode == "mini" and 20 or 24
 	local function click(btn)
 		btn._scripts.OnClick(btn)
 	end
@@ -1761,153 +1908,170 @@ do
 		end
 		return btn:IsEnabled() == on and btn._disabledTex == SQUARE_OFF
 	end
-	-- What the controls offer: primary action, Stop enabled, Clear enabled.
+	-- What the controls offer, identically in both views: primary action, Stop
+	-- enabled, Clear enabled, and the same hover labels.
 	local function offers(label, stopOn, clearOn, msg)
 		local pausing = label == "Pause"
-		local art = mini.start._normalTex == (pausing and SQUARE_UP or PLAY_UP)
-		local bars = 0
-		for _, t in ipairs(mini.start._textures) do
-			if t._shown then
-				bars = bars + 1
+		local ok = true
+		for _, v in ipairs({ P.mini, P.std }) do
+			local art = v.start._normalTex == (pausing and SQUARE_UP or PLAY_UP)
+			local bars = 0
+			for _, t in ipairs(v.start._textures) do
+				if t._shown then
+					bars = bars + 1
+				end
 			end
+			ok = ok and art and bars == (pausing and 2 or 0) and hintText(v.start) == label and v.start:IsEnabled()
+				and looks(v.stop, stopOn) and looks(v.clear, clearOn) and hintText(v.stop) == "Stop" and hintText(v.clear) == "Clear"
+				and table.concat(v.clear.tip, " ") == table.concat(P.mini.clear.tip, " ") and table.concat(v.stop.tip, " ") == table.concat(P.mini.stop.tip, " ")
 		end
-		check(art and bars == (pausing and 2 or 0) and hintText(mini.start) == label and mini.start:IsEnabled()
-			and looks(mini.stop, stopOn) and looks(mini.clear, clearOn)
-			and P.start:GetText() == label and P.stop:IsEnabled() == stopOn, msg)
+		check(ok, V .. ": " .. msg)
 	end
 	slash("")
-	Panel.SetMode("mini")
+	Panel.SetMode(mode)
 	local point = ns.Copy(LazyPharmDB.ui.panel.point)
-	local function stillMini(msg)
+	local function stillView(msg)
 		local pp = LazyPharmDB.ui.panel.point
-		check(visibleView() == "mini" and LazyPharmDB.ui.panel.shown and pp[3] == point[3] and pp[4] == point[4], msg .. ": Mini stays, anchor kept")
+		check(visibleView() == mode and LazyPharmDB.ui.panel.shown and (pp == point or (pp[3] == point[3] and pp[4] == point[4])), V .. " " .. msg .. ": view stays, anchor kept")
 	end
 
-	-- Layout: three icons in a row below the body, inside the frame, sized and
-	-- highlighted like the header's + and gear, with no text.
-	local buttons = { mini.start, mini.stop, mini.clear }
-	local bodyBottom = b._point[5] - b._h
+	-- Layout: three icons in a row at the bottom, inside the frame, highlighted
+	-- like the header's + and gear, with no text.
+	local buttons = { view.start, view.stop, view.clear }
+	local bodyBottom = mode == "mini" and (b._point[5] - b._h) or (P.more._point[5] - P.more._h)
 	for i, btn in ipairs(buttons) do
 		local x, y = btn._point[4], btn._point[5]
-		check(btn._point[1] == "BOTTOMLEFT" and x >= 8 and x + btn._w <= P._w - 8 and y >= 8, "Mini control inside the frame: " .. i)
-		check(-(P._h - y - btn._h) <= bodyBottom, "Mini control below the click-to-expand body: " .. i)
-		check(i == 1 or buttons[i - 1]._point[4] + buttons[i - 1]._w < x, "Mini controls do not overlap: " .. i)
-		check(btn._parent == mini and btn._scripts.OnEnter, "Mini control hovers and hides with Mini: " .. i)
-		check(rawget(btn, "_template") == nil and btn._text == "" and btn._w == 20 and btn._h == 20 and btn._w == P.expand._w and btn._h == P.settings._h,
-			"Mini control is an untemplated 20 x 20 icon with no label: " .. i)
+		check(btn._point[1] == "BOTTOMLEFT" and x >= 8 and x + btn._w <= P._w - 8 and y >= 8, V .. " control inside the frame: " .. i)
+		check(-(P._h - y - btn._h) <= bodyBottom, V .. " control below the body: " .. i)
+		check(i == 1 or buttons[i - 1]._point[4] + buttons[i - 1]._w < x, V .. " controls do not overlap: " .. i)
+		check(btn._parent == view and btn._scripts.OnEnter, V .. " control hovers and hides with its view: " .. i)
+		check(rawget(btn, "_template") == nil and btn._text == "" and btn._w == size and btn._h == size,
+			V .. " control is an untemplated icon with no label: " .. i)
 		check(btn._highlightTex == P.expand._highlightTex and btn._highlightTex == "Interface\\Buttons\\ButtonHilight-Square" and btn._highlightMode == "ADD",
-			"Mini control highlights like +: " .. i)
-		check(btn._motionWhileDisabled == true, "disabled Mini control still hovers: " .. i)
+			V .. " control highlights like +: " .. i)
+		check(btn._motionWhileDisabled == true, "disabled " .. V .. " control still hovers: " .. i)
 	end
-	local square = mini.stop._textures[1]
-	check(mini.stop._normalTex == SQUARE_UP and #mini.stop._textures == 1 and square._colorTex and square._w == square._h,
-		"Stop is a square on the square button")
-	local reset = mini.clear._textures[1]
-	check(mini.clear._normalTex == SQUARE_UP and #mini.clear._textures == 1 and reset._tex == "Interface\\Buttons\\UI-RefreshButton"
-		and rawget(reset, "_colorTex") == nil, "Clear shows the client's refresh arrows, distinct from the Stop square")
-	for _, t in ipairs(mini.start._textures) do
-		check(t._colorTex and t._w < t._h, "pause bars are tall bars")
+	check(P.mini.start._w < P.std.start._w and P.mini.start._scripts.OnClick == P.std.start._scripts.OnClick
+		and P.mini.stop._scripts.OnClick == P.std.stop._scripts.OnClick and P.mini.clear._scripts.OnClick == P.std.clear._scripts.OnClick,
+		"Mini icons smaller than Normal's, same handlers")
+	local square = view.stop._textures[1]
+	check(view.stop._normalTex == SQUARE_UP and #view.stop._textures == 1 and square._colorTex and square._w == square._h,
+		V .. " Stop is a square on the square button")
+	local reset = view.clear._textures[1]
+	check(view.clear._normalTex == SQUARE_UP and #view.clear._textures == 1 and reset._tex == "Interface\\Buttons\\UI-RefreshButton"
+		and rawget(reset, "_colorTex") == nil, V .. " Clear shows the client's refresh arrows, distinct from the Stop square")
+	for _, t in ipairs(view.start._textures) do
+		check(t._colorTex and t._w < t._h, V .. " pause bars are tall bars")
 	end
-	check(bodyBottom <= -P.handle._h, "body stays below the drag header")
 
-	-- Recording: Pause and Resume from Mini, nothing else changes.
+	-- Recording: Pause and Resume, nothing else changes.
 	local cur = M.Current()
 	offers("Pause", true, true, "recording offers Pause, Stop and Clear")
-	click(mini.start)
-	check(cur.state == "paused" and M.Current() == cur, "Mini Pause")
+	click(view.start)
+	check(cur.state == "paused" and M.Current() == cur, V .. " Pause")
 	offers("Resume", true, true, "paused offers Resume")
-	check(hintText(mini.start) == "Resume", "primary hover follows the state")
-	click(mini.start)
-	check(cur.state == "recording" and M.Current() == cur, "Mini Resume")
-	stillMini("pause and resume")
+	click(view.start)
+	check(cur.state == "recording" and M.Current() == cur, V .. " Resume")
+	stillView("pause and resume")
 
 	-- Clear while recording: a settling gain counted once, the run stopped and
 	-- saved, an open history view kept on its run.
 	UI.ViewHistory(1)
 	local viewed, nhist = M.History()[1], #M.History()
-	setBag(4304, 2, 1, 5)
+	-- Bag 1 slot 5 holds the run's leather: +2 while recording, +3 after Clear.
+	local base = mode == "mini" and 0 or 5
+	setBag(4304, base + 2, 1, 5)
 	fire("BAG_UPDATE_DELAYED")
 	local before = cur.items[4304] and cur.items[4304].inBy.unknown or 0
-	check(hintText(mini.clear) == "Clear" and table.concat(mini.clear.tip, " "):find("Save session to history and clear the panel", 1, true), "Clear explains itself")
-	click(mini.clear)
+	check(table.concat(view.clear.tip, " "):find("Save the session to history and return to Idle", 1, true), V .. " Clear explains itself")
+	click(view.clear)
 	check(M.Current() == nil and cur.state == "stopped" and cur.snapshot and cur.summary and M.History()[1] == cur and #M.History() == nhist + 1,
-		"Clear from Recording stops and saves the run")
-	check(cur.items[4304].inBy.unknown == before + 2, "settling gain counted at Clear")
-	check(M.History()[UI.viewIndex] == viewed, "open history view stays on its run")
-	stillMini("Clear")
-	check(P.state:GetText() == "Idle" and b.value:GetText():find("No session") and not b.value:GetText():find("/h", 1, true), "cleared Mini is idle, no invented earnings")
+		V .. " Clear from Recording stops and saves the run")
+	check(cur.items[4304].inBy.unknown == before + 2, V .. " settling gain counted at Clear")
+	check(M.History()[UI.viewIndex] == viewed, V .. " open history view stays on its run")
+	stillView("Clear")
+	if mode == "mini" then
+		check(P.state:GetText() == "Idle" and b.value:GetText():find("No session") and not b.value:GetText():find("/h", 1, true), "cleared Mini is idle, no invented earnings")
+	else
+		check(P.state:GetText() == "Idle" and P.headLabel:GetText() == "No session yet" and P.headValue:GetText() == "", "cleared Normal is idle, no invented earnings")
+	end
 	offers("Start", false, false, "idle offers Start only")
-	check(hintText(mini.stop) == "Stop" and hintText(mini.clear) == "Clear", "disabled Stop and Clear still explain themselves")
 	-- Disabled or repeated actions change nothing.
 	local events0 = #cur.events
-	click(mini.clear)
-	click(mini.stop)
-	check(M.Current() == nil and #M.History() == nhist + 1 and #cur.events == events0, "repeated Clear and Stop do nothing")
+	click(view.clear)
+	click(view.stop)
+	check(M.Current() == nil and #M.History() == nhist + 1 and #cur.events == events0, V .. " repeated Clear and Stop do nothing")
 	-- Nothing records until Start.
-	setBag(4304, 5, 1, 5)
+	setBag(4304, base + 5, 1, 5)
 	fire("BAG_UPDATE_DELAYED")
 	tick(10)
 	chatLoot("You receive loot: " .. link(4304) .. ".")
-	check(M.Current() == nil and cur.items[4304].inBy.unknown == before + 2 and #cur.events == events0, "nothing records after Clear")
+	check(M.Current() == nil and cur.items[4304].inBy.unknown == before + 2 and #cur.events == events0, V .. " nothing records after Clear")
 
 	-- Start from idle: a distinct run with a clean baseline.
-	click(mini.start)
+	click(view.start)
 	local s3 = M.Current()
 	check(s3 and s3 ~= cur and s3.state == "recording" and #M.History() == nhist + 1
-		and s3.items[4304].opening == 5 and not next(s3.items[4304].inBy) and M.Build(s3).net == 0, "Start after Clear: a new run, clean baseline")
+		and s3.items[4304].opening == base + 5 and not next(s3.items[4304].inBy) and M.Build(s3).net == 0, V .. " Start after Clear: a new run, clean baseline")
 	offers("Pause", true, true, "new run offers Pause, Stop and Clear")
-	stillMini("Start")
+	stillView("Start")
 
 	-- Clear while paused.
-	click(mini.start)
-	check(s3.state == "paused", "paused before Clear")
-	click(mini.clear)
-	check(M.Current() == nil and s3.state == "stopped" and M.History()[1] == s3 and #M.History() == nhist + 2, "Clear from Paused")
-	check(M.History()[UI.viewIndex] == viewed, "history view still on its run")
+	click(view.start)
+	check(s3.state == "paused", V .. " paused before Clear")
+	click(view.clear)
+	check(M.Current() == nil and s3.state == "stopped" and M.History()[1] == s3 and #M.History() == nhist + 2, V .. " Clear from Paused")
+	check(M.History()[UI.viewIndex] == viewed, V .. " history view still on its run")
 
-	-- Stop keeps the final figures on Mini; Clear then keeps them frozen.
-	click(mini.start)
+	-- Stop keeps the final figures; Clear then keeps them frozen.
+	click(view.start)
 	local s4 = M.Current()
 	chatLoot("You receive loot: " .. link(4304) .. ".")
 	tick(30)
-	click(mini.stop)
-	check(s4.state == "stopped" and M.Current() == s4 and P.state:GetText():find("Stopped"), "Mini Stop freezes the run")
-	stillMini("Stop")
+	click(view.stop)
+	check(s4.state == "stopped" and M.Current() == s4 and P.state:GetText():find("Stopped"), V .. " Stop freezes the run")
+	stillView("Stop")
 	local R = M.Build(s4)
-	check(b.value:GetText():find(F.goldRate(R.netPerHour), 1, true) == 1 and b.sub:GetText():find(F.gold(R.net, true), 1, true), "stopped Mini keeps the final figures")
+	if mode == "mini" then
+		check(b.value:GetText():find(F.goldRate(R.netPerHour), 1, true) == 1 and b.sub:GetText():find(F.gold(R.net, true), 1, true), "stopped Mini keeps the final figures")
+	else
+		check(P.headValue:GetText():find(F.goldRate(R.netPerHour), 1, true) == 1 and P.sub:GetText():find(F.gold(R.net, true), 1, true), "stopped Normal keeps the final figures")
+	end
 	offers("Start", false, true, "stopped offers Start and Clear")
 	local snap, sum, net = s4.snapshot, s4.summary, R.net
-	click(mini.stop)
-	check(s4.snapshot == snap and #M.History() == nhist + 2, "Stop again does nothing")
-	click(mini.clear)
+	click(view.stop)
+	check(s4.snapshot == snap and #M.History() == nhist + 2, V .. " Stop again does nothing")
+	click(view.clear)
 	check(M.Current() == nil and M.History()[1] == s4 and s4.snapshot == snap and s4.summary == sum and M.Build(s4).net == net
-		and #M.History() == nhist + 3, "Clear of a stopped run keeps its frozen values")
-	check(M.History()[UI.viewIndex] == viewed, "history view still on its run after three saves")
+		and #M.History() == nhist + 3, V .. " Clear of a stopped run keeps its frozen values")
+	check(M.History()[UI.viewIndex] == viewed, V .. " history view still on its run after three saves")
 	UI.viewIndex = nil
 
-	-- Reload after Clear: idle, history kept, Mini restored.
+	-- Reload after Clear: idle, history kept, the view restored.
 	fire("PLAYER_LOGOUT")
 	fire("ADDON_LOADED", "LazyPharm")
 	fire("PLAYER_LOGIN")
 	P = LazyPharmPanel
-	mini = P.mini
-	check(M.Current() == nil and #M.History() == nhist + 3 and M.History()[1] == s4, "reload after Clear: idle, history kept")
-	check(visibleView() == "mini" and P.state:GetText() == "Idle", "reload after Clear restores idle Mini")
-	offers("Start", false, false, "reloaded idle Mini offers Start only")
+	view = viewOf()
+	check(M.Current() == nil and #M.History() == nhist + 3 and M.History()[1] == s4, V .. " reload after Clear: idle, history kept")
+	check(visibleView() == mode and P.state:GetText() == "Idle", V .. " reload after Clear restores the idle view")
+	offers("Start", false, false, "reloaded idle offers Start only")
 	-- An uncleared recording run comes back paused.
-	click(mini.start)
+	click(view.start)
 	local s5 = M.Current()
 	tick(5)
 	fire("PLAYER_LOGOUT")
 	fire("ADDON_LOADED", "LazyPharm")
 	fire("PLAYER_LOGIN")
 	P = LazyPharmPanel
-	mini = P.mini
-	check(M.Current() and M.Current().state == "paused" and M.Current().startedAt == s5.startedAt and #M.History() == nhist + 3, "reload keeps an uncleared run, paused")
-	offers("Resume", true, true, "reloaded paused Mini offers Resume, Stop and Clear")
-	click(mini.start)
-	check(M.Current().state == "recording", "Resume from Mini after reload")
+	view = viewOf()
+	check(M.Current() and M.Current().state == "paused" and M.Current().startedAt == s5.startedAt and #M.History() == nhist + 3, V .. " reload keeps an uncleared run, paused")
+	offers("Resume", true, true, "reloaded paused offers Resume, Stop and Clear")
+	click(view.start)
+	check(M.Current().state == "recording", V .. " Resume after reload")
 end
+lifecycle("mini")
+lifecycle("standard")
 
 -- A newer saved schema disables recording without touching data.
 LazyPharmDB = { schema = 3, keep = true }

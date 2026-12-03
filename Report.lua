@@ -14,10 +14,11 @@ local _, ns = ...
 -- }
 --
 -- Estimated net value = recorded wallet change - net cash transfers + the
--- valued per-item resource change (in - out, transfers excluded). Each copy
--- keeps the unit value of the lot it came from (see Report.LotValue) for both
--- of its sides, so a found-and-used potion nets to zero and opening stock is
--- never revalued.
+-- valued per-item resource change (in - out, transfers and AH escrow
+-- excluded; see Session.TRANSFER). Each copy keeps the unit value of the lot
+-- it came from (see Report.LotValue) for both of its sides, so a found-and-used
+-- potion nets to zero, a bought-and-used material is charged once (its cash),
+-- and opening stock is valued once, when it leaves.
 local Report = {}
 ns.Report = Report
 
@@ -44,6 +45,10 @@ Report.SOURCE_LABEL = {
 	disenchant = "Disenchanting",
 	crafting = "Crafting",
 	purchase = "Vendor purchase",
+	["ah-purchase"] = "AH purchase",
+	["ah-owned"] = "AH delivery not matched to a payment this session",
+	["ah-return"] = "AH listing returned",
+	cod = "COD purchase",
 	mail = "Mail",
 	bank = "Bank",
 	trade = "Trade",
@@ -215,6 +220,8 @@ local function itemRow(s, id, it, env, active, recentFrom)
 		acquiredQty = acquiredQty(it),
 	}
 	row.net = row.inQty - row.outQty
+	row.listed = s:Listed(id)
+	row.ahSold = it.ahSold or 0
 	row.transferIn = transferQty(it.inBy)
 	row.transferOut = transferQty(it.outBy)
 	row.gained = row.inQty - row.transferIn
@@ -258,11 +265,23 @@ local function itemRow(s, id, it, env, active, recentFrom)
 	local lots = Session.Lots(it)
 	local units = {}
 	local status = "ok"
+	-- Key of a draw's value: its lot, or the draw itself ("d" .. index) when
+	-- it carries the value captured as it left a lot without pickup values.
+	local function drawKey(j, d)
+		if d.val and not (d.lot and lots[d.lot].val) then
+			return "d" .. j
+		end
+		return d.lot or 0
+	end
 	local function unit(i)
 		local key = i or 0
 		local u = units[key]
 		if u == nil then
-			local v, st, why, route, gap = Report.LotValue(id, it.link, i and lots[i], info, disp, env, best)
+			local lot = i and lots[i]
+			if type(i) == "string" then
+				lot = { val = it.draws[tonumber(i:sub(2))].val }
+			end
+			local v, st, why, route, gap = Report.LotValue(id, it.link, lot, info, disp, env, best)
 			u = { v = v, st = st, why = why, route = route, gap = gap }
 			units[key] = u
 		end
@@ -306,8 +325,8 @@ local function itemRow(s, id, it, env, active, recentFrom)
 			farmLots[#farmLots + 1] = i
 		end
 	end
-	for _, d in ipairs(it.draws) do
-		local key = d.lot or 0
+	for j, d in ipairs(it.draws) do
+		local key = drawKey(j, d)
 		if valued(d.why) then
 			net[key] = (net[key] or 0) - d.n
 		end
@@ -319,7 +338,7 @@ local function itemRow(s, id, it, env, active, recentFrom)
 			byTr[d.tr][key] = (byTr[d.tr][key] or 0) + d.n
 		end
 		if d.why == "vendor-sale" and d.lot and Session.FARM[lots[d.lot].src] then
-			sold[key] = (sold[key] or 0) + d.n
+			sold[d.lot] = (sold[d.lot] or 0) + d.n
 		end
 	end
 	local parts = {}
@@ -332,9 +351,9 @@ local function itemRow(s, id, it, env, active, recentFrom)
 				recent[i] = (recent[i] or 0) + lot.q
 			end
 		end
-		for _, d in ipairs(it.draws) do
+		for j, d in ipairs(it.draws) do
 			if valued(d.why) and d.t and d.t >= recentFrom then
-				local key = d.lot or 0
+				local key = drawKey(j, d)
 				recent[key] = (recent[key] or 0) - d.n
 			end
 		end
@@ -429,7 +448,7 @@ local function itemRow(s, id, it, env, active, recentFrom)
 	f.soldEffect = 0
 	for key, n in pairs(sold) do
 		local u = unit(key)
-		local lot = lots[key]
+		local lot = lots[key] -- farmed lots only: their own pickup values
 		local vend = (lot.val and lot.val.vend) or info.sellPrice
 		if u.v and vend then
 			f.soldEffect = f.soldEffect + n * (vend - u.v)
@@ -552,6 +571,12 @@ function Report.Build(s, env)
 	end
 	R.recent = recent
 	local vendorPart, ahPart, dePart, inventory = 0, 0, 0, 0
+	-- AH escrow: copies listed now (still owned, valued as held) and sold.
+	local ah = { listed = 0, sold = 0, pendingBuys = 0, pendingCash = 0 }
+	for _, b in ipairs(s.ahBuys or {}) do
+		ah.pendingBuys, ah.pendingCash = ah.pendingBuys + 1, ah.pendingCash + b.m
+	end
+	R.ah = ah
 	for _, id in ipairs(ns.SortedKeys(s.items)) do
 		local it = s.items[id]
 		if sum(it.inBy) > 0 or sum(it.outBy) > 0 then
@@ -565,6 +590,8 @@ function Report.Build(s, env)
 			end
 			R.rows[#R.rows + 1] = row
 			R.byID[id] = row
+			ah.listed = ah.listed + row.listed
+			ah.sold = ah.sold + row.ahSold
 			if row.contribution then
 				inventory = inventory + row.contribution
 				vendorPart = vendorPart + (row.parts.Vendor or 0)
@@ -596,6 +623,12 @@ function Report.Build(s, env)
 	local walletIn, walletOut = sum(m.inBy), sum(m.outBy)
 	R.wallet = { inBy = m.inBy, outBy = m.outBy, inTotal = walletIn, outTotal = walletOut, change = walletIn - walletOut }
 	R.wallet.transfers = transferQty(m.inBy) - transferQty(m.outBy)
+	-- Actual cash earned and spent, transfers and owned-stock cash excluded:
+	-- what purchases, training, repairs and fees cost, and what sales paid.
+	R.wallet.earned = walletIn - transferQty(m.inBy)
+	R.wallet.spent = walletOut - transferQty(m.outBy)
+	ah.prior = m.inBy["ah-prior"] or 0
+	ah.unresolvedMail = (m.inBy["mail-unresolved"] or 0) + (m.outBy["mail-unresolved"] or 0)
 	R.wallet.unclassifiedIn = m.inBy.unclassified or 0
 	R.wallet.unclassifiedOut = m.outBy.unclassified or 0
 	R.inventory = inventory
@@ -636,6 +669,13 @@ function Report.Build(s, env)
 		unclassifiedOut = unclassifiedOut + (row.outBy.unclassified or 0)
 	end
 	cov.unknownIn, cov.unclassifiedOut = unknownIn, unclassifiedOut
+	-- Trades move items and cash between players without a value: shown, but
+	-- whatever they were worth is outside the estimate.
+	local tradeQty = 0
+	for _, row in ipairs(R.rows) do
+		tradeQty = tradeQty + (row.inBy.trade or 0) + (row.outBy.trade or 0)
+	end
+	cov.trade = tradeQty > 0 or (m.inBy.trade or 0) + (m.outBy.trade or 0) > 0
 
 	-- Materials & professions: physical yields by canonical source.
 	R.groups = {}
@@ -950,6 +990,9 @@ function Report.Summary(R, live)
 		stale = #c.stale,
 		unknownIn = c.unknownIn,
 		unclassifiedOut = c.unclassifiedOut,
+		spent = R.wallet.spent,
+		earned = R.wallet.earned,
+		listed = R.ah.listed,
 		deaths = R.deaths.count,
 		intact = sc.intact,
 		deMin = sc.deMin,
