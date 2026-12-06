@@ -16,13 +16,15 @@ local MAX_ROWS = 400
 local rows = {}
 local dirty = true
 
--- Window geometry in the frame's own units, so it holds at any UI scale.
-local FULL_W, FULL_H = 760, 560
+-- Window geometry in the frame's own units, so it holds at any UI scale. The
+-- default size is also the smallest; a dragged size is saved in ui.size.
+local FULL_W, FULL_H = ns.Store.SIZES.report.w, ns.Store.SIZES.report.h
 local INSET_L, INSET_R = 14, 32 -- the vertical scrollbar sits in the right inset
-local VIEW_W = FULL_W - INSET_L - INSET_R
+local VIEW_W = FULL_W - INSET_L - INSET_R -- the viewport at the default size
 local CONTROLS_Y = -100
 local TAB_Y, TAB_W, TAB_H, TAB_GAP, TAB_PER_ROW = -128, 180, 22, 4, 4
 local KV_LABEL = 220
+-- Default geometry; UI.ViewWidth() is the live viewport.
 UI.LAYOUT = { width = FULL_W, height = FULL_H, view = VIEW_W, tabWidth = TAB_W, tabHeight = TAB_H }
 
 local function main()
@@ -88,8 +90,8 @@ end
 -- Section renderers: each returns columns and lines of cells.
 ------------------------------------------------------------------------------
 
-local KV = { { w = KV_LABEL }, { w = VIEW_W - KV_LABEL } }
 -- Label/value rows: the value takes all width right of the label column.
+local KV = { { w = KV_LABEL } }
 local function kv(lines, label, value)
 	lines[#lines + 1] = { kv = true, label, value }
 end
@@ -756,14 +758,24 @@ local function setOverflow(over, key)
 	frame.overflowKey = key
 end
 
+-- The viewport width at the window's current size.
+function UI.ViewWidth()
+	local w = frame and frame:GetWidth()
+	return (w and w > 0) and (w - INSET_L - INSET_R) or VIEW_W
+end
+
+local painted -- { model, key, view }: the last paint, redrawn when the width changes
+
 local function paint(model, key)
+	local view = UI.ViewWidth()
+	painted = { model = model, key = key, view = view }
 	local tableW = 0
 	for _, c in ipairs(model.columns) do
 		tableW = tableW + c.w
 	end
-	local width = math.max(VIEW_W, tableW)
+	local width = math.max(view, tableW)
 	frame.content:SetWidth(width)
-	setOverflow(width - VIEW_W, key)
+	setOverflow(width - view, key)
 	local n = 0
 	for i, line in ipairs(model.lines) do
 		if i > MAX_ROWS then
@@ -826,6 +838,122 @@ local function savePosition()
 	db.ui.point = { point, relPoint, x, y }
 end
 
+------------------------------------------------------------------------------
+-- Resizing: the corner grip shared by the report and the session panel
+------------------------------------------------------------------------------
+
+local GRIP, GRIP_INSET = 12, 3
+-- Bottom-row controls keep this far from the right edge, clear of the grip.
+UI.GRIP_SPACE = GRIP + GRIP_INSET + 2
+
+local sizing, onSized = {}, {} -- [frame] = true while a drag runs; [frame] = its end handler
+
+-- v within lo..hi; a hi below lo (a small screen) gives lo.
+function UI.Clamp(v, lo, hi)
+	return math.max(lo, math.min(v, math.max(lo, hi)))
+end
+
+-- The screen size in f's own units: the largest f can be. Unknown screen
+-- sizes give Store.MAX_SIZE.
+function UI.ScreenMax(f)
+	local max = ns.Store.MAX_SIZE
+	local pw, ph = UIParent:GetWidth(), UIParent:GetHeight()
+	if type(pw) ~= "number" or type(ph) ~= "number" or pw <= 0 or ph <= 0 then
+		return max, max
+	end
+	local fs, ps = f:GetEffectiveScale(), UIParent:GetEffectiveScale()
+	local k = (type(fs) == "number" and fs > 0 and type(ps) == "number" and ps > 0) and ps / fs or 1
+	return math.min(pw * k, max), math.min(ph * k, max)
+end
+
+-- Native size limits: SetResizeBounds, or the older min/max setters.
+function UI.SetBounds(f, minW, minH, maxW, maxH)
+	maxW, maxH = math.max(minW, maxW), math.max(minH, maxH)
+	if f.SetResizeBounds then
+		f:SetResizeBounds(minW, minH, maxW, maxH)
+	else
+		if f.SetMinResize then
+			f:SetMinResize(minW, minH)
+		end
+		if f.SetMaxResize then
+			f:SetMaxResize(maxW, maxH)
+		end
+	end
+end
+
+function UI.IsSizing(f)
+	return sizing[f] == true
+end
+
+-- Ends a drag on f, if one runs, and saves its outcome through done().
+function UI.StopSizing(f)
+	if f and sizing[f] then
+		sizing[f] = nil
+		f:StopMovingOrSizing()
+		f:SetUserPlaced(false) -- the saved variables are the one source of size and placement
+		onSized[f]()
+	end
+end
+
+-- A bottom-right grip on f: left-drag resizes with the top-left corner held,
+-- right-click calls reset(). done() runs once when a drag ends, however it ends.
+function UI.Grip(f, done, reset)
+	f:SetResizable(true)
+	onSized[f] = done
+	local g = CreateFrame("Button", nil, f)
+	g:SetSize(GRIP, GRIP)
+	g:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -GRIP_INSET, GRIP_INSET)
+	g:SetFrameLevel((f:GetFrameLevel() or 0) + 20) -- above the report's scroll frame
+	g:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+	g:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+	g:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+	g:SetScript("OnMouseDown", function(_, button)
+		if button ~= "LeftButton" or sizing[f] then
+			return
+		end
+		local l, t = f:GetLeft(), f:GetTop()
+		if l and t then
+			f:ClearAllPoints()
+			f:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", l, t)
+		end
+		sizing[f] = true
+		f:StartSizing("BOTTOMRIGHT")
+	end)
+	g:SetScript("OnMouseUp", function(_, button)
+		if button == "LeftButton" then
+			UI.StopSizing(f)
+		elseif button == "RightButton" and not sizing[f] then
+			reset()
+		end
+	end)
+	g:SetScript("OnHide", function()
+		UI.StopSizing(f)
+	end)
+	hint(g, "Drag to resize. Right-click to reset this view's size.")
+	return g
+end
+
+-- Fits the saved report size to the screen; the saved size is unchanged.
+local function applySize()
+	local d, s = ns.Store.SIZES.report, db.ui.size
+	local maxW, maxH = UI.ScreenMax(frame)
+	UI.SetBounds(frame, d.w, d.h, maxW, maxH)
+	frame:SetSize(UI.Clamp(s.w, d.w, maxW), UI.Clamp(s.h, d.h, maxH))
+end
+
+local function sized()
+	local d, Dim = ns.Store.SIZES.report, ns.Store.Dimension
+	db.ui.size = { w = Dim(frame:GetWidth(), d.w), h = Dim(frame:GetHeight(), d.h) }
+	savePosition()
+	applySize()
+end
+
+local function resetSize()
+	local d = ns.Store.SIZES.report
+	db.ui.size = { w = d.w, h = d.h }
+	applySize()
+end
+
 local STATE_TEXT = {
 	recording = Money.Colorize("● RECORDING", "gain"),
 	paused = Money.Colorize("|| PAUSED", "risk"),
@@ -846,7 +974,6 @@ local TAB_LABEL = {
 
 local function create()
 	frame = CreateFrame("Frame", "LazyPharmFrame", UIParent, "BasicFrameTemplateWithInset")
-	frame:SetSize(FULL_W, FULL_H)
 	frame:SetFrameStrata("HIGH")
 	frame:SetMovable(true)
 	frame:SetClampedToScreen(true)
@@ -858,6 +985,7 @@ local function create()
 		savePosition()
 	end)
 	frame:SetScript("OnHide", function()
+		UI.StopSizing(frame)
 		local s = main().Current()
 		if not quietHide and s and s.state == "recording" then
 			ns.Print("Report closed; still recording. /lph shows the session panel, /lph pause or stop ends recording.")
@@ -1008,11 +1136,28 @@ local function create()
 
 	frame.footer = frame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
 	frame.footer:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", INSET_L, 10)
-	frame.footer:SetPoint("RIGHT", frame, "RIGHT", -INSET_L, 0)
+	frame.footer:SetPoint("RIGHT", frame, "RIGHT", -UI.GRIP_SPACE, 0)
 	frame.footer:SetJustifyH("LEFT")
 	frame.footer:SetWordWrap(false)
 	frame.footer:SetText("Closing this window does not stop recording. Estimates are not completed sales.")
 
+	frame.grip = UI.Grip(frame, sized, resetSize)
+	-- A drag reflows the cached report: no rebuild or repricing per size step.
+	frame:SetScript("OnSizeChanged", function()
+		if painted and frame:IsShown() and UI.ViewWidth() ~= painted.view then
+			paint(painted.model, painted.key)
+		end
+	end)
+	-- A changed screen or UI scale refits the saved size.
+	frame:SetScript("OnEvent", function()
+		if not sizing[frame] then
+			applySize()
+		end
+	end)
+	for _, e in ipairs({ "UI_SCALE_CHANGED", "DISPLAY_SIZE_CHANGED" }) do
+		pcall(frame.RegisterEvent, frame, e)
+	end
+	applySize()
 	frame:Hide()
 end
 
@@ -1165,18 +1310,6 @@ function UI.Refresh()
 	paint(sections[key](R), key)
 end
 
--- One timed contribution group of Report.Timeline: item, quantity and source
--- or reason, or the cash category.
-local function contributionLabel(R, e)
-	if e.cash then
-		local l = e.why and (MONEY_LABEL[e.why] or e.why) or "older entry, no category kept"
-		return "Cash: " .. l .. (e.re and " (reclassified)" or "")
-	end
-	local row = R.byID[e.id]
-	local how = e.src and (Report.SOURCE_LABEL[e.src] or e.src) or (OUT_LABEL[e.why] or e.why or "?")
-	return ("%s x%d (%s)"):format(row and row.name or ("item:" .. tostring(e.id)), math.abs(e.q), how)
-end
-
 UI.Sections = sections
 -- Shared with the session panel so both show the same figures the same way.
 UI.Format = {
@@ -1187,5 +1320,4 @@ UI.Format = {
 	compactRate = compactRate,
 	trend = trendText,
 	window = windowLabel,
-	contribution = contributionLabel,
 }

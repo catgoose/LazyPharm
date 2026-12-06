@@ -136,6 +136,10 @@ local function widget(name)
 		return self._min, self._max
 	end
 	function w:SetValue(v)
+		local lo, hi = rawget(self, "_min"), rawget(self, "_max")
+		if lo and hi then
+			v = math.max(lo, math.min(hi, v)) -- a slider keeps its value in range
+		end
 		self._value = v
 		if self._scripts.OnValueChanged then
 			self._scripts.OnValueChanged(self, v)
@@ -143,6 +147,22 @@ local function widget(name)
 	end
 	function w:GetValue()
 		return self._value
+	end
+	-- Scrolling: wheel and clipping state, and a slider's look and steps.
+	function w:EnableMouseWheel(v)
+		self._wheel = v
+	end
+	function w:SetClipsChildren(v)
+		self._clips = v
+	end
+	function w:SetOrientation(v)
+		self._orientation = v
+	end
+	function w:SetThumbTexture(t)
+		self._thumb = t
+	end
+	function w:SetValueStep(v)
+		self._step = v
 	end
 	function w:SetHorizontalScroll(v)
 		self._hscroll = v
@@ -206,7 +226,47 @@ local function widget(name)
 		self._motionWhileDisabled = v
 	end
 	function w:SetSize(x, y)
+		local changed = x ~= rawget(self, "_w") or y ~= rawget(self, "_h")
 		self._w, self._h = x, y
+		if changed and self._scripts.OnSizeChanged then
+			self._scripts.OnSizeChanged(self, x, y)
+		end
+	end
+	function w:GetHeight()
+		return rawget(self, "_h") or 0
+	end
+	-- Native resizing: bounds, the sizing corner and stops are recorded; a
+	-- test moves the corner with SetSize, which fires OnSizeChanged.
+	function w:SetResizable(v)
+		self._resizable = v
+	end
+	function w:SetResizeBounds(...)
+		self._bounds = { ... }
+	end
+	function w:StartSizing(point)
+		self._sizingFrom = point
+	end
+	function w:StopMovingOrSizing()
+		self._sizingFrom = nil
+		self._stops = (rawget(self, "_stops") or 0) + 1
+	end
+	function w:GetLeft()
+		return rawget(self, "_left") or 100
+	end
+	function w:GetTop()
+		return rawget(self, "_top") or 700
+	end
+	function w:GetEffectiveScale()
+		return rawget(self, "_scale") or 1
+	end
+	function w:SetFrameLevel(v)
+		self._level = v
+	end
+	function w:GetFrameLevel()
+		return rawget(self, "_level") or 1
+	end
+	function w:SetUserPlaced(v)
+		self._userPlaced = v
 	end
 	function w:SetEnabled(v)
 		self._enabled = v
@@ -259,6 +319,25 @@ _G.DEFAULT_CHAT_FRAME = {
 	end,
 }
 _G.GameTooltip = widget("GameTooltip")
+-- The tooltip's owner and lines, both single and double, kept until the next
+-- SetOwner; hiding releases the owner.
+function GameTooltip:SetOwner(o)
+	self._owner, self._tipLines = o, {}
+end
+function GameTooltip:AddLine(t)
+	self._tipLines = rawget(self, "_tipLines") or {}
+	self._tipLines[#self._tipLines + 1] = { t }
+end
+function GameTooltip:AddDoubleLine(l, r)
+	self._tipLines = rawget(self, "_tipLines") or {}
+	self._tipLines[#self._tipLines + 1] = { l, r }
+end
+function GameTooltip:Hide()
+	self._shown, self._owner = false, nil
+end
+function GameTooltip:IsOwned(o)
+	return self._shown and self._owner == o
+end
 _G.SlashCmdList = {}
 _G.date = os.date
 
@@ -407,6 +486,9 @@ local function link(id)
 	return ("|cffffffff|Hitem:%d::::::::60:::::|h[%s]|h|r"):format(id, ITEMS[id] and ITEMS[id][1] or "?")
 end
 _G.C_Item = {
+	GetItemIconByID = function(id)
+		return ITEMS[id] and ("icon:" .. id) or nil
+	end,
 	GetItemInfo = function(v)
 		local id = type(v) == "number" and v or tonumber(tostring(v):match("item:(%d+)"))
 		local t = ITEMS[id]
@@ -560,6 +642,26 @@ local function visibleView()
 		return "both"
 	end
 	return r and "report" or (p and Panel.Mode() or nil)
+end
+-- Bottom of Normal's item list (y from the panel's top): the viewport, or the
+-- range line below it when shown.
+local function listBottom()
+	local y = P.list._point[5] - P.list._h
+	if P.more:IsShown() then
+		y = math.min(y, P.more._point[5] - P.more._h)
+	end
+	return y
+end
+-- Number of item rows shown, and whether each shown row is inside the viewport.
+local function shownItems()
+	local n = 0
+	for _, m in ipairs(P.items) do
+		if m:IsShown() then
+			n = n + 1
+			check(m._parent == P.list and -m._point[5] + 16 <= P.list._h, "item row inside the list viewport")
+		end
+	end
+	return n
 end
 -- Hover line of a one-line report hint.
 local function hintText(b)
@@ -797,13 +899,12 @@ do
 	end
 	check(P._w == 300 and P._h <= 210, "panel stays small")
 	headerChecks("Normal: ")
-	-- The overflow line ends above the buttons; rows, badge and recent line do not overlap.
-	local moreBottom = P.more._point[5] - P.more._h
+	-- The list ends above the buttons; rows, badge and recent line do not overlap.
 	local buttonTop = -(P._h - P.start._point[5] - P.start._h)
 	check(-(P._h - P.badge._point[5]) < 0 and P.clear._point[4] + P.clear._w <= 300 - 8, "Normal icons inside the frame")
-	check(moreBottom > buttonTop, "item list and overflow clear the buttons")
+	check(listBottom() > buttonTop and P.list._clips and P.list._wheel, "item list clipped, scrollable and clear of the buttons")
 	local recentBottom = P.recent._point[5] - P.recent._h
-	check(recentBottom >= P.badge._point[5] and P.badge._point[5] - P.badge._h >= P.items[1]._point[5], "recent line, badge and item rows do not overlap")
+	check(recentBottom >= P.badge._point[5] and P.badge._point[5] - P.badge._h >= P.list._point[5], "recent line, badge and item rows do not overlap")
 	check(P.badge._point[4] >= 10 + 120 and P.badge._point[4] + P.badge._w <= 300 - 10, "badge clear of the list label and inside the panel")
 end
 
@@ -856,7 +957,23 @@ do
 	Panel.Refresh()
 	check(P.items[1].name:GetText() == "Golf" and P.items[1].rate:GetText() == "1/h", "valuable herb outranks plentiful loot")
 	check(P.items[2].name:GetText() == "Fang" and P.items[3].name:GetText() == "Hotel" and P.items[3].rate:GetText():find("*", 1, true), "partly priced item marked")
-	check(P.more:IsShown() and P.more.text:GetText() == "+5 more" and P.more.tip[1] == "Alpha 5/h" and #P.more.tip == 5, "+N more beyond three")
+	check(P.more:IsShown() and P.more.text:GetText() == "1-3 of 8" and P.itemBar:IsShown() and shownItems() == 3, "range line beyond three, with the bar")
+	check(P.itemBar._orientation == "VERTICAL" and P.itemBar._min == 0 and P.itemBar._max == 5 and P.itemBar._value == 0 and P.itemBar._step == 1,
+		"bar spans every item, one row per step")
+	-- The wheel and the bar reach every item; the open hover follows its row.
+	P.items[1]._scripts.OnEnter(P.items[1])
+	check(GameTooltip:IsOwned(P.items[1]) and GameTooltip._tipLines[1][1] == "Golf", "row hover")
+	P.list._scripts.OnMouseWheel(P.list, -1)
+	check(P.items[1].name:GetText() == "Fang" and P.more.text:GetText() == "2-4 of 8" and P.itemBar._value == 1, "wheel scrolls one row")
+	check(GameTooltip:IsOwned(P.items[1]) and GameTooltip._tipLines[1][1] == "Fang", "hover rebound to the scrolled row's item")
+	P.itemBar:SetValue(5)
+	check(P.items[3].name:GetText() == "item:5" and P.items[1].name:GetText() == "Juliet" and P.more.text:GetText() == "6-8 of 8", "bar reaches the last item")
+	P.items[2]._scripts.OnMouseWheel(P.items[2], -1)
+	P.more._scripts.OnMouseWheel(P.more, -3)
+	check(P.items[3].name:GetText() == "item:5" and P.itemBar._value == 5, "wheel stops at the last item")
+	P.itemBar._scripts.OnMouseWheel(P.itemBar, 10)
+	check(P.items[1].name:GetText() == "Golf" and P.more.text:GetText() == "1-3 of 8", "wheel stops at the first item")
+	GameTooltip:Hide()
 	for _, m in ipairs(P.items) do
 		check(not m.name:GetText():find("|T", 1, true) and m._scripts.OnClick == nil and rawget(m, "itemID") == nil, "panel items carry no pin state or click")
 	end
@@ -1955,7 +2072,7 @@ local function lifecycle(mode)
 	-- Layout: three icons in a row at the bottom, inside the frame, highlighted
 	-- like the header's + and gear, with no text.
 	local buttons = { view.start, view.stop, view.clear }
-	local bodyBottom = mode == "mini" and (b._point[5] - b._h) or (P.more._point[5] - P.more._h)
+	local bodyBottom = mode == "mini" and (b._point[5] - b._h) or listBottom()
 	for i, btn in ipairs(buttons) do
 		local x, y = btn._point[4], btn._point[5]
 		check(btn._point[1] == "BOTTOMLEFT" and x >= 8 and x + btn._w <= P._w - 8 and y >= 8, V .. " control inside the frame: " .. i)
@@ -2092,14 +2209,16 @@ lifecycle("standard")
 
 -- Pace trend arrow, its window button and the graph drawer.
 do
+	-- An owner's hover as text, a double line's two sides joined by " | ",
+	-- and its lines.
 	local function tipLines(owner)
-		local lines, addLine = {}, GameTooltip.AddLine
-		GameTooltip.AddLine = function(_, t)
-			lines[#lines + 1] = t
-		end
 		owner._scripts.OnEnter(owner)
-		GameTooltip.AddLine = addLine
-		return table.concat(lines, "\n")
+		check(GameTooltip:IsOwned(owner), "pace: hover owned by what is hovered")
+		local out = {}
+		for i, l in ipairs(GameTooltip._tipLines) do
+			out[i] = l[2] and (l[1] .. " | " .. l[2]) or l[1]
+		end
+		return table.concat(out, "\n"), GameTooltip._tipLines
 	end
 	local function click(b)
 		b._scripts.OnClick(b)
@@ -2125,17 +2244,22 @@ do
 	check(panel.window == 300 and panel.graph == false, "pace: 5m window, graph closed by default")
 	Panel.Refresh()
 	check(P._h == 202 and P.std.window.text:GetText() == "5m" and P.std.trend.text:GetText():find("warming"), "pace: Normal footer shows 5m, warming")
-	-- Footer: session icons, trend, window and graph buttons in one row inside the frame.
-	for _, v in ipairs({ P.std, P.mini }) do
-		local width = v == P.mini and 232 or 300
+	-- Footer: session icons, trend, window and graph buttons in one row inside
+	-- the frame, clear of the corner grip.
+	for _, mode in ipairs({ "mini", "standard" }) do
+		Panel.SetMode(mode)
+		local v = mode == "mini" and P.mini or P.std
+		local width = mode == "mini" and 232 or 300
 		local row = { v.start, v.stop, v.clear, v.trend, v.window, v.graphButton }
 		for i, b in ipairs(row) do
 			check(b._point[1] == "BOTTOMLEFT" and b._point[4] >= 8 and b._point[4] + b._w <= width - 8 and b._point[5] == 8, "pace: footer control inside the frame " .. i)
 			check(i == 1 or row[i - 1]._point[4] + row[i - 1]._w <= b._point[4], "pace: footer controls do not overlap " .. i)
 			check(b._parent == v and b._scripts.OnEnter, "pace: footer control hovers with its view " .. i)
 		end
+		check(v.graphButton._point[4] + v.graphButton._w <= width - P.grip._w - 3, "pace: footer clear of the grip")
 	end
-	check(P.std.trend.arrow._w <= 12 and P.std.trend.text._w >= 100 and P.mini.trend.text._w >= 70, "pace: room for the change")
+	-- Mini's trend gives up a few units to the grip.
+	check(P.std.trend.arrow._w <= 12 and P.std.trend.text._w >= 100 and P.mini.trend.text._w >= 64, "pace: room for the change")
 	-- Graph with nothing covered yet: uncovered, no line.
 	click(P.std.graphButton)
 	local G = P.graph
@@ -2180,19 +2304,125 @@ do
 	check(G.prev:IsShown() and G.zero:IsShown() and G.yHi:GetText() ~= "" and G.missing._w < G.pw / 2, "pace: zero line, previous-window line and scale; only the uncovered start shaded")
 	local last = G.hits[#G.hits]
 	check(G.up[#G.up]:IsShown(), "pace: gain marker in the latest bucket")
-	tip = tipLines(last)
-	check(tip:find("Entered the window", 1, true) and tip:find("Cash: Coins looted", 1, true) and tip:find("not extra gold", 1, true), "pace: hover lists the pickup and its rate effect")
-	check(tip:find("Left the window", 1, true) and tip:find("not a loss", 1, true), "pace: aging out is not shown as a loss")
 	local R = M.Build(s)
 	local tl = ns.Report.Timeline(R, 60)
+	local F, Money = UI.Format, ns.Money
+	local lines
+	tip, lines = tipLines(last)
+	local COIN = "|TInterface\\Icons\\INV_Misc_Coin_01:14:14:0:0|t"
+	check(lines[1][1] == "-" .. ns.Duration(10) .. " to now" and lines[1][2] == "1m pace: " .. F.goldRate(tl.buckets[#tl.buckets].rate), "pace: hover header: range and the endpoint rate")
+	check(lines[2][1] == "Value in / out" and lines[3][1] == Money.Colorize("+", "gain") .. " " .. COIN .. " Cash  " .. Money.Colorize("Looted", "unknown")
+		and lines[3][2] == Money.Colorize(Money.Format(30000, { sign = true }), "gain"), "pace: hover row: mark, coin, cash cue and signed value once")
+	check(lines[4][1] == "Aged out" and lines[5][1]:find("Arrow-Down-Up", 1, true) and lines[5][1]:find(" Cash  ", 1, true)
+		and lines[5][2] == Money.Colorize(Money.Format(10000, { sign = true }), "unknown") and lines[6][1] == "Earlier value; no new gain/loss" and #lines == 6,
+		"pace: aging out: the earlier value, muted, its rate falling, no new loss")
+	check(not tip:find("rate ", 1, true) and not tip:find("not a loss", 1, true) and select(2, tip:gsub("/h", "")) == 1, "pace: hover per-hour only in the header")
 	check(tl.points[#tl.points].rate == ns.Report.Trend(R, 60).cur.perHour, "pace: graph ends at the arrow's current rate")
 	-- Many flows at once: bounded rows with a remainder count.
 	for i = 1, 12 do
 		s:Money(100 + i, "c" .. i, time())
 	end
 	Panel.Refresh()
-	tip = tipLines(G.hits[#G.hits])
-	check(tip:find("more not shown; all count in the rate", 1, true), "pace: bounded hover rows with a remainder")
+	tip, lines = tipLines(G.hits[#G.hits])
+	local b = ns.Report.Timeline(M.Build(s), 60).buckets[ns.Report.BUCKETS]
+	local rows = 0
+	for _, l in ipairs(lines) do
+		rows = rows + (l[2] and 1 or 0)
+	end
+	check(#b.entered + #b.aged == 14 and rows - 1 == 8 and lines[#lines][1] == "+6 more, all counted", "pace: bounded hover rows with an exact remainder")
+	check(tip:find("Aged out", 1, true) and tip:find("Looted", 1, true) and tip:find("c12", 1, true) and not tip:find("c1 ", 1, true),
+		"pace: the largest effects shown across both lists, a dominant expiry kept")
+	-- Hover rows over a set bucket: purchase legs, use, sale, older cash,
+	-- zero, unpriced and missing item data, long names, aging out.
+	do
+		local R2 = M.Build(s)
+		local b2 = ns.Report.Timeline(R2, 60).buckets[ns.Report.BUCKETS]
+		local realBuild = M.Build
+		M.Build = function()
+			return R2
+		end
+		R2.byID[2589], R2.byID[3385], R2.byID[5000] = { name = "Linen Cloth" }, { name = "Lesser Mana Potion" }, { name = "Trash" }
+		R2.byID[4304], R2.byID[14344] = { name = "Thick Leather" }, { name = "Large Brilliant Shard" }
+		R2.byID[888888] = { name = "An Extraordinarily Long Item Name of the Ages" }
+		local function e(t)
+			t.q = t.q or 0
+			t.effect = t.v and t.v * 60 or nil
+			return t
+		end
+		local function set(entered, aged, partial)
+			b2.entered, b2.aged, b2.ratePartial = entered, aged, partial
+			Panel.Refresh()
+			return tipLines(last)
+		end
+		local function row(lines, text)
+			for _, l in ipairs(lines) do
+				if l[2] and l[1]:find(text, 1, true) then
+					return l
+				end
+			end
+		end
+		local gain = function(v)
+			return Money.Colorize(Money.Format(v, { sign = true }), "gain")
+		end
+		local loss = function(v)
+			return Money.Colorize(Money.Format(v, { sign = true }), "loss")
+		end
+		local muted = function(v)
+			return Money.Colorize(Money.Format(v, { sign = true }), "unknown")
+		end
+		tip, lines = set({
+			e({ id = 2589, src = "ah-purchase", q = 20, v = 20000 }), e({ cash = true, why = "ah-purchase", v = -20000 }),
+			e({ id = 3385, why = "consumed", q = -1, v = -300 }), e({ id = 5000, why = "vendor-sale", q = -4, v = -600 }),
+			e({ cash = true, why = "vendor-sale", v = 600 }), e({ cash = true, v = 500 }),
+			e({ id = 4304, src = "unknown", q = 2, v = 0 }), e({ id = 777777, src = "loot", q = 1 }),
+		}, { e({ id = 4304, src = "skinning", q = 3, v = 5000 }), e({ cash = true, why = "repair", v = -2000 }) })
+		local plus, minus = Money.Colorize("+", "gain"), Money.Colorize("-", "loss")
+		local l = row(lines, "Linen Cloth x20")
+		check(l and l[1] == plus .. " |Ticon:2589:14:14:0:0|t Linen Cloth x20  " .. Money.Colorize("AH buy", "unknown") and l[2] == gain(20000), "hover: bought item leg")
+		local cashLeg
+		for _, x in ipairs(lines) do
+			if x[2] and x[1]:find("Cash  " .. Money.Colorize("AH buy", "unknown"), 1, true) then
+				cashLeg = x
+			end
+		end
+		check(cashLeg and cashLeg[1]:find(minus, 1, true) == 1 and cashLeg[2] == loss(-20000), "hover: its cash leg, not netted away")
+		l = row(lines, "Lesser Mana Potion x1")
+		check(l and l[1]:find(minus, 1, true) == 1 and l[1]:find("Used", 1, true) and l[2] == loss(-300), "hover: used item")
+		l = row(lines, "Trash x4")
+		check(l and l[1]:find(minus, 1, true) == 1 and l[1]:find("Sold", 1, true) and l[2] == loss(-600), "hover: sold item leaves")
+		check(row(lines, "Cash  " .. Money.Colorize("Sold", "unknown")) and row(lines, "Cash  " .. Money.Colorize("Older entry", "unknown")), "hover: sale cash and an older cash entry")
+		l = row(lines, "Thick Leather x3")
+		check(l and l[1]:find("Arrow-Down-Up", 1, true) and l[1]:find("Skinning", 1, true) and l[2] == muted(5000), "hover: aged pickup: rate down, earlier value")
+		l = row(lines, Money.Colorize("Repair", "unknown"))
+		check(l and l[1]:find("Arrow-Up-Up", 1, true) and l[2] == muted(-2000), "hover: aged expense: rate up, earlier value")
+		check(not row(lines, "Thick Leather x2") and not row(lines, "item:777777") and lines[#lines][1] == "+2 more, all counted", "hover: eight largest effects, exact remainder")
+		tip, lines = set({
+			e({ id = 4304, src = "unknown", q = 2, v = 0 }), e({ id = 777777, src = "loot", q = 1 }),
+			e({ id = 888888, src = "loot", q = 1, v = 100 }), e({ id = 14344, why = "de-input", q = -1, v = -5000 }),
+		}, {}, true)
+		check(lines[2][1] == "Partial: known value only" and not tip:find("Aged out", 1, true) and not tip:find("more", 1, true), "hover: partial without aging out or a remainder")
+		l = row(lines, "Thick Leather x2")
+		check(l and l[1]:find(Money.Colorize("+", "neutral"), 1, true) == 1 and l[1]:find("Unknown source", 1, true) and l[2] == Money.Colorize(Money.Format(0, { sign = true }), "neutral"),
+			"hover: zero value stays zero, unknown source kept")
+		l = row(lines, "item:777777 x1")
+		check(l and l[1]:find("INV_Misc_QuestionMark", 1, true) and l[2] == Money.Colorize("Unpriced", "unknown"), "hover: unpriced, no item data")
+		l = row(lines, "...")
+		check(l and #(l[1]:match("|t (.-) x1") or "") <= 30 and l[1]:find("An Extraordinarily Long", 1, true), "hover: long name shortened")
+		check(row(lines, "DE input"), "hover: disenchant input")
+		tip = tipLines(G.hits[1])
+		check(not tip:find("Thick Leather", 1, true) and not tip:find("Partial", 1, true), "hover: another bucket replaces the rows")
+		tip, lines = set({}, {})
+		check(lines[2][1] == "No changes" and #lines == 2, "hover: an empty bucket")
+		last._scripts.OnEnter(last)
+		Panel.SetGraph(false)
+		check(not GameTooltip:IsOwned(last) and not GameTooltip:IsShown(), "hover: closing the graph hides its hover")
+		Panel.SetGraph(true)
+		last._scripts.OnEnter(last)
+		last._scripts.OnLeave(last)
+		check(not GameTooltip:IsShown(), "hover: leaving hides it")
+		M.Build = realBuild
+		Panel.Refresh()
+	end
 	-- An unpriced pickup: partial, no direction, shaded and not bridged.
 	local events = #s.events
 	s:In(99999, 1, "loot", { at = time() })
@@ -2236,6 +2466,372 @@ do
 	Panel.SetGraph(false)
 	check(P._h == 202, "pace: closed drawer restores Normal")
 	ladder("pace: ")
+end
+
+-- Resizing: the corner grip on Mini, Normal (with and without the graph) and
+-- the report. Sizes are saved per view when a drag ends.
+do
+	UIParent:SetSize(1920, 1080)
+	local function down(g)
+		g._scripts.OnMouseDown(g, "LeftButton")
+	end
+	local function up(g, button)
+		g._scripts.OnMouseUp(g, button or "LeftButton")
+	end
+	local function drag(f, w, h)
+		down(f.grip)
+		f:SetSize(w, h)
+		up(f.grip)
+	end
+	-- Twenty acquired items with long names, and counts of model rebuilds.
+	local Rpt = ns.Report
+	local acquired, build, timeline = Rpt.Acquired, M.Build, Rpt.Timeline
+	local list, builds, timelines = {}, 0, 0
+	for i = 1, 20 do
+		list[i] = { itemID = 100000 + i, name = ("Item %d with a rather long descriptive name"):format(i), qty = i, perHour = 100 * i,
+			unknown = 0, value = 10, valuePerHour = 10, row = { inBy = {} } }
+	end
+	Rpt.Acquired = function()
+		return list
+	end
+	M.Build = function(...)
+		builds = builds + 1
+		return build(...)
+	end
+	Rpt.Timeline = function(...)
+		timelines = timelines + 1
+		return timeline(...)
+	end
+
+	slash("")
+	Panel.SetGraph(false)
+	Panel.SetMode("standard")
+	if not M.Current() then
+		M.Start()
+	end
+	local s = M.Current()
+	local state, events, active, nhist = s.state, #s.events, s.active, #M.History()
+	local panel = LazyPharmDB.ui.panel
+	local g = P.grip
+	check(g._parent == P and g._point[1] == "BOTTOMRIGHT" and g._point[4] < 0 and g._point[5] > 0 and g._w <= 16 and P._resizable,
+		"resize: grip inset in the panel's corner")
+	check(hintText(g) == "Drag to resize. Right-click to reset this view's size.", "resize: grip hover")
+	check(P._w == 300 and P._h == 202 and P._bounds[1] == 300 and P._bounds[2] == 202 and P._bounds[3] == 1920 and P._bounds[4] == 1080,
+		"resize: Normal defaults are its minimum; the screen its maximum")
+	Panel.Refresh()
+	check(shownItems() == 3 and P.more:IsShown() and P.more.text:GetText() == "1-3 of 20" and P.itemBar:IsShown(), "resize: default Normal shows three items")
+
+	-- Grow Normal: wider rows, more items, nothing saved or rebuilt mid-drag.
+	local pool, b0, point0 = #P.items, builds, ns.Copy(panel.point)
+	down(g)
+	check(P._sizingFrom == "BOTTOMRIGHT" and P._point[1] == "TOPLEFT" and P._point[4] == 100 and P._point[5] == 700 and UI.IsSizing(P),
+		"resize: sizing from the corner, top-left held")
+	for h = 210, 300, 10 do
+		P:SetSize(300 + h - 202, h)
+	end
+	check(builds == b0 and panel.standard.w == 300 and panel.standard.h == 202, "resize: drag steps rebuild and save nothing")
+	check(shownItems() == 8 and P.more.text:GetText() == "1-8 of 20", "resize: taller Normal shows more items during the drag")
+	up(g)
+	check(not UI.IsSizing(P) and rawget(P, "_sizingFrom") == nil and panel.standard.w == 398 and panel.standard.h == 300,
+		"resize: release saves Normal's size")
+	check(panel.point[1] == "TOPLEFT" and panel.point[3] == 100 and panel.point[4] == 700 and panel.mini.w == 232 and panel.mini.h == 100,
+		"resize: position saved with it; Mini untouched")
+	check(pool == 3 and #P.items == 8 and shownItems() == 8 and P.more.text:GetText() == "1-8 of 20", "resize: rows for the viewport only, range from those shown")
+	local W, H = P._w, P._h
+	check(-listBottom() <= H - 32 and P.items[8]._w == W - 30 and P.items[8].name._w >= 240 and P.items[8].rate._point[4] + 70 <= W - 30
+		and P.itemBar._point[1] == "TOPRIGHT" and P.itemBar._point[2] == P.list and P.list._w == W - 20 and P.itemBar._h == P.list._h,
+		"resize: item rows use the width beside the bar and stay above the controls")
+	check(P.headValue._w == W - 100 and P.sub._w == W - 20 and P.recent.value._w == W - 100 and P.badge._point[4] + P.badge._w == W - 10,
+		"resize: headline, recent pace and badge use the width")
+	check(P.std.graphButton._point[4] + P.std.graphButton._w <= W - g._w - 3 and P.std.trend.text._w >= 200, "resize: trend takes the extra width, grip kept clear")
+	headerChecks("resize: ")
+	check(s.state == state and #s.events == events and s.active == active and #M.History() == nhist, "resize: the run is untouched")
+
+	-- Bogus sizes from the client clamp to the minimum; repeated events are harmless.
+	down(g)
+	P:SetSize(50, 0 / 0)
+	P:SetSize(50, 0 / 0)
+	up(g)
+	check(panel.standard.w == 300 and panel.standard.h == 202 and P._w == 300 and P._h == 202 and shownItems() == 3, "resize: unusable sizes fall back to the minimum")
+	up(g)
+	check((P._stops or 0) >= 2 and not UI.IsSizing(P), "resize: a second release does nothing")
+
+	-- Graph open: the drag changes Normal's body and its item list; the graph
+	-- keeps its height and moves below the list.
+	drag(P, 340, 260)
+	Panel.SetGraph(true)
+	local G = P.graph
+	check(P._w == 340 and P._h == 410 and G:IsShown() and G._h == 146 and shownItems() == 6, "resize: graph opens below the saved Normal")
+	check(P._bounds[2] == 202 + 150 and P._bounds[1] == 300, "resize: graph open shrinks to Normal's minimum plus the graph")
+	local nlines, t0 = #(rawget(G.plot, "_lines") or {}), timelines
+	b0 = builds
+	local function graphKept(label, body, w)
+		check(G._h == 146 and G.ph == 146 - 30 and G.pw == w - 20 - 56 and G._point[5] == -(body - 32), label .. ": graph height kept, width followed, below the list")
+		check(-listBottom() <= body - 32 and body - 32 + G._h <= P._h - 32, label .. ": list, graph and controls do not overlap")
+	end
+	local function twelve(label)
+		check(shownItems() == 12 and P.more:IsShown() and P.more.text:GetText() == "1-12 of 20" and P.items[12].name:GetText() == list[12].name,
+			label .. ": twelve rows fill the list, the range shows the rest")
+	end
+	down(g)
+	for h = 420, 520, 20 do
+		P:SetSize(400, h)
+	end
+	check(builds == b0 and timelines == t0 and #(rawget(G.plot, "_lines") or {}) == nlines, "resize: graph redraws from the cached timeline, no new lines")
+	check(panel.standard.w == 340 and panel.standard.h == 260 and panel.graphHeight == 150, "resize: graph drag saves nothing mid-drag")
+	twelve("resize: drag")
+	graphKept("resize: drag", 370, 400)
+	up(g)
+	check(panel.graphHeight == 150 and panel.standard.h == 370 and panel.standard.w == 400 and P._h == 520, "resize: the extra height goes to Normal's list")
+	twelve("resize: release")
+	graphKept("resize: release", 370, 400)
+	local hw = G.pw / ns.Report.BUCKETS
+	for j, h in ipairs(G.hits) do
+		check(math.abs(h._point[4] - (j - 1) * hw) < 1e-6 and math.abs(h._w - hw) < 1e-6 and h._h == G.ph and G.shade[j]._h == G.ph,
+			"resize: hover region and shade follow the plot " .. j)
+	end
+	check(G.xRight._point[4] == 52 + G.pw - 60 and G.yLo._point[5] == -(16 + G.ph - 10), "resize: axis labels follow the plot")
+	for _, l in ipairs(rawget(G.plot, "_lines") or {}) do
+		if l:IsShown() then
+			for _, p in ipairs({ l._start, l._end }) do
+				check(p[3] == p[3] and p[3] >= -1e-6 and p[3] <= G.pw + 1e-6 and p[4] >= -1e-6 and p[4] <= G.ph + 1e-6, "resize: line inside the plot")
+			end
+		end
+	end
+	Panel.SetGraph(false)
+	check(P._h == 370 and P._w == 400 and not G:IsShown() and shownItems() == 12, "resize: closing the graph keeps the list")
+	Panel.SetGraph(true)
+	check(P._h == 520 and G:IsShown(), "resize: reopening adds the graph below the same list")
+	twelve("resize: reopened")
+	-- Mini, Normal and the report keep the grown Normal with its graph.
+	Panel.SetMode("mini")
+	check(P._w == 232 and P._h == 100 and not G:IsShown(), "resize: Mini keeps its own size with the graph open")
+	P.expand._scripts.OnClick(P.expand)
+	check(visibleView() == "standard" and P._w == 400 and P._h == 520 and G:IsShown(), "resize: Mini + -> grown Normal with its graph")
+	P.expand._scripts.OnClick(P.expand)
+	check(visibleView() == "report", "resize: Normal + -> Report")
+	LazyPharmFrame.collapse._scripts.OnClick(LazyPharmFrame.collapse)
+	check(visibleView() == "standard" and P._w == 400 and P._h == 520 and shownItems() == 12, "resize: Report - -> the same grown Normal")
+	-- Shrinking with the graph open returns the list to its minimum.
+	down(g)
+	P:SetSize(400, 352)
+	check(shownItems() == 3 and P.more.text:GetText() == "1-3 of 20", "resize: shrinking shows fewer items during the drag")
+	graphKept("resize: shrink", 202, 400)
+	up(g)
+	check(panel.standard.h == 202 and panel.graphHeight == 150 and P._h == 352 and shownItems() == 3, "resize: graph open shrinks to the minimum list")
+	drag(P, 400, 300)
+	check(panel.standard.h == 202 and panel.graphHeight == 150 and P._h == 352, "resize: below the minimum falls back to it")
+	-- An older, taller saved graph keeps its height through a resize.
+	panel.graphHeight = 200
+	Panel.SetGraph(false)
+	Panel.SetGraph(true)
+	check(P._h == 402 and G._h == 196 and P._bounds[2] == 402, "resize: a saved taller graph is kept")
+	drag(P, 400, 500)
+	check(panel.graphHeight == 200 and panel.standard.h == 300 and P._h == 500 and G._h == 196 and shownItems() == 8, "resize: resizing leaves a saved taller graph alone")
+	-- Right-click: Normal and its graph back to defaults, position kept.
+	point0 = ns.Copy(panel.point)
+	up(g, "RightButton")
+	check(P._w == 300 and P._h == 352 and panel.standard.w == 300 and panel.standard.h == 202 and panel.graphHeight == 150, "resize: reset Normal and the graph")
+	check(panel.point[1] == point0[1] and panel.point[3] == point0[3] and panel.graph and Panel.Window() == panel.window, "resize: reset keeps position, graph and window")
+	Panel.SetGraph(false)
+
+	-- Mini keeps its own size; the body still expands.
+	Panel.SetMode("mini")
+	check(P._w == 232 and P._h == 100, "resize: Mini at its own default")
+	drag(P, 320, 140)
+	local body = P.mini.body
+	check(panel.mini.w == 320 and panel.mini.h == 140 and panel.standard.w == 300 and body._w == 304 and body._h == 140 - 56 and body.value._w == 304,
+		"resize: Mini saved alone; its body takes the room")
+	check(P.mini.graphButton._point[4] + P.mini.graphButton._w <= 320 - g._w - 3 and P.mini.trend.text._w >= 140, "resize: Mini controls follow the width")
+	Panel.SetMode("standard")
+	check(P._w == 300 and P._h == 202, "resize: Normal keeps its own size")
+	Panel.SetMode("mini")
+	check(P._w == 320 and P._h == 140, "resize: Mini restored")
+	-- A view switch, hide or settings ends a drag and saves it to the view being left.
+	down(g)
+	P:SetSize(330, 150)
+	Panel.SetMode("standard")
+	check(not UI.IsSizing(P) and panel.mini.w == 330 and panel.mini.h == 150 and panel.standard.w == 300 and P._w == 300, "resize: view switch ends the drag for Mini")
+	down(g)
+	P:SetSize(310, 220)
+	Panel.Hide(true)
+	check(not UI.IsSizing(P) and rawget(P, "_sizingFrom") == nil and panel.standard.w == 310 and panel.standard.h == 220, "resize: hiding ends the drag")
+	slash("")
+	check(P._w == 310 and P._h == 220 and not UI.IsSizing(P), "resize: showing again does not resume a drag")
+	down(g)
+	Config.Show()
+	check(not UI.IsSizing(P), "resize: opening settings ends the drag")
+	LazyPharmConfig:Hide()
+	Panel.SetMode("mini")
+	up(g, "RightButton")
+	check(P._w == 232 and P._h == 100 and panel.mini.w == 232 and panel.standard.w == 310, "resize: reset Mini only")
+	body._scripts.OnClick(body)
+	check(Panel.Mode() == "standard", "resize: Mini body still expands")
+
+	-- Top items: every item reachable by wheel or bar; rows follow the
+	-- viewport, never the item count; scrolling rebuilds nothing.
+	do
+		local cur = list
+		Rpt.Acquired = function()
+			return cur
+		end
+		local sixteen = {}
+		for i = 1, 16 do
+			sixteen[i] = list[i]
+		end
+		cur = sixteen
+		drag(P, 310, 420)
+		check(shownItems() == 16 and not P.more:IsShown() and not P.itemBar:IsShown() and P.items[16].name:GetText() == list[16].name and P.items[16]._w == 290,
+			"list: sixteen items in a tall window all show, no range or bar")
+		local many = {}
+		for i = 1, 200 do
+			many[i] = { itemID = 200000 + i, name = ("Many %d"):format(i), qty = i, perHour = i, unknown = 0, value = 1, valuePerHour = 1, row = { inBy = {} } }
+		end
+		cur = many
+		Panel.Refresh()
+		check(shownItems() == 15 and #P.items == 16 and P.more.text:GetText() == "1-15 of 200" and P.itemBar._max == 185, "list: 200 items, rows for the viewport")
+		b0 = builds
+		local acquiredCalls, realAcquired = 0, Rpt.Acquired
+		Rpt.Acquired = function(...)
+			acquiredCalls = acquiredCalls + 1
+			return realAcquired(...)
+		end
+		for _ = 1, 3 do
+			P.list._scripts.OnMouseWheel(P.list, -1)
+		end
+		check(P.more.text:GetText() == "4-18 of 200" and P.items[1].name:GetText() == "Many 4" and P.itemBar._value == 3, "list: wheel scrolls")
+		P.itemBar:SetValue(185)
+		check(P.items[15].name:GetText() == "Many 200" and P.more.text:GetText() == "186-200 of 200", "list: bar reaches the last item")
+		P.items[15]._scripts.OnEnter(P.items[15])
+		check(GameTooltip._tipLines[1][1] == "Many 200" and GameTooltip._tipLines[2][1]:find("Acquired 200", 1, true), "list: last item's own hover")
+		P.items[15]._scripts.OnMouseWheel(P.items[15], -1)
+		check(P.items[15].name:GetText() == "Many 200" and P.itemBar._value == 185, "list: wheel stops at the end")
+		check(builds == b0 and acquiredCalls == 0, "list: scrolling rebuilds and reprices nothing")
+		Rpt.Acquired = realAcquired
+		drag(P, 310, 420)
+		drag(P, 310, 420)
+		check(#P.items == 16 and P.items[15].name:GetText() == "Many 200", "list: repeated resizes keep the pool and the position")
+		-- Ranking change: the first item shown stays first.
+		local reversed = {}
+		for i = 200, 1, -1 do
+			reversed[#reversed + 1] = many[i]
+		end
+		cur = reversed
+		Panel.Refresh()
+		check(P.items[1].name:GetText() == "Many 186" and P.more.text:GetText() == "15-29 of 200", "list: ranking change keeps the first item in view")
+		cur = many
+		Panel.Refresh()
+		check(P.items[1].name:GetText() == "Many 186", "list: and back")
+		-- Growing at the end of the list shows more items, not empty rows.
+		drag(P, 310, 600)
+		check(shownItems() == 26 and P.more.text:GetText() == "175-200 of 200" and P.items[26].name:GetText() == "Many 200", "list: growing at the end clamps")
+		-- Graph and view changes keep the position.
+		P.itemBar:SetValue(50)
+		Panel.SetGraph(true)
+		check(P.graph:IsShown() and P.graph._h == 146 and P.more.text:GetText() == "51-76 of 200", "list: graph open keeps the position")
+		Panel.SetGraph(false)
+		Panel.SetMode("mini")
+		check(P.mini.body.tip[5]:find("Many 1:", 1, true) and P.mini.body.tip[8] == "+197 more", "list: Mini hover keeps its top three")
+		Panel.SetMode("standard")
+		check(P.more.text:GetText() == "51-76 of 200", "list: Mini and back keeps the position")
+		-- Largest and smallest sizes.
+		drag(P, 1920, 1080)
+		check(shownItems() == 54 and #P.items == 54 and P.more.text:GetText() == "51-104 of 200" and -listBottom() <= 1080 - 32, "list: screen-size window, rows bounded by the screen")
+		drag(P, 300, 202)
+		check(shownItems() == 3 and #P.items == 54 and P.more.text:GetText() == "51-53 of 200", "list: smallest window")
+		-- Fewer items than rows: back to the top; another session starts at the top.
+		drag(P, 310, 420)
+		cur = sixteen
+		Panel.Refresh()
+		check(shownItems() == 16 and not P.itemBar:IsShown() and P.items[1].name:GetText() == list[1].name, "list: shorter list clamps to the top")
+		cur = many
+		Panel.Refresh()
+		P.itemBar:SetValue(40)
+		local realBuild = M.Build
+		M.Build = function(...)
+			local R = realBuild(...)
+			R.session = {}
+			return R
+		end
+		Panel.Refresh()
+		check(P.more.text:GetText() == "1-15 of 200" and P.items[1].name:GetText() == "Many 1", "list: another session starts at the top")
+		M.Build = realBuild
+		Rpt.Acquired = function()
+			return list
+		end
+		drag(P, 310, 220)
+		Panel.Refresh()
+		GameTooltip:Hide()
+	end
+
+	-- Smaller screen: sizes fit without saving the fit; bounds never invert.
+	UIParent:SetSize(700, 240)
+	P._scripts.OnEvent(P, "DISPLAY_SIZE_CHANGED")
+	check(P._w == 310 and P._h == 220 and P._bounds[4] >= P._bounds[2] and P._bounds[3] >= P._bounds[1], "resize: fits a small screen")
+	Panel.SetGraph(true)
+	check(P._h == 352 and P._bounds[4] >= P._bounds[2] and panel.standard.h == 220, "resize: graph on a too-small screen keeps the minimum, saved size kept")
+	Panel.SetGraph(false)
+	UIParent:SetSize(1920, 1080)
+	P._scripts.OnEvent(P, "DISPLAY_SIZE_CHANGED")
+
+	-- Report: wider viewport, overflow follows, size saved; no rebuild per step.
+	UI.Show()
+	local F = LazyPharmFrame
+	check(F._w == 760 and F._h == 560 and F.grip._parent == F and F._bounds[1] == 760 and F._bounds[2] == 560, "resize: report at its default and minimum")
+	check(F.footer._points.RIGHT[4] <= -F.grip._w - 3, "resize: report footer clear of the grip")
+	LazyPharmDB.ui.section = "items"
+	UI.Refresh()
+	check(F.hscroll:IsShown() and select(2, F.hscroll:GetMinMaxValues()) == F.content._w - UI.LAYOUT.view, "resize: items overflow at the default width")
+	F.hscroll:SetValue(100)
+	b0 = builds
+	down(F.grip)
+	F:SetSize(1000, 700)
+	check(builds == b0 and UI.ViewWidth() == 1000 - 46 and not F.hscroll:IsShown() and F.scroll._hscroll == 0, "resize: wide report needs no sideways scroll")
+	F:SetSize(860, 700)
+	local over = select(2, F.hscroll:GetMinMaxValues())
+	check(builds == b0 and F.hscroll:IsShown() and over == F.content._w - (860 - 46) and F.hscroll:GetValue() <= over, "resize: overflow returns, offset clamped")
+	up(F.grip)
+	check(LazyPharmDB.ui.size.w == 860 and LazyPharmDB.ui.size.h == 700 and LazyPharmDB.ui.point[1] == "TOPLEFT" and panel.standard.w == 310, "resize: report size saved alone")
+	LazyPharmDB.ui.section = "overview"
+	UI.Refresh()
+	check(F.content._w == 860 - 46 and not F.hscroll:IsShown(), "resize: overview fills the wider viewport")
+	for _, w in ipairs(frames) do
+		local d = rawget(w, "data")
+		if w._shown and d and d.kv and w.cells then
+			check(w.cells[2]._w == 860 - 46 - 220, "resize: key/value rows use the width")
+			break
+		end
+	end
+	F:Hide()
+	check(not UI.IsSizing(F), "resize: closing the report is clean")
+	UI.Show()
+	down(F.grip)
+	F:SetSize(900, 720)
+	F:Hide()
+	check(not UI.IsSizing(F) and LazyPharmDB.ui.size.w == 900, "resize: hiding mid-drag ends it")
+	UI.Show()
+	check(s.state == state and #s.events == events and s.active == active and #M.History() == nhist, "resize: no view or size action records")
+
+	-- Reload keeps every view's size.
+	Rpt.Acquired, M.Build, Rpt.Timeline = acquired, build, timeline
+	fire("PLAYER_LOGOUT")
+	fire("ADDON_LOADED", "LazyPharm")
+	fire("PLAYER_LOGIN")
+	P = LazyPharmPanel
+	check(LazyPharmFrame._w == 900 and LazyPharmFrame._h == 720, "resize: report size kept across reload")
+	slash("")
+	Panel.SetMode("standard")
+	check(P._w == 310 and P._h == 220, "resize: Normal size kept across reload")
+	Panel.SetGraph(true)
+	check(P._w == 310 and P._h == 220 + 150 and LazyPharmDB.ui.panel.graphHeight == 150, "resize: reload keeps Normal's list above the graph")
+	Panel.SetGraph(false)
+	Panel.SetMode("mini")
+	check(P._w == 232 and P._h == 100, "resize: Mini size kept across reload")
+	UI.Show()
+	up(LazyPharmFrame.grip, "RightButton")
+	check(LazyPharmFrame._w == 760 and LazyPharmFrame._h == 560 and LazyPharmDB.ui.size.w == 760, "resize: report reset to default")
+	Panel.SetMode("standard")
+	slash("")
 end
 
 -- A newer saved schema disables recording without touching data.

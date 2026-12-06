@@ -59,6 +59,22 @@ last view. Changing view only changes what is shown: the run, its time, the
 report's own section and history choice, and each window's saved position stay
 as they are.
 
+### Window size
+
+Drag the grip in the bottom-right corner of Mini, Normal or the report to
+resize it; the top-left corner stays put. Text keeps its size and the content
+uses the room: wider windows give names and figures more width, a taller
+Normal lists more top items and a larger report shows more rows and
+columns before you need to scroll. Each view remembers its own size, saved when
+you let go; the defaults are also the smallest sizes. Right-click the grip to
+reset the shown view's size; its position, the run and the other views keep
+theirs. A saved size larger than the screen is fitted to it without being
+forgotten.
+
+With the graph open, dragging the height changes Normal's top items list; the
+graph keeps its height below the list. Closing or reopening the graph keeps the
+same list. Right-click resets Normal and the graph's height.
+
 ## Session panel
 
 Mini and Normal are the same small window, which you can drag by its header. It
@@ -97,7 +113,8 @@ Normal shows:
   Items report listing only those items, with why each is listed. **Show all**
   (or the Items tab) returns to every item. The filter only changes the view;
   nothing is repriced;
-- **Top items**: up to three items by the estimated value you acquired, each
+- **Top items**: every item you acquired, by estimated value (three rows at
+  the default size, more when Normal is taller), each
   pickup at the value it had when picked up, shown with units acquired per
   hour, such as `Thick Leather 27/h`. Any item counts: mob loot, gathered or
   fished items, disenchant materials and things you created. Ranks and rates
@@ -106,7 +123,9 @@ Normal shows:
   whose source LazyPharm could not establish still counts, shown as **Unknown source** in
   its hover. An item with no price at pickup is listed after priced ones, never
   as worth zero; a `*` marks a partly or wholly unpriced item. Hover an item for
-  stacks per hour, value acquired and its sources. `+N more` lists the rest.
+  stacks per hour, value acquired and its sources. When not every item fits,
+  scroll the list with the mouse wheel or the bar at its right; a line such as
+  `1-12 of 16` below it shows which ones are in view.
 
 Mini and Normal have the same three session icons along the bottom, with the
 same hover labels; they are only smaller on Mini. Clicking one never changes
@@ -157,12 +176,15 @@ button and a graph button.
   is shaded yellow) where the window holds an unpriced flow, and grey where
   there is not yet a full window of recording behind it. Green and red marks
   show where gains and losses (cash spent, items used, sold or disenchanted)
-  entered the window. Hover any part of the graph for its rolling rate and
-  every flow that entered or left the window there: item, quantity, source
-  or reason (or cash category), its captured value and its effect on the
-  rate (a 5g pickup adds 60g/h to a 5-minute rate). These are estimated rate
-  contributions, not extra gold in your wallet. A hover lists the largest
-  eight and counts the rest; all of them count in the line.
+  entered the window. Hover any part of the graph for its time range and the
+  window's rate at its end, then one row per change: `+` or `-`, the item's
+  icon, name and quantity (or **Cash**), a short cue such as `Loot`, `Used`,
+  `Sold` or `Repair`, and its captured value. **Value in / out** is what
+  entered the window there; **Aged out** is earlier value leaving it, with an
+  arrow for which way that moves the rate, not a new gain or loss.
+  **Unpriced** marks a value that is not known, and **Partial** a rate that
+  counts known value only. A hover shows the eight largest changes and counts
+  the rest; all of them count in the line.
 
 The trend and graph use the same accounting as everything else: values
 captured at pickup, actual cash, transfers and AH escrow excluded, and a sold
@@ -218,7 +240,8 @@ a change made meanwhile with `/lph fee` or `/lph age`.
   Hiding never stops recording, and Settings stays open so you can show it
   again.
 - **Reset panel position** and **Reset report position** move a window back to
-  where it first appeared, even while it is hidden.
+  where it first appeared, even while it is hidden. Sizes are kept; right-click
+  a window's corner grip to reset its size.
 
 **Status** shows whether Auctionator is available (recording and vendor values
 work without it) and whether this character knows Disenchant, which decides if

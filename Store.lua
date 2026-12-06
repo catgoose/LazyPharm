@@ -4,10 +4,14 @@ local _, ns = ...
 --   settings      AH cut and price age limit
 --   dispositions  [itemID] = "AH" | "Vendor": retired overrides, kept for runs
 --                 recorded before best-route valuation
---   ui            report position and open section;
+--   ui            report position, size = { w, h } and open section;
 --                 panel = { shown, point, mode = "standard" | "mini",
 --                           window = pace trend seconds (60 | 300 | 600),
---                           graph = whether Normal shows the rolling graph }
+--                           graph = whether Normal shows the rolling graph,
+--                           mini = { w, h }, standard = { w, h } (Normal
+--                           without the graph), graphHeight = the graph's
+--                           extension below Normal }
+--                 Sizes are frame units; each view keeps its own.
 --   chars[key]    { current = session, history = { stopped sessions, newest first },
 --                   unreadable = { saved runs this build cannot load, kept as-is } }
 -- A newer schema than this build understands is never modified.
@@ -59,6 +63,30 @@ local function validPoint(p)
 	return nil
 end
 
+-- Default window sizes, which are also the smallest allowed. Larger saved
+-- sizes are kept up to MAX_SIZE here; the windows also fit them to the screen
+-- without saving that fit.
+Store.SIZES = {
+	mini = { w = 232, h = 100 },
+	standard = { w = 300, h = 202 },
+	graph = 150,
+	report = { w = 760, h = 560 },
+}
+Store.MAX_SIZE = 8192
+
+-- A finite saved dimension between min and MAX_SIZE; min if unusable.
+function Store.Dimension(v, min)
+	if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then
+		return min
+	end
+	return math.max(min, math.min(v, Store.MAX_SIZE))
+end
+
+local function size(t, def)
+	t = type(t) == "table" and t or {}
+	return { w = Store.Dimension(t.w, def.w), h = Store.Dimension(t.h, def.h) }
+end
+
 -- Returns db, readOnly. A newer schema is returned untouched with readOnly set.
 function Store.Normalize(db)
 	if type(db) ~= "table" then
@@ -80,6 +108,7 @@ function Store.Normalize(db)
 		db.ui.expanded = {}
 	end
 	db.ui.point = validPoint(db.ui.point)
+	db.ui.size = size(db.ui.size, Store.SIZES.report)
 	db.ui.compact = nil -- replaced by the session panel; the report always opens full size
 	local panel = type(db.ui.panel) == "table" and db.ui.panel or {}
 	panel.shown = panel.shown == true
@@ -87,6 +116,9 @@ function Store.Normalize(db)
 	panel.mode = panel.mode == "mini" and "mini" or "standard"
 	panel.window = (panel.window == 60 or panel.window == 600) and panel.window or 300
 	panel.graph = panel.graph == true
+	panel.mini = size(panel.mini, Store.SIZES.mini)
+	panel.standard = size(panel.standard, Store.SIZES.standard)
+	panel.graphHeight = Store.Dimension(panel.graphHeight, Store.SIZES.graph)
 	db.ui.panel = panel
 	db.chars = type(db.chars) == "table" and db.chars or {}
 	for _, c in pairs(db.chars) do

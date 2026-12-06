@@ -2089,6 +2089,32 @@ test("panel view preference", function()
 	check(ro and db.ui.panel.mode == "huge", "a newer schema is left untouched")
 end)
 
+test("window size preferences", function()
+	local db = Store.Normalize({})
+	local p = db.ui.panel
+	check(p.mini.w == 232 and p.mini.h == 100 and p.standard.w == 300 and p.standard.h == 202 and p.graphHeight == 150
+		and db.ui.size.w == 760 and db.ui.size.h == 560, "older saves get each view's default size")
+	local inf, nan = math.huge, 0 / 0
+	db = Store.Normalize({ ui = { point = { "CENTER", "CENTER", 5, 6 }, section = "items", size = { w = 900, h = nan },
+		panel = { mode = "mini", window = 60, graph = true, point = { "TOPLEFT", "BOTTOMLEFT", 1, 2 },
+			mini = { w = 300, h = 120 }, standard = { w = "wide", h = -inf }, graphHeight = 1e9 } } })
+	p = db.ui.panel
+	check(p.mini.w == 300 and p.mini.h == 120, "valid Mini size kept")
+	check(p.standard.w == 300 and p.standard.h == 202, "malformed and infinite Normal size restored to defaults")
+	check(p.graphHeight == Store.MAX_SIZE, "oversized graph height capped")
+	check(db.ui.size.w == 900 and db.ui.size.h == 560, "report width kept, NaN height restored")
+	check(p.mode == "mini" and p.window == 60 and p.graph == true and p.point[3] == 1 and db.ui.point[1] == "CENTER" and db.ui.section == "items",
+		"other preferences kept")
+	db = Store.Normalize({ ui = { size = "big", panel = { mini = { w = 10, h = 20 }, standard = 5, graphHeight = 40 } } })
+	check(db.ui.size.w == 760 and db.ui.panel.mini.w == 232 and db.ui.panel.mini.h == 100 and db.ui.panel.standard.h == 202
+		and db.ui.panel.graphHeight == 150, "sizes below the minimum and non-tables restored")
+	local again = Store.Normalize(db)
+	check(again.ui.panel.mini.w == 232 and again.ui.size.h == 560, "normalizing again changes nothing")
+	local future = { schema = Store.SCHEMA + 1, ui = { size = { w = "x" }, panel = { mini = 3 } } }
+	local fdb, ro = Store.Normalize(future)
+	check(ro and fdb.ui.size.w == "x" and fdb.ui.panel.mini == 3 and fdb.ui.panel.standard == nil, "a newer schema's sizes are left untouched")
+end)
+
 ------------------------------------------------------------------------------
 -- 17. Profession leveling flows: AH, mail, vendors, crafting and DE
 ------------------------------------------------------------------------------

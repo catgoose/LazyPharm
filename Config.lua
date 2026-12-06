@@ -280,6 +280,8 @@ function Config.Show()
 	if not frame then
 		return
 	end
+	ns.UI.StopSizing(LazyPharmFrame) -- a farming window's resize ends here
+	ns.UI.StopSizing(LazyPharmPanel)
 	if frame:IsShown() then
 		frame:Raise()
 		return
