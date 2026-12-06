@@ -62,14 +62,15 @@ as they are.
 ## Session panel
 
 Mini and Normal are the same small window, which you can drag by its header. It
-remembers where you put it, whether it was open and its view.
+remembers where you put it, whether it was open, its view, the pace trend
+window and whether the graph is open.
 
 - **Mini**, for watching while you farm: the state and active time in the
   header, the estimated net per hour in large type and the session **Total**
   below it. Losses keep their minus sign, a `*` marks an incomplete estimate and
   **warming** shows until there is enough time for a rate. Hover for the last
-  10 minutes' pace, price coverage and your top items with their quantities and
-  units per hour. The session icons run the session without expanding (see
+  10 minutes' pace, the pace trend, price coverage and your top items with
+  their quantities and units per hour. The session icons run the session without expanding (see
   below); hover one for its name and what it does. Click the figures, or
   **+**, to expand to Normal. Drag Mini by its header; dragging never expands
   it.
@@ -121,6 +122,55 @@ the view or moves the panel.
   the run stays in **Sessions** with its final figures. It is greyed out with no
   session. Recording stays off until you press **Start** again, which begins a
   new session.
+
+### Pace trend and graph
+
+Right of the session icons, both views show the **pace trend**, a window
+button and a graph button.
+
+- **Pace trend**: whether your recent estimated net per hour is rising or
+  falling. With the window W (1, 5 or 10 minutes of active recording time) it
+  compares the last W (from W ago up to now) with the W before it (from 2W ago
+  up to, but not including, W ago), each as net per hour, and shows the change:
+  a green up arrow with the signed amount (for example `+20g/h` when the
+  previous window ran at 40g/h and the last at 60g/h), a red down arrow with
+  the signed amount, or a grey dash with **flat** when the change is under
+  1 silver/h. Improving from -30g/h to -10g/h points up. It is a change in
+  copper per hour, never a percentage. The label is rounded (whole gold from
+  1g/h, whole silver below); hover for the exact previous and last windows, their
+  nets and rates, the change and price coverage. It needs two full windows
+  (2, 10 or 20 recorded minutes) and shows **warming** until then; **partial**,
+  with no direction, when either window holds an unpriced flow. Windows with no
+  loot at all count as zero. It is not the session average (**Est. net/h**)
+  and not a forecast: one rare drop can swing a short window.
+- **Window button** (`1m`, `5m` or `10m`, 5m by default): click to cycle
+  1m -> 5m -> 10m. Mini, Normal, the graph and the report's Overview all use
+  it. Changing it only changes the view; nothing is recorded or repriced.
+- **Graph button** (three bars): on Normal it opens or closes a drawer below the
+  panel; on Mini it expands to Normal with the drawer open. The drawer shows a
+  line of the rolling net per hour of the selected window over the last 2W
+  (left edge, midpoint and **Now** labelled), with a zero line and a blue line
+  for the previous window's rate. Its last point is the trend's current
+  window. Each point uses the same full W of flows ending at that moment, so
+  a pickup raises the line for W and then drops out of it again: that drop is
+  the value **aging out**, not a loss. The line is not drawn (and the stretch
+  is shaded yellow) where the window holds an unpriced flow, and grey where
+  there is not yet a full window of recording behind it. Green and red marks
+  show where gains and losses (cash spent, items used, sold or disenchanted)
+  entered the window. Hover any part of the graph for its rolling rate and
+  every flow that entered or left the window there: item, quantity, source
+  or reason (or cash category), its captured value and its effect on the
+  rate (a 5g pickup adds 60g/h to a 5-minute rate). These are estimated rate
+  contributions, not extra gold in your wallet. A hover lists the largest
+  eight and counts the rest; all of them count in the line.
+
+The trend and graph use the same accounting as everything else: values
+captured at pickup, actual cash, transfers and AH escrow excluded, and a sold
+or disenchanted item leaving at its pickup value as the cash or materials
+arrive. LazyPharm keeps timed cash for the last 30 minutes of recording. Runs
+recorded by an earlier version only kept 10 minutes of it, so their longer
+windows warm up again; a stopped run without enough timed detail, or shorter
+than two windows, shows **n/a**.
 
 Completed sessions are kept per character until you delete them. **Sessions**
 in the report (or `/lph history`) lists every session, newest first, with
@@ -267,6 +317,7 @@ too wide for the window, such as **Items**, scroll sideways with the bar under
 the table. Hover a cut-off name to read it in full. The sections are:
 
 1. **Overview**: session name, date, net value, the last 10 minutes' rate,
+   the pace trend for the selected window with both windows' rates,
    actual wallet change, the estimated inventory change, yields by source,
    deaths, coverage notes, where the session started, and the rolling table (**Metric / + In / - Out / Net
    change / Net per hour**).

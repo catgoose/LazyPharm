@@ -5,15 +5,18 @@ local _, ns = ...
 -- hour and total, the last 10 minutes' net per hour, a price coverage badge
 -- and the most valuable acquired items of the current session. Mini shows
 -- state, time, net per hour and total (the rest on hover). Both views end in
--- the same Start/Pause/Resume, Stop and Clear icons, smaller on Mini. It reads
--- the same Report model as the report. Header + and - move one step along the ladder;
--- only one farming view is shown at a time.
+-- the same Start/Pause/Resume, Stop and Clear icons, smaller on Mini, then the
+-- pace trend arrow, its 1m / 5m / 10m window button and the graph button. The
+-- graph opens as a drawer below Normal. It reads the same Report model as the
+-- report. Header + and - move one step along the ladder; only one farming view
+-- is shown at a time.
 local Panel = {}
 ns.Panel = Panel
 
 local Money, Report, F = ns.Money, ns.Report, ns.UI.Format
 
 local frame, db
+local drawer -- the graph drawer, created when first opened
 local dirty = true
 local WIDTH, HEIGHT = 300, 202
 local MINI_W, MINI_H = 232, 100
@@ -23,6 +26,9 @@ local MINI_ICON, NORMAL_ICON = 20, 24 -- session icons: the same set, smaller on
 local ICON_GAP = 4
 local ITEM_LINES = 3
 local LIST_Y = -86 -- list header and price badge; item lines follow
+local DRAWER_H = 150 -- the graph drawer below Normal's body, when open
+local PLOT = { left = 52, right = 4, top = 16, bottom = 14 } -- plot insets in the drawer
+local TIP_ROWS = 8 -- contribution rows in a graph hover
 
 local function main()
 	return ns.Main
@@ -200,6 +206,15 @@ function Panel.Mode()
 	return db and db.ui.panel.mode or "standard"
 end
 
+-- Pace trend window in seconds, shared by Mini, Normal, the graph and the report.
+function Panel.Window()
+	return db and db.ui.panel.window or 300
+end
+
+function Panel.GraphOpen()
+	return db ~= nil and db.ui.panel.graph == true
+end
+
 -- One view's Start/Pause/Resume, Stop and Clear icons along the bottom, below
 -- its body and clear of the header. Both views get the same set and handlers;
 -- `size` is the only difference. Hover labels come from showControls().
@@ -230,6 +245,61 @@ local function sessionIcons(view, size)
 	view.clear.glyph = { reset }
 end
 
+-- Bar-chart glyph for the graph button, drawn like the session icons' glyphs.
+local CHART_GLYPH = { { -4, -2.5, 2, 5 }, { 0, -1, 2, 8 }, { 4, 0.5, 2, 11 } }
+
+-- The rest of one view's control row, right of the session icons: the pace
+-- trend (arrow and change), its window button and the graph button.
+local function trendControls(view, size, width)
+	local mini = width == MINI_W
+	local right = width - 8
+	local g = CreateFrame("Button", nil, view)
+	g:SetSize(size, size)
+	g:SetNormalTexture(SQUARE.up)
+	g:SetPushedTexture(SQUARE.down)
+	g:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+	g:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", right - size, 8)
+	g.glyph = glyph(g, CHART_GLYPH)
+	g:SetScript("OnClick", function()
+		if mini then
+			Panel.SetGraph(true)
+			Panel.SetMode("standard")
+		else
+			Panel.SetGraph(not Panel.GraphOpen())
+		end
+	end)
+	hover(g)
+	view.graphButton = g
+	local ww = mini and 26 or 30
+	local w = CreateFrame("Button", nil, view)
+	w:SetSize(ww, size)
+	w:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", right - size - ICON_GAP - ww, 8)
+	w:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+	w.text = text(w, "GameFontNormalSmall", 0, -math.floor((size - 10) / 2), ww, "CENTER")
+	w:SetScript("OnClick", function()
+		Panel.CycleWindow()
+	end)
+	hover(w)
+	view.window = w
+	local x0 = 8 + 3 * (size + ICON_GAP)
+	local tw = right - size - ICON_GAP - ww - ICON_GAP - x0
+	local t = CreateFrame("Frame", nil, view)
+	t:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", x0, 8)
+	t:SetSize(tw, size)
+	local a = mini and 10 or 12
+	t.arrow = t:CreateTexture(nil, "ARTWORK")
+	t.arrow:SetSize(a, a)
+	t.arrow:SetPoint("LEFT", t, "LEFT", 0, 0)
+	t.flat = t:CreateTexture(nil, "ARTWORK")
+	t.flat:SetColorTexture(1, 1, 1)
+	t.flat:SetVertexColor(0.6, 0.6, 0.6)
+	t.flat:SetSize(a - 2, 2)
+	t.flat:SetPoint("LEFT", t, "LEFT", 1, 0)
+	t.text = text(t, "GameFontHighlightSmall", a + 3, -math.floor((size - 10) / 2), tw - a - 3)
+	hover(t)
+	view.trend = t
+end
+
 local function createMini()
 	local mini = CreateFrame("Frame", nil, frame)
 	mini:SetAllPoints(frame)
@@ -245,7 +315,75 @@ local function createMini()
 	end)
 	mini.body = body
 	sessionIcons(mini, MINI_ICON)
+	trendControls(mini, MINI_ICON, MINI_W)
 	frame.mini = mini
+end
+
+local bucketTip
+
+-- The graph drawer: plot, axis labels, partial shading, loot and expense
+-- markers and one hover region per Report.Timeline bucket. Line segments are
+-- created as they are first needed. Built the first time the drawer opens.
+local function createGraph()
+	local g = CreateFrame("Frame", nil, frame.std)
+	local gw, gh = WIDTH - 20, DRAWER_H - 4
+	g:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, -(HEIGHT - 32))
+	g:SetSize(gw, gh)
+	g.title = text(g, "GameFontNormalSmall", 0, -1, gw)
+	local pw, ph = gw - PLOT.left - PLOT.right, gh - PLOT.top - PLOT.bottom
+	local plot = CreateFrame("Frame", nil, g)
+	plot:SetPoint("TOPLEFT", g, "TOPLEFT", PLOT.left, -PLOT.top)
+	plot:SetSize(pw, ph)
+	g.plot, g.pw, g.ph = plot, pw, ph
+	local bg = plot:CreateTexture(nil, "BACKGROUND")
+	bg:SetAllPoints(plot)
+	bg:SetColorTexture(1, 1, 1, 0.05)
+	-- Time without a full window of covered recording.
+	g.missing = plot:CreateTexture(nil, "BORDER")
+	g.missing:SetColorTexture(0.5, 0.5, 0.5, 0.2)
+	g.note = text(plot, "GameFontDisableSmall", 4, -4, pw - 8)
+	g.zero = plot:CreateTexture(nil, "ARTWORK")
+	g.zero:SetColorTexture(0.75, 0.75, 0.75, 0.7)
+	g.prev = plot:CreateTexture(nil, "ARTWORK")
+	g.prev:SetColorTexture(0.45, 0.65, 1, 0.9)
+	g.prevLabel = text(plot, "GameFontDisableSmall", 0, 0, 90, "RIGHT")
+	g.yHi = text(g, "GameFontDisableSmall", 0, -PLOT.top, PLOT.left - 4, "RIGHT")
+	g.yZero = text(g, "GameFontDisableSmall", 0, 0, PLOT.left - 4, "RIGHT")
+	g.yLo = text(g, "GameFontDisableSmall", 0, -(PLOT.top + ph - 10), PLOT.left - 4, "RIGHT")
+	local xy = -(PLOT.top + ph + 2)
+	g.xLeft = text(g, "GameFontDisableSmall", PLOT.left, xy, 60)
+	g.xMid = text(g, "GameFontDisableSmall", PLOT.left + pw / 2 - 30, xy, 60, "CENTER")
+	g.xRight = text(g, "GameFontDisableSmall", PLOT.left + pw - 60, xy, 60, "RIGHT")
+	g.lines, g.hits, g.shade, g.up, g.down = {}, {}, {}, {}, {}
+	local hw = pw / Report.BUCKETS
+	for j = 1, Report.BUCKETS do
+		local x = (j - 1) * hw
+		local sh = plot:CreateTexture(nil, "BORDER")
+		sh:SetColorTexture(1, 0.8, 0.2, 0.15)
+		sh:SetPoint("TOPLEFT", plot, "TOPLEFT", x, 0)
+		sh:SetSize(hw, ph)
+		g.shade[j] = sh
+		local up = plot:CreateTexture(nil, "OVERLAY")
+		up:SetColorTexture(0.2, 0.87, 0.2)
+		up:SetSize(4, 4)
+		up:SetPoint("TOPLEFT", plot, "TOPLEFT", x + hw / 2 - 2, -1)
+		g.up[j] = up
+		local down = plot:CreateTexture(nil, "OVERLAY")
+		down:SetColorTexture(1, 0.33, 0.27)
+		down:SetSize(4, 4)
+		down:SetPoint("BOTTOMLEFT", plot, "BOTTOMLEFT", x + hw / 2 - 2, 1)
+		g.down[j] = down
+		local hit = CreateFrame("Frame", nil, plot)
+		hit:SetPoint("TOPLEFT", plot, "TOPLEFT", x, 0)
+		hit:SetSize(hw, ph)
+		hit:EnableMouse(true)
+		hit.bucket = j
+		hit:SetScript("OnEnter", bucketTip)
+		hit:SetScript("OnLeave", hideTooltip)
+		g.hits[j] = hit
+	end
+	drawer = g
+	frame.graph = g
 end
 
 local EXPAND_TIP = {
@@ -258,7 +396,14 @@ local EXPAND_TIP = {
 -- settings gear and X. Mini has no -.
 local function layout()
 	local mini = Panel.Mode() == "mini"
-	frame:SetSize(mini and MINI_W or WIDTH, mini and MINI_H or HEIGHT)
+	local graph = not mini and Panel.GraphOpen()
+	if graph and not drawer then
+		createGraph()
+	end
+	frame:SetSize(mini and MINI_W or WIDTH, mini and MINI_H or (HEIGHT + (graph and DRAWER_H or 0)))
+	if drawer then
+		drawer:SetShown(graph)
+	end
 	frame.std:SetShown(not mini)
 	frame.mini:SetShown(mini)
 	frame.collapse:SetShown(not mini)
@@ -390,6 +535,7 @@ local function create()
 	frame.more = more
 
 	sessionIcons(std, NORMAL_ICON)
+	trendControls(std, NORMAL_ICON, WIDTH)
 	frame.start, frame.stop, frame.clear = std.start, std.stop, std.clear
 
 	createMini()
@@ -527,6 +673,229 @@ local function fitText(fs, texts)
 	end
 end
 
+-- Twice the window, as the graph's time span label.
+local function spanLabel(W)
+	return ("%dm"):format(2 * W / 60)
+end
+
+local ARROW = { up = "Interface\\Buttons\\Arrow-Up-Up", down = "Interface\\Buttons\\Arrow-Down-Up" }
+local ARROW_RGB = { up = { 0.2, 0.87, 0.2 }, down = { 1, 0.33, 0.27 } }
+
+-- One view's trend arrow, change, window button and graph button.
+local function showTrend(view, R)
+	local W = Panel.Window()
+	local L = F.window(W)
+	view.window.text:SetText(L)
+	view.window.tip = { "Pace trend window: " .. L,
+		("Click to cycle 1m, 5m, 10m. The arrow compares the last %s of recording with the %s before it; the graph follows."):format(L, L) }
+	if view == frame.mini then
+		view.graphButton.tip = { "Show graph", ("Expand to Normal with the rolling %s gold/hour graph open"):format(L) }
+	else
+		view.graphButton.tip = { Panel.GraphOpen() and "Hide graph" or "Show graph",
+			("Rolling %s net/h over the last %s, with what entered and left the window"):format(L, spanLabel(W)) }
+	end
+	local t = view.trend
+	if not R then
+		t.arrow:Hide()
+		t.flat:Hide()
+		t.text:SetText("")
+		t.tip = nil
+		return
+	end
+	local tt = F.trend(R, W)
+	local dir = ARROW[tt.state]
+	t.arrow:SetShown(dir ~= nil)
+	t.flat:SetShown(dir == nil)
+	if dir then
+		t.arrow:SetTexture(dir)
+		t.arrow:SetDesaturated(true)
+		t.arrow:SetVertexColor(unpack(ARROW_RGB[tt.state]))
+	end
+	fitText(t.text, { tt.short, (tt.short:gsub("/h", "")) })
+	t.tip = tt.tip
+end
+
+local function hideFrom(list, first)
+	for i = first, #list do
+		list[i]:Hide()
+	end
+end
+
+-- The open graph drawer: rolling net per hour of the selected window over
+-- twice that span (see Report.Timeline). Partial and uncovered stretches are
+-- left undrawn and shaded rather than bridged.
+local function showGraph(R)
+	local g = drawer
+	local W = Panel.Window()
+	local L = F.window(W)
+	g.title:SetText(("Rolling %s net/h, last %s"):format(L, spanLabel(W)) .. Money.Colorize("  hover for flows", "unknown"))
+	g.xLeft:SetText("-" .. spanLabel(W))
+	g.xMid:SetText("-" .. L)
+	g.xRight:SetText("Now")
+	local tl = R and Report.Timeline(R, W)
+	g.R, g.tl = R, tl
+	hideFrom(g.lines, 1)
+	hideFrom(g.shade, 1)
+	hideFrom(g.up, 1)
+	hideFrom(g.down, 1)
+	g.prev:Hide()
+	g.prevLabel:Hide()
+	local pw, ph = g.pw, g.ph
+	if not tl or tl.unavailable then
+		g.missing:ClearAllPoints()
+		g.missing:SetPoint("TOPLEFT", g.plot, "TOPLEFT", 0, 0)
+		g.missing:SetSize(pw, ph)
+		g.missing:Show()
+		g.note:SetText(tl and ("Unavailable: this session was " .. tl.unavailable .. ".") or "No session")
+		g.zero:Hide()
+		g.yHi:SetText("")
+		g.yZero:SetText("")
+		g.yLo:SetText("")
+		return
+	end
+	local pts = tl.points
+	local lo, hi = 0, 0
+	for _, p in ipairs(pts) do
+		if p.rate then
+			lo, hi = math.min(lo, p.rate), math.max(hi, p.rate)
+		end
+	end
+	if tl.prev then
+		lo, hi = math.min(lo, tl.prev), math.max(hi, tl.prev)
+	end
+	if hi - lo <= 0 then
+		hi = 10000 -- all zero: a 1g/h scale rather than a flat, undivided one
+	end
+	local pad = (hi - lo) * 0.08
+	lo, hi = lo < 0 and lo - pad or lo, hi > 0 and hi + pad or hi
+	local function X(t)
+		return (t - tl.from) / (tl.to - tl.from) * pw
+	end
+	local function Y(v)
+		return (v - lo) / (hi - lo) * ph
+	end
+	g.zero:ClearAllPoints()
+	g.zero:SetPoint("BOTTOMLEFT", g.plot, "BOTTOMLEFT", 0, Y(0))
+	g.zero:SetSize(pw, 1)
+	g.zero:Show()
+	if tl.prev then
+		g.prev:ClearAllPoints()
+		g.prev:SetPoint("BOTTOMLEFT", g.plot, "BOTTOMLEFT", 0, Y(tl.prev))
+		g.prev:SetSize(pw, 1)
+		g.prev:Show()
+		g.prevLabel:ClearAllPoints()
+		g.prevLabel:SetPoint("BOTTOMLEFT", g.plot, "BOTTOMLEFT", pw - 92, math.min(ph - 10, Y(tl.prev) + 1))
+		g.prevLabel:SetText("previous " .. L)
+		g.prevLabel:Show()
+	end
+	g.yHi:SetText(F.compactRate(hi))
+	g.yLo:SetText(F.compactRate(lo))
+	local zy = Y(0)
+	g.yZero:ClearAllPoints()
+	g.yZero:SetPoint("TOPLEFT", g, "TOPLEFT", 0, -(PLOT.top + ph - zy - 5))
+	g.yZero:SetText((zy > 12 and zy < ph - 12) and "0" or "")
+	-- Uncovered prefix (warming, or older runs with less timed detail).
+	local first
+	for k, p in ipairs(pts) do
+		if p.rate then
+			first = k
+			break
+		end
+	end
+	local gap = first and X(pts[first].t) or pw
+	g.missing:ClearAllPoints()
+	g.missing:SetPoint("TOPLEFT", g.plot, "TOPLEFT", 0, 0)
+	g.missing:SetSize(gap, ph)
+	g.missing:SetShown(gap > 0.5)
+	g.note:SetText(gap >= 70 and ("Needs a full %s window"):format(L) or "")
+	local n = 0
+	for k = 2, #pts do
+		local a, b = pts[k - 1], pts[k]
+		if a.rate and b.rate and not a.partial and not b.partial then
+			n = n + 1
+			local l = g.lines[n]
+			if not l then
+				l = g.plot:CreateLine(nil, "ARTWORK")
+				l:SetThickness(1.5)
+				l:SetColorTexture(1, 0.82, 0)
+				g.lines[n] = l
+			end
+			l:SetStartPoint("BOTTOMLEFT", g.plot, X(a.t), Y(a.rate))
+			l:SetEndPoint("BOTTOMLEFT", g.plot, X(b.t), Y(b.rate))
+			l:Show()
+		end
+	end
+	for j, b in ipairs(tl.buckets) do
+		g.shade[j]:SetShown(b.partial == true)
+		g.up[j]:SetShown(b.gain > 0)
+		g.down[j]:SetShown(b.loss < 0)
+	end
+end
+
+-- Hover of one graph bucket: the rolling rate at its end, then every flow
+-- that entered or left the window in it (the first TIP_ROWS, largest effect
+-- first, with a count of the rest).
+function bucketTip(self)
+	local g = drawer
+	local tl, R = g and g.tl, g and g.R
+	local b = tl and tl.buckets[self.bucket]
+	if not (GameTooltip and b) then
+		return
+	end
+	local L = F.window(tl.window)
+	local function ago(t)
+		local d = tl.to - t
+		return d < 0.5 and "now" or ("-" .. ns.Duration(d))
+	end
+	GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+	GameTooltip:AddLine(("%s to %s"):format(ago(b.from), ago(b.to)))
+	if b.rate == nil then
+		GameTooltip:AddLine(("No full %s window of covered recording here yet."):format(L), 0.6, 0.6, 0.6, true)
+	else
+		GameTooltip:AddLine(("Rolling %s net/h at %s: %s"):format(L, ago(b.to), F.goldRate(b.rate))
+			.. (b.ratePartial and Money.Colorize(" (known part; unpriced flows)", "risk") or ""), 1, 1, 1, true)
+	end
+	if b.partial then
+		GameTooltip:AddLine("Partial: unpriced flows in the window, so the line is not drawn here.", 1, 0.8, 0.2, true)
+	end
+	local shown, total = 0, #b.entered + #b.aged
+	local function row(e, aged)
+		if shown >= TIP_ROWS then
+			return
+		end
+		shown = shown + 1
+		local label = F.contribution(R, e)
+		local line
+		if e.v == nil then
+			line = label .. ": unpriced"
+		elseif aged then
+			line = ("%s: %s from %s earlier, rate %s"):format(label, F.gold(e.v, true), L, F.goldRate(-e.effect))
+		else
+			line = ("%s: %s, rate %s"):format(label, F.gold(e.v, true), F.goldRate(e.effect))
+		end
+		GameTooltip:AddLine("  " .. line, 1, 1, 1, true)
+	end
+	if #b.entered > 0 then
+		GameTooltip:AddLine("Entered the window:", 1, 0.82, 0)
+		for _, e in ipairs(b.entered) do
+			row(e)
+		end
+	end
+	if #b.aged > 0 and shown < TIP_ROWS then
+		GameTooltip:AddLine(("Left the window, %s old (aging out, not a loss):"):format(L), 1, 0.82, 0, true)
+		for _, e in ipairs(b.aged) do
+			row(e, true)
+		end
+	end
+	if total == 0 then
+		GameTooltip:AddLine("Nothing entered or left the window here.", 0.6, 0.6, 0.6)
+	elseif total > shown then
+		GameTooltip:AddLine(("+%d more not shown; all count in the rate."):format(total - shown), 0.6, 0.6, 0.6)
+	end
+	GameTooltip:AddLine("Rate effects are estimated value per hour, not extra gold in your wallet.", 0.6, 0.6, 0.6, true)
+	GameTooltip:Show()
+end
+
 -- Mini: state and time in the header, net per hour large, total below; the
 -- recent pace, price coverage and item rates are on hover.
 local function showMini(R)
@@ -552,6 +921,7 @@ local function showMini(R)
 	local tip = {
 		"Est. net/h " .. rate .. ", total " .. F.gold(R.net, true),
 		"Last 10m " .. recent,
+		("Pace trend %s: %s"):format(F.window(Panel.Window()), F.trend(R, Panel.Window()).text),
 		F.coverage(R),
 	}
 	local list = Report.Acquired(R)
@@ -620,8 +990,13 @@ function Panel.Refresh()
 	frame.state:SetText(R and ("%s  %s"):format(STATE[state] or state, ns.Duration(R.active)) or "Idle")
 	showControls(cur)
 	if Panel.Mode() == "mini" then
+		showTrend(frame.mini, R)
 		showMini(R)
 		return
+	end
+	showTrend(frame.std, R)
+	if Panel.GraphOpen() then
+		showGraph(R)
 	end
 	showRecent(R)
 	showBadge(R)
@@ -675,6 +1050,36 @@ function Panel.SetMode(mode)
 		Panel.Refresh()
 	end
 	ns.Fire("panel")
+end
+
+-- Moves to the next pace trend window (1m -> 5m -> 10m -> 1m). Presentation
+-- only: the run and its facts are unchanged.
+function Panel.CycleWindow()
+	if not db then
+		return
+	end
+	local W, list = Panel.Window(), Report.TREND_WINDOWS
+	local nxt = list[1]
+	for i, w in ipairs(list) do
+		if w == W then
+			nxt = list[i % #list + 1]
+		end
+	end
+	db.ui.panel.window = nxt
+	Panel.Refresh()
+	ns.UI.Refresh()
+end
+
+-- Opens or closes Normal's graph drawer (a Mini panel stays Mini).
+function Panel.SetGraph(open)
+	if not db then
+		return
+	end
+	db.ui.panel.graph = open and true or false
+	if frame then
+		layout()
+		Panel.Refresh()
+	end
 end
 
 -- Back to the default anchor, shown or hidden; the saved position is cleared.

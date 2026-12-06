@@ -42,6 +42,12 @@ local MAX_DEATH_LOG = 50
 Session.MAX_EVENTS = 50000
 -- Recent pace window, in seconds of active recording time.
 Session.RECENT = 600
+-- Timed cash is kept this far back (active seconds): the longest pace trend
+-- compares two 10-minute windows and its graph plots that comparison's rolling
+-- rate over 20 minutes, which needs 30 minutes of flows. At most MAX_CASH
+-- per-second entries are kept; anything older counts as not covered.
+Session.LOOKBACK = 1800
+Session.MAX_CASH = 4000
 
 local function blank(v)
 	return v == nil or v == ""
@@ -89,7 +95,7 @@ function Session.New(meta, now, opening, money)
 		events = {},
 		seq = 0,
 		eventsDropped = 0,
-		recent = { from = 0, cash = {} },
+		recent = { from = 0, cover = 0, cash = {} },
 	}, Session)
 	s.where = { zone = zone, area = area }
 	for id, qty in pairs(opening or {}) do
@@ -133,7 +139,12 @@ function Session.Load(t)
 	if type(r) ~= "table" or type(r.from) ~= "number" or type(r.cash) ~= "table" then
 		-- A run saved before recent pace tracking: an unfinished one tracks from
 		-- here on; a stopped one has no timed facts to show.
-		t.recent = t.state ~= "stopped" and type(t.active) == "number" and { from = t.active, cash = {} } or nil
+		t.recent = t.state ~= "stopped" and type(t.active) == "number" and { from = t.active, cover = t.active, cash = {} } or nil
+	elseif type(r.cover) ~= "number" then
+		-- Saved before the longer lookback: cash was kept only for the RECENT
+		-- seconds before its newest entry.
+		local last = r.cash[#r.cash]
+		r.cover = last and math.max(r.from, last.t - Session.RECENT) or r.from
 	end
 	return setmetatable(t, Session)
 end
@@ -765,33 +776,49 @@ function Session:Money(delta, category, now)
 		self.money.outBy[category] = (self.money.outBy[category] or 0) - delta
 	end
 	if not Session.TRANSFER[category] then
-		self:RecentCash(delta, now)
+		self:RecentCash(delta, now, category)
 	end
 	self:Log("money", now, { m = delta, why = category })
 	return true
 end
 
--- Timed cash facts for the recent pace: signed non-transfer amounts with their
--- active-time offsets. Only the last window is kept.
-function Session:RecentCash(delta, now)
+-- Timed cash facts for the recent pace and the pace trend: non-transfer
+-- amounts with their active-time offsets, one entry per second, category and
+-- sign (so opposite legs keep their explanations). `re`: a reclassification.
+-- Only the last LOOKBACK seconds are kept; `cover` is the earliest offset from
+-- which the kept entries are complete.
+function Session:RecentCash(delta, now, why, re)
 	local r = self.recent
 	if not r then
 		return
 	end
 	local t = self:Offset(now)
 	local cash = r.cash
-	local last = cash[#cash]
-	if last and last.t == t then
-		last.m = last.m + delta
-	else
-		cash[#cash + 1] = { t = t, m = delta }
+	local merged = false
+	for i = #cash, 1, -1 do
+		local c = cash[i]
+		if c.t ~= t then
+			break
+		end
+		if c.why == why and c.re == re and (c.m > 0) == (delta > 0) then
+			c.m, merged = c.m + delta, true
+			break
+		end
 	end
-	local keep = t - Session.RECENT
+	if not merged then
+		cash[#cash + 1] = { t = t, m = delta, why = why, re = re }
+	end
+	local keep = t - Session.LOOKBACK
 	local drop = 0
-	while cash[drop + 1] and cash[drop + 1].t < keep do
+	while cash[drop + 1] and (cash[drop + 1].t < keep or #cash - drop > Session.MAX_CASH) do
+		drop = drop + 1
+	end
+	-- Never keep part of a second.
+	while drop > 0 and cash[drop + 1] and cash[drop + 1].t == cash[drop].t do
 		drop = drop + 1
 	end
 	if drop > 0 then
+		r.cover = math.max(r.cover or r.from, cash[drop].t + 1)
 		for i = 1, #cash do
 			cash[i] = cash[i + drop]
 		end
@@ -810,9 +837,9 @@ function Session:ReclassifyMoney(amount, from, to, now)
 		-- Relabeling within counted cash changes nothing; into or out of a
 		-- transfer it does, from now on.
 		if Session.TRANSFER[from] and not Session.TRANSFER[to] then
-			self:RecentCash(amount, now)
+			self:RecentCash(amount, now, to, true)
 		elseif Session.TRANSFER[to] and not Session.TRANSFER[from] then
-			self:RecentCash(-amount, now)
+			self:RecentCash(-amount, now, from, true)
 		end
 		self:Log("money-reclass", now, { m = amount, from = from, why = to })
 		return true

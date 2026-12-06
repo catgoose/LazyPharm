@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: LazyPharm
 ## Notes: Live estimated gold per hour from Start to Stop, wherever you farm: net value, per-item rates and a session report.
-## Version: 0.1.9
+## Version: 0.1.10
 ## Author: catgoose
 ## OptionalDeps: Auctionator
 ## SavedVariables: LazyPharmDB

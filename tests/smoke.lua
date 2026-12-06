@@ -153,6 +153,23 @@ local function widget(name)
 	function w:GetScale()
 		return self._scale or 1
 	end
+	-- Line segments: their end points, relative to `rel`, kept for layout checks.
+	function w:CreateLine(n, layer)
+		local l = widget(n)
+		l._parent, l._layer = self, layer
+		function l:SetStartPoint(p, rel, x, y)
+			self._start = { p, rel, x or 0, y or 0 }
+		end
+		function l:SetEndPoint(p, rel, x, y)
+			self._end = { p, rel, x or 0, y or 0 }
+		end
+		function l:SetThickness(v)
+			self._thickness = v
+		end
+		self._lines = rawget(self, "_lines") or {}
+		self._lines[#self._lines + 1] = l
+		return l
+	end
 	function w:CreateTexture(n, layer)
 		local t = widget(n)
 		t._parent, t._layer = self, layer
@@ -2072,6 +2089,154 @@ local function lifecycle(mode)
 end
 lifecycle("mini")
 lifecycle("standard")
+
+-- Pace trend arrow, its window button and the graph drawer.
+do
+	local function tipLines(owner)
+		local lines, addLine = {}, GameTooltip.AddLine
+		GameTooltip.AddLine = function(_, t)
+			lines[#lines + 1] = t
+		end
+		owner._scripts.OnEnter(owner)
+		GameTooltip.AddLine = addLine
+		return table.concat(lines, "\n")
+	end
+	local function click(b)
+		b._scripts.OnClick(b)
+	end
+	-- Report rows still shown (the fake reload leaves the row pool on the
+	-- first window's content).
+	local function overviewValue(label)
+		for _, w in ipairs(frames) do
+			local d = rawget(w, "data")
+			if w._shown and d and d[1] == label then
+				return d[2]
+			end
+		end
+	end
+	slash("")
+	Panel.SetMode("standard")
+	if M.Current() then
+		M.Clear()
+	end
+	M.Start()
+	local s = M.Current()
+	local panel = LazyPharmDB.ui.panel
+	check(panel.window == 300 and panel.graph == false, "pace: 5m window, graph closed by default")
+	Panel.Refresh()
+	check(P._h == 202 and P.std.window.text:GetText() == "5m" and P.std.trend.text:GetText():find("warming"), "pace: Normal footer shows 5m, warming")
+	-- Footer: session icons, trend, window and graph buttons in one row inside the frame.
+	for _, v in ipairs({ P.std, P.mini }) do
+		local width = v == P.mini and 232 or 300
+		local row = { v.start, v.stop, v.clear, v.trend, v.window, v.graphButton }
+		for i, b in ipairs(row) do
+			check(b._point[1] == "BOTTOMLEFT" and b._point[4] >= 8 and b._point[4] + b._w <= width - 8 and b._point[5] == 8, "pace: footer control inside the frame " .. i)
+			check(i == 1 or row[i - 1]._point[4] + row[i - 1]._w <= b._point[4], "pace: footer controls do not overlap " .. i)
+			check(b._parent == v and b._scripts.OnEnter, "pace: footer control hovers with its view " .. i)
+		end
+	end
+	check(P.std.trend.arrow._w <= 12 and P.std.trend.text._w >= 100 and P.mini.trend.text._w >= 70, "pace: room for the change")
+	-- Graph with nothing covered yet: uncovered, no line.
+	click(P.std.graphButton)
+	local G = P.graph
+	check(panel.graph == true and P._h == 352 and G:IsShown() and G._parent == P.std, "pace: graph drawer opens below Normal")
+	check(G._point[5] - G._h >= -(352 - 32) and G._point[5] <= -(202 - 32) + 0, "pace: drawer between the body and the control row")
+	local lines0 = 0
+	for _, l in ipairs(rawget(G.plot, "_lines") or {}) do
+		lines0 = lines0 + (l:IsShown() and 1 or 0)
+	end
+	check(lines0 == 0 and G.missing:IsShown() and G.missing._w == G.pw, "pace: nothing covered yet, nothing drawn")
+	check(#G.hits == ns.Report.BUCKETS, "pace: one hover region per bucket")
+	for j, h in ipairs(G.hits) do
+		check(h._point[4] >= 0 and h._point[4] + h._w <= G.pw + 1e-6 and (j == 1 or G.hits[j - 1]._point[4] + G.hits[j - 1]._w <= h._point[4] + 1e-6), "pace: hover regions inside the plot, not overlapping " .. j)
+	end
+	-- Flows: 1g at 60s, 3g at 130s (1m windows).
+	click(P.std.window)
+	click(P.std.window)
+	check(panel.window == 60 and P.std.window.text:GetText() == "1m", "pace: 5m -> 10m -> 1m")
+	tick(60)
+	s:Money(10000, "loot", time())
+	tick(70)
+	Panel.Refresh()
+	local t = P.std.trend
+	check(t.arrow:IsShown() and t.arrow._tex == "Interface\\Buttons\\Arrow-Down-Up" and t.text:GetText():find("-60", 1, true), "pace: slower minute: red down arrow with -60g/h")
+	check(not t.flat:IsShown() and tipLines(t):find("Not the session average", 1, true), "pace: hover explains the difference from the session rate")
+	s:Money(30000, "loot", time())
+	Panel.Refresh()
+	check(t.arrow._tex == "Interface\\Buttons\\Arrow-Up-Up" and t.arrow._vertex[2] > t.arrow._vertex[1] and t.text:GetText():find("+120", 1, true), "pace: faster minute: green up arrow with +120g/h")
+	local tip = tipLines(t)
+	check(tip:find("Previous 1m", 1, true) and tip:find("Last 1m", 1, true) and tip:find("Change:", 1, true), "pace: hover gives both windows and the change")
+	-- Line, markers and hover breakdown.
+	local shown, finite = 0, true
+	for _, l in ipairs(rawget(G.plot, "_lines") or {}) do
+		if l:IsShown() then
+			shown = shown + 1
+			for _, p in ipairs({ l._start, l._end }) do
+				finite = finite and p[3] >= -1e-6 and p[3] <= G.pw + 1e-6 and p[4] >= -1e-6 and p[4] <= G.ph + 1e-6
+			end
+		end
+	end
+	check(shown > 0 and shown <= ns.Report.SAMPLES - 1 and finite, "pace: line drawn inside the plot: " .. shown)
+	check(G.prev:IsShown() and G.zero:IsShown() and G.yHi:GetText() ~= "" and G.missing._w < G.pw / 2, "pace: zero line, previous-window line and scale; only the uncovered start shaded")
+	local last = G.hits[#G.hits]
+	check(G.up[#G.up]:IsShown(), "pace: gain marker in the latest bucket")
+	tip = tipLines(last)
+	check(tip:find("Entered the window", 1, true) and tip:find("Cash: Coins looted", 1, true) and tip:find("not extra gold", 1, true), "pace: hover lists the pickup and its rate effect")
+	check(tip:find("Left the window", 1, true) and tip:find("not a loss", 1, true), "pace: aging out is not shown as a loss")
+	local R = M.Build(s)
+	local tl = ns.Report.Timeline(R, 60)
+	check(tl.points[#tl.points].rate == ns.Report.Trend(R, 60).cur.perHour, "pace: graph ends at the arrow's current rate")
+	-- Many flows at once: bounded rows with a remainder count.
+	for i = 1, 12 do
+		s:Money(100 + i, "c" .. i, time())
+	end
+	Panel.Refresh()
+	tip = tipLines(G.hits[#G.hits])
+	check(tip:find("more not shown; all count in the rate", 1, true), "pace: bounded hover rows with a remainder")
+	-- An unpriced pickup: partial, no direction, shaded and not bridged.
+	local events = #s.events
+	s:In(99999, 1, "loot", { at = time() })
+	Panel.Refresh()
+	check(t.text:GetText():find("partial") and not t.arrow:IsShown() and t.flat:IsShown(), "pace: unpriced flow: partial, no arrow")
+	check(G.shade[#G.shade]:IsShown(), "pace: partial bucket shaded")
+	-- Display actions change nothing.
+	events = #s.events
+	local active = s.active
+	click(P.std.window)
+	click(P.std.graphButton)
+	click(P.std.graphButton)
+	Panel.SetMode("mini")
+	check(P._h == 100 and not G:IsShown() and P.mini.window.text:GetText() == "5m", "pace: Mini keeps its size and shares the window")
+	check(P.mini.trend.text:GetText() ~= "" and not P.mini.trend.text:IsTruncated(), "pace: Mini trend fits")
+	click(P.mini.graphButton)
+	check(Panel.Mode() == "standard" and panel.graph and P._h == 352 and G:IsShown(), "pace: Mini graph button opens Normal with the graph")
+	check(#s.events == events and s.active == active and M.Current() == s, "pace: display actions record nothing")
+	-- Report overview follows the selected window, live and for history.
+	UI.Show()
+	LazyPharmDB.ui.section = "overview"
+	UI.Refresh()
+	local found
+	found = overviewValue("Pace trend (5m)")
+	check(found ~= nil, "pace: overview row for the selected window")
+	M.Stop()
+	M.Clear()
+	UI.ViewHistory(1)
+	UI.Refresh()
+	found = nil
+	found = overviewValue("Pace trend (5m)")
+	check(found and found:find("unavailable"), "pace: a short stopped run shows unavailable in history")
+	UI.viewIndex = nil
+	slash("")
+	-- Reload keeps the choices; closing the drawer restores Normal's size.
+	fire("PLAYER_LOGOUT")
+	fire("ADDON_LOADED", "LazyPharm")
+	fire("PLAYER_LOGIN")
+	P = LazyPharmPanel
+	check(LazyPharmDB.ui.panel.window == 300 and LazyPharmDB.ui.panel.graph == true, "pace: window and drawer kept across reload")
+	Panel.SetGraph(false)
+	check(P._h == 202, "pace: closed drawer restores Normal")
+	ladder("pace: ")
+end
 
 -- A newer saved schema disables recording without touching data.
 LazyPharmDB = { schema = 3, keep = true }

@@ -1650,9 +1650,374 @@ test("recent pace: old runs, raw event cap and bounded storage", function()
 		b:Money(1, "loot", t)
 		b:Money(-1, "mail", t) -- transfers never enter the recent pace
 	end
-	check(#b.recent.cash <= Session.RECENT + 1, "bounded rolling storage: " .. #b.recent.cash)
+	check(#b.recent.cash <= Session.LOOKBACK + 1, "bounded rolling storage: " .. #b.recent.cash)
+	eq(b.recent.cover, 5000 - Session.LOOKBACK, "coverage starts where the oldest kept second does")
 	R = Report.Build(b, env({}, nil, { now = 5000 }))
 	eq(R.recent.net, 601, "the last 600 seconds of cash (both ends inclusive), transfers excluded")
+end)
+
+------------------------------------------------------------------------------
+-- 15b. Pace trend and rolling graph
+------------------------------------------------------------------------------
+
+test("pace trend: windows, exact boundaries, states and tolerance", function()
+	local s = fresh({}, 0, 0)
+	local function trend(now, W)
+		return Report.Trend(Report.Build(s, env({}, nil, { now = now })), W)
+	end
+	s:Money(200, "loot", 0) -- T - 2W: previous window
+	s:Money(1000, "loot", 100)
+	s:Money(500, "loot", 300) -- T - W: current window only
+	s:Money(3000, "loot", 400)
+	s:Fold(600)
+	local tr = trend(600, 300)
+	eq(tr.prev.net, 1200, "previous [T-2W, T-W)")
+	eq(tr.cur.net, 3500, "current [T-W, T]")
+	eq(tr.prev.perHour, 1200 * 12, "previous rate")
+	eq(tr.cur.perHour, 3500 * 12, "current rate")
+	eq(tr.delta, (3500 - 1200) * 12, "signed change in copper per hour")
+	eq(tr.state, "up", "faster: up")
+	check(tr.prev.from == 0 and tr.prev.to == 300 and tr.cur.from == 300 and tr.cur.to == 600, "window bounds")
+	-- 1m: [480, 540) vs [540, 600]: nothing in either is a real zero.
+	tr = trend(600, 60)
+	check(tr.state == "flat" and tr.prev.net == 0 and tr.cur.net == 0 and tr.delta == 0, "fully observed empty windows: flat at zero")
+	-- 10m needs 20 recorded minutes.
+	tr = trend(600, 600)
+	check(tr.state == "warming" and tr.need == 1200 and tr.have == 600 and tr.cur == nil, "10m warming at 10 minutes")
+	-- Slower and negative.
+	s:Money(-5000, "repair", 650)
+	tr = trend(660, 60)
+	eq(tr.state, "down", "a repair in the current minute: down")
+	eq(tr.delta, -5000 * 60, "negative magnitude")
+
+	-- Tolerance: below 1 silver/hour is flat, compared unrounded.
+	local f = fresh({}, 0, 0)
+	f:Money(10, "loot", 10)
+	f:Money(11, "loot", 70) -- +60 copper/h in 1m mode
+	tr = Report.Trend(Report.Build(f, env({}, nil, { now = 120 })), 60)
+	check(tr.state == "flat" and tr.delta == 60, "+60c/h is flat")
+	f:Money(1, "loot", 119)
+	tr = Report.Trend(Report.Build(f, env({}, nil, { now = 120 })), 60)
+	check(tr.state == "up" and tr.delta == 120, "+120c/h is up")
+	-- Crossing zero, and improving while still losing.
+	local z = fresh({}, 0, 0)
+	z:Money(-3000, "repair", 10)
+	z:Money(-1000, "repair", 70)
+	tr = Report.Trend(Report.Build(z, env({}, nil, { now = 120 })), 60)
+	check(tr.state == "up" and tr.prev.perHour == -180000 and tr.cur.perHour == -60000, "-18s/h to -6s/h points up")
+	z:Money(4000, "loot", 150)
+	tr = Report.Trend(Report.Build(z, env({}, nil, { now = 180 })), 60)
+	check(tr.state == "up" and tr.prev.perHour == -60000 and tr.cur.perHour == 240000, "crossing zero")
+end)
+
+test("pace trend: warm-up per interval, partial prices, stop and reload", function()
+	local s = fresh({}, 0, 0)
+	local function state(now, W)
+		return Report.Trend(Report.Build(s, env({}, nil, { now = now })), W).state
+	end
+	for _, c in ipairs({ { 60, 120 }, { 300, 600 }, { 600, 1200 } }) do
+		local W, need = c[1], c[2]
+		s:Fold(need - 1)
+		eq(state(need - 1, W), "warming", W .. "s: warming one second short of two windows")
+		s:Fold(need)
+		eq(state(need, W), "flat", W .. "s: ready at two full windows")
+	end
+	-- An unpriced flow in either window: partial, never a green or red verdict.
+	s:Money(100000, "loot", 1190)
+	s:In(77030, 1, "loot", { at = 1195 })
+	s:Fold(1200)
+	local R = Report.Build(s, env({}, nil, { now = 1200 }))
+	local tr = Report.Trend(R, 60)
+	check(tr.state == "partial" and not tr.cur.complete and tr.cur.unpriced[1] == 77030 and tr.prev.complete, "unpriced in the current window: partial")
+	s:Fold(1330)
+	tr = Report.Trend(Report.Build(s, env({}, nil, { now = 1330 })), 60)
+	eq(tr.state, "flat", "unpriced flow out of both windows: a verdict again")
+	-- Paused: frozen; reload: same facts.
+	s:Money(600, "loot", 1320)
+	s:Pause(1330)
+	local a = Report.Trend(Report.Build(s, env({}, nil, { now = 9000 })), 60)
+	local loaded = Session.Load(ns.Copy(s))
+	local b = Report.Trend(Report.Build(loaded, env({}, nil, { now = 9999 })), 60)
+	check(a.state == "up" and a.delta == b.delta and a.cur.net == 600 and b.cur.net == 600, "pause freezes, reload keeps the trend")
+	-- Stopped runs shorter than two windows: unavailable, not warming.
+	local short = fresh({}, 0, 0)
+	short:Money(10, "loot", 30)
+	short:Stop(90)
+	tr = Report.Trend(Report.Build(short, env({}, nil, { now = 99999 })), 60)
+	check(tr.state == "unavailable" and tr.reason:find("shorter"), "stopped 90s run: 1m unavailable")
+	-- A run without timed facts.
+	local old = ns.Copy(short)
+	old.recent = nil
+	tr = Report.Trend(Report.Build(Session.Load(old), env({}, nil, { now = 99999 })), 60)
+	eq(tr.state, "unavailable", "no timed facts: unavailable")
+end)
+
+test("pace trend: retention, old cash detail, coverage and repeated reads", function()
+	-- Opposite cash legs in the same second keep their own entries.
+	local s = fresh({}, 0, 0)
+	s:Money(500, "loot", 10)
+	s:Money(-500, "repair", 10)
+	s:Money(200, "loot", 10)
+	eq(#s.recent.cash, 2, "one entry per second, category and sign")
+	check(s.recent.cash[1].m == 700 and s.recent.cash[1].why == "loot" and s.recent.cash[2].m == -500 and s.recent.cash[2].why == "repair", "legs kept apart")
+	-- A capped list drops whole seconds and moves the coverage start.
+	local cap = Session.MAX_CASH
+	Session.MAX_CASH = 10
+	local c = fresh({}, 0, 0)
+	for t = 1, 20 do
+		c:Money(1, "loot", t)
+	end
+	Session.MAX_CASH = cap
+	check(#c.recent.cash == 10 and c.recent.cover == 11 and c.recent.cash[1].t == 11, "capped: the newest 10 seconds, covered from 11")
+	local R = Report.Build(c, env({}, nil, { now = 20 }))
+	eq(R.paceFrom, 11, "report coverage start")
+	-- An old run saved with the 10-minute cash window and no coverage marker.
+	local o = fresh({}, 0, 0)
+	for t = 1, 1600 do
+		o:Money(1, "loot", t)
+	end
+	local saved = ns.Copy(o)
+	saved.recent.cover = nil
+	local kept = {}
+	for _, e in ipairs(saved.recent.cash) do
+		if e.t >= 1000 then
+			kept[#kept + 1] = { t = e.t, m = e.m } -- no category: old net-only entries
+		end
+	end
+	saved.recent.cash = kept
+	local old = Session.Load(saved)
+	eq(old.recent.cover, 1000, "covered only from the newest entry minus 10 minutes")
+	R = Report.Build(old, env({}, nil, { now = 1600 }))
+	eq(R.recent.net, 601, "Last 10m unchanged")
+	eq(Report.Trend(R, 300).state, "flat", "5m: two windows covered")
+	eq(Report.Trend(R, 600).state, "warming", "10m: not asserted from run age")
+	local tl = Report.Timeline(R, 300)
+	local e = tl.buckets[12].entered[1]
+	check(e and e.cash and e.why == nil and e.v > 0, "old net-only cash keeps its value without a category")
+	old:Stop(1600)
+	local tr = Report.Trend(Report.Build(old, env({}, nil, { now = 1600 })), 600)
+	check(tr.state == "unavailable" and tr.reason:find("less timed cash"), "stopped: unavailable, missing cash not invented as zero")
+	-- Repeated reads and interval switches change nothing.
+	local before = #old.events
+	local snap = ns.Copy(old.recent)
+	for _ = 1, 3 do
+		local RR = Report.Build(old, env({}, nil, { now = 1600 }))
+		for _, W in ipairs(Report.TREND_WINDOWS) do
+			Report.Trend(RR, W)
+			Report.Timeline(RR, W)
+		end
+	end
+	check(#old.events == before and #old.recent.cash == #snap.cash and old.recent.cover == snap.cover, "reads store nothing")
+end)
+
+-- Independent rolling rate: brute force over hand-listed { t, value } flows.
+local function rolling(list, t, W)
+	local n = 0
+	for _, f in ipairs(list) do
+		if f[1] >= t - W and f[1] <= t then
+			n = n + f[2]
+		end
+	end
+	return n * 3600 / W
+end
+
+test("rolling graph: sampled points, latest point and contributions", function()
+	local q = { [GEM] = 52632, [LEATHER] = 1000, [ORE] = 1000 }
+	local s = fresh({ [SWORD] = 1 }, 0, 0)
+	local list = {}
+	local function add(t, v)
+		list[#list + 1] = { t, v }
+	end
+	s:Money(1000, "loot", 50)
+	add(50, 1000)
+	s:Money(-1000, "repair", 50) -- offsetting legs in the same second
+	add(50, -1000)
+	s:In(GEM, 1, "loot", { at = 130, val = pickup(q, GEM) }) -- 5g after the cut
+	add(130, 50000)
+	s:In(LEATHER, 3, "unknown", { at = 200, val = pickup(q, LEATHER) })
+	add(200, 3 * 950)
+	s:In(ORE, 2, "purchase", { at = 210, val = pickup(q, ORE) })
+	s:Money(-300, "purchase", 210)
+	add(210, 2 * 950)
+	add(210, -300)
+	s:Out(LEATHER, 1, "consumed", { at = 230 })
+	add(230, -950)
+	s:Out(LEATHER, 2, "vendor-sale", { at = 260 })
+	s:Money(300, "vendor-sale", 260)
+	add(260, -1900)
+	add(260, 300)
+	local tr = s:Transform("disenchant", 280)
+	s:Out(SWORD, 1, "de-input", { at = 280, transform = tr, val = pickup(q, SWORD) })
+	s:In(SHARD, 1, "disenchant", { at = 281, transform = tr, val = pickup({ [SHARD] = 20000 }, SHARD) })
+	s:Fold(300)
+	local R = Report.Build(s, env(q, nil, { now = 300 }))
+	local swordValue = R.byID[SWORD].inputValue[tr]
+	add(280, -swordValue)
+	add(281, 19000)
+	local W = 60
+	local tl = Report.Timeline(R, W)
+	eq(#tl.points, Report.SAMPLES, "bounded samples")
+	check(tl.from == 180 and tl.to == 300, "x axis: the last 2W")
+	local trend = Report.Trend(R, W)
+	eq(tl.points[#tl.points].rate, trend.cur.perHour, "latest point is the arrow's current rate")
+	eq(tl.prev, trend.prev.perHour, "reference line is the previous window")
+	for _, k in ipairs({ 1, 13, 40, 61, 88, 101, 119, 120 }) do
+		local p = tl.points[k]
+		near(p.rate, rolling(list, p.t, W), "sampled point " .. k)
+	end
+	-- Buckets of 10 seconds: [180,190], (190,200] ... (290,300].
+	local function bucketAt(t)
+		for _, b in ipairs(tl.buckets) do
+			if t >= b.from and t <= b.to then
+				return b
+			end
+		end
+	end
+	-- The 5g pickup at 130 is older than the chart; it ages out at 190.
+	local b = bucketAt(190.5)
+	local aged = b.aged[1]
+	check(aged and aged.id == GEM and aged.src == "loot" and aged.effect == 50000 * 60, "a 5g pickup leaving 1m: -300g/h aging out")
+	b = bucketAt(205)
+	local u = b.entered[1]
+	check(u and u.id == LEATHER and u.src == "unknown" and u.q == 3 and u.v == 2850 and u.effect == 2850 * 60, "unknown source kept, quantity and captured value")
+	b = bucketAt(215)
+	local kinds = {}
+	for _, e in ipairs(b.entered) do
+		kinds[(e.cash and "$" or "") .. tostring(e.src or e.why)] = e.v
+	end
+	check(kinds.purchase == 1900 and kinds["$purchase"] == -300, "purchase: the item gain and the cash leg")
+	b = bucketAt(265)
+	kinds = {}
+	for _, e in ipairs(b.entered) do
+		kinds[(e.cash and "$" or "") .. tostring(e.src or e.why)] = e.v
+	end
+	check(kinds["vendor-sale"] == -1900 and kinds["$vendor-sale"] == 300, "vendor sale: copies leave at pickup value, cash arrives")
+	b = bucketAt(285)
+	kinds = {}
+	for _, e in ipairs(b.entered) do
+		kinds[tostring(e.src or e.why)] = e.v
+	end
+	check(kinds["de-input"] == -swordValue and kinds.disenchant == 19000, "DE: input value out, output in, not both held")
+	-- The opposite legs at 50 age out at 110, before the chart; a 5m chart keeps them.
+	local tl5 = Report.Timeline(R, 300)
+	for _, x in ipairs(tl5.buckets) do
+		if x.from <= 50 and 50 <= x.to then
+			b = x
+		end
+	end
+	local legs = {}
+	for _, e in ipairs(b.entered) do
+		legs[#legs + 1] = e.v
+	end
+	table.sort(legs)
+	check(#legs >= 2 and legs[1] == -1000 and legs[#legs] == 1000, "equal and opposite legs keep their explanations")
+	-- Repeated reads give the same memoized result.
+	check(Report.Timeline(R, W) == tl and Report.Trend(R, W) == trend, "memoized per window")
+end)
+
+test("rolling graph: hover rates at each bucket's displayed end", function()
+	-- A 5g pickup one second before a 10m bucket boundary.
+	local q = { [GEM] = 52632 }
+	local s = fresh({}, 0, 0)
+	s:In(GEM, 1, "loot", { at = 1199, val = pickup(q, GEM) })
+	s:Fold(1800)
+	local tl = Report.Timeline(Report.Build(s, env(q, nil, { now = 1800 })), 600)
+	local list = { { 1199, 50000 } }
+	local b = tl.buckets[6]
+	eq(b.to, 1200, "bucket ends at 1200")
+	eq(b.rate, 300000, "the pickup counts at 1200: 30g/h")
+	for j, x in ipairs(tl.buckets) do
+		near(x.rate, rolling(list, x.to, 600), "bucket " .. j .. " rate at its end")
+	end
+	eq(tl.buckets[12].to, 1800, "last bucket ends now")
+	-- Coverage at the displayed time: the first bucket ending one full window
+	-- after the coverage start has a rate; earlier ends do not.
+	local c = fresh({}, 0, 0)
+	c:Money(1000, "loot", 10)
+	c:Fold(100)
+	tl = Report.Timeline(Report.Build(c, env({}, nil, { now = 100 })), 60)
+	for _, x in ipairs(tl.buckets) do
+		if x.to - 60 >= 0 then
+			near(x.rate, rolling({ { 10, 1000 } }, x.to, 60), "covered bucket ending at " .. x.to)
+		else
+			check(x.rate == nil, "uncovered bucket ending at " .. x.to)
+		end
+	end
+	check(tl.buckets[8].to == 60 and tl.buckets[8].rate == 60000, "bucket ending exactly one window in is covered")
+	-- An unpriced flow inside the displayed window marks that rate partial.
+	c:In(77050, 1, "loot", { at = 95 })
+	tl = Report.Timeline(Report.Build(c, env({}, nil, { now = 100 })), 60)
+	check(tl.buckets[12].ratePartial and not tl.buckets[11].ratePartial, "hover rate partial only when its own window holds the unpriced flow")
+end)
+
+test("rolling graph: warm-up suffix, partial gaps, zero and one-sided flows", function()
+	local s = fresh({}, 0, 0)
+	s:Fold(90)
+	local tl = Report.Timeline(Report.Build(s, env({}, nil, { now = 90 })), 60)
+	local first
+	for k, p in ipairs(tl.points) do
+		if p.rate and not first then
+			first = k
+		end
+		if first then
+			check(p.rate ~= nil, "supported suffix stays supported")
+		end
+	end
+	check(tl.points[1].rate == nil and first and tl.points[first].t >= 60 and tl.points[first - 1].t < 60, "points before one full window are unavailable")
+	eq(tl.points[#tl.points].rate, 0, "observed zero-loot time is zero, not missing")
+	-- An unpriced pickup marks the points whose window holds it.
+	s:In(77040, 1, "loot", { at = 100 })
+	s:Money(-500, "repair", 110)
+	s:Fold(150)
+	tl = Report.Timeline(Report.Build(s, env({}, nil, { now = 150 })), 60)
+	for _, p in ipairs(tl.points) do
+		if p.rate then
+			eq(p.partial, p.t >= 100 and p.t - 60 <= 100, "partial exactly while the unpriced flow is in the window at " .. p.t)
+		end
+	end
+	local losses = 0
+	for _, b in ipairs(tl.buckets) do
+		losses = losses + b.loss
+		check(b.gain >= 0 and b.loss <= 0, "one-sided sums keep their signs")
+	end
+	eq(losses, -500 * 60, "an expense-only chart")
+	local unpriced
+	for _, b in ipairs(tl.buckets) do
+		for _, e in ipairs(b.entered) do
+			if e.id == 77040 then
+				unpriced = e
+			end
+		end
+	end
+	check(unpriced and unpriced.v == nil and unpriced.effect == nil and unpriced.q == 1, "unpriced contribution listed without a value")
+	-- No timed facts: unavailable.
+	local old = ns.Copy(s)
+	old.recent, old.state = nil, "stopped"
+	tl = Report.Timeline(Report.Build(Session.Load(old), env({}, nil, { now = 150 })), 60)
+	check(tl.unavailable and #tl.points == 0, "no graph from aggregate totals")
+	-- Huge values keep finite rates.
+	local h = fresh({}, 0, 0)
+	h:Money(2 ^ 40, "loot", 30)
+	h:Fold(120)
+	tl = Report.Timeline(Report.Build(h, env({}, nil, { now = 120 })), 60)
+	local mx = 0
+	for _, p in ipairs(tl.points) do
+		mx = math.max(mx, p.rate or 0)
+	end
+	check(mx == 2 ^ 40 * 60 and mx < math.huge, "huge rates stay finite")
+end)
+
+test("pace trend: Last 10m and session totals unchanged by the trend data", function()
+	local q = { [LEATHER] = 1000 }
+	local s = fresh({}, 0, 0)
+	s:In(LEATHER, 2, "skinning", { at = 100, val = pickup(q, LEATHER) })
+	s:Money(700, "loot", 650)
+	s:Out(LEATHER, 1, "consumed", { at = 700 })
+	s:Fold(1000)
+	local R = Report.Build(s, env(q, nil, { now = 1000 }))
+	eq(R.recent.net, 700 - 950, "Last 10m: [400, 1000]")
+	eq(R.net, 700 + 950, "session total")
+	eq(Report.Window(R, R.recent.from, R.active).net, R.recent.net, "one window calculation")
 end)
 
 test("price issues: distinct items across unpriced, stale and missing-route sets", function()

@@ -5,7 +5,9 @@ local _, ns = ...
 --   dispositions  [itemID] = "AH" | "Vendor": retired overrides, kept for runs
 --                 recorded before best-route valuation
 --   ui            report position and open section;
---                 panel = { shown, point, mode = "standard" | "mini" }
+--                 panel = { shown, point, mode = "standard" | "mini",
+--                           window = pace trend seconds (60 | 300 | 600),
+--                           graph = whether Normal shows the rolling graph }
 --   chars[key]    { current = session, history = { stopped sessions, newest first },
 --                   unreadable = { saved runs this build cannot load, kept as-is } }
 -- A newer schema than this build understands is never modified.
@@ -83,6 +85,8 @@ function Store.Normalize(db)
 	panel.shown = panel.shown == true
 	panel.point = validPoint(panel.point)
 	panel.mode = panel.mode == "mini" and "mini" or "standard"
+	panel.window = (panel.window == 60 or panel.window == 600) and panel.window or 300
+	panel.graph = panel.graph == true
 	db.ui.panel = panel
 	db.chars = type(db.chars) == "table" and db.chars or {}
 	for _, c in pairs(db.chars) do

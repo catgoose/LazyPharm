@@ -199,9 +199,18 @@ local function acquiredQty(it)
 	return n
 end
 
--- recentFrom: active-time offset where the recent window starts, nil if the
--- run has no recent pace.
-local function itemRow(s, id, it, env, active, recentFrom)
+-- Flows that change the estimate: gains are acquisitions (not opening or
+-- paused stock, not transfers); outflows are valued unless paused or transfers.
+local function gain(lot)
+	return lot.src ~= "opening" and lot.src ~= "paused" and not Session.TRANSFER[lot.src]
+end
+local function valued(why)
+	return why ~= "paused" and not Session.TRANSFER[why]
+end
+
+-- flows: list to append the item's timed contributions to (see Report.Build),
+-- nil if the run has no timed facts; since: the earliest offset kept.
+local function itemRow(s, id, it, env, active, flows, since)
 	local info = env.info(id, it.link)
 	local row = {
 		itemID = id,
@@ -240,20 +249,19 @@ local function itemRow(s, id, it, env, active, recentFrom)
 		if row.resourceNet == 0 then
 			row.contribution, row.parts = 0, {}
 		end
-		if recentFrom then
-			-- Only flows inside the window matter; any nonzero one is unpriced.
-			local n = 0
+		if flows then
+			-- Unpriced: a window is incomplete if its flows of the item do not net to zero.
+			local uk = id .. ":p"
 			for _, lot in ipairs(Session.Lots(it)) do
-				if lot.t and lot.t >= recentFrom and lot.src ~= "opening" and lot.src ~= "paused" and not Session.TRANSFER[lot.src] then
-					n = n + lot.q
+				if lot.t and lot.t >= since and gain(lot) then
+					flows[#flows + 1] = { t = lot.t, id = id, q = lot.q, src = lot.src, uk = uk }
 				end
 			end
 			for _, d in ipairs(it.draws) do
-				if d.t and d.t >= recentFrom and d.why ~= "paused" and not Session.TRANSFER[d.why] then
-					n = n - d.n
+				if d.t and d.t >= since and valued(d.why) then
+					flows[#flows + 1] = { t = d.t, id = id, q = -d.n, why = d.why, uk = uk }
 				end
 			end
-			row.recentValue = n == 0 and 0 or nil
 		end
 		return row
 	end
@@ -286,12 +294,6 @@ local function itemRow(s, id, it, env, active, recentFrom)
 			units[key] = u
 		end
 		return u
-	end
-	local function gain(lot)
-		return lot.src ~= "opening" and lot.src ~= "paused" and not Session.TRANSFER[lot.src]
-	end
-	local function valued(why)
-		return why ~= "paused" and not Session.TRANSFER[why]
 	end
 	-- Value of a set of quantities per lot ({[index or 0] = n}); nil if any
 	-- nonzero part is unpriced, with that part's reason. `byRoute`, if given,
@@ -343,23 +345,30 @@ local function itemRow(s, id, it, env, active, recentFrom)
 	end
 	local parts = {}
 	row.contribution, row.unpricedReason = value(net, parts)
-	-- The same net, limited to flows inside the recent window.
-	if recentFrom then
-		local recent = {}
+	-- The same net as timed contributions, each at its own lot's unit value.
+	-- An unpriced one carries its lot key instead: a window is incomplete only
+	-- if that lot's flows inside it do not net to zero.
+	if flows then
+		local function emit(t, key, n, f)
+			local u = unit(key ~= 0 and key or nil)
+			f.t, f.id, f.q = t, id, n
+			if u.v == nil then
+				f.uk = id .. ":" .. tostring(key)
+			else
+				f.v = n * u.v
+			end
+			flows[#flows + 1] = f
+		end
 		for i, lot in ipairs(lots) do
-			if gain(lot) and lot.t and lot.t >= recentFrom then
-				recent[i] = (recent[i] or 0) + lot.q
+			if gain(lot) and lot.t and lot.t >= since then
+				emit(lot.t, i, lot.q, { src = lot.src, tr = lot.tr })
 			end
 		end
 		for j, d in ipairs(it.draws) do
-			if valued(d.why) and d.t and d.t >= recentFrom then
-				local key = drawKey(j, d)
-				recent[key] = (recent[key] or 0) - d.n
+			if valued(d.why) and d.t and d.t >= since then
+				emit(d.t, drawKey(j, d), -d.n, { why = d.why, tr = d.tr })
 			end
 		end
-		local saved = status
-		row.recentValue = value(recent)
-		status = saved
 	end
 	row.valueStatus = row.contribution and status or "incomplete"
 	row.valueReason = row.unpricedReason or statusReason(status)
@@ -556,16 +565,16 @@ function Report.Build(s, env)
 	-- Recent pace: the last Session.RECENT seconds of active recording time, or
 	-- the tracked time so far while warming up.
 	local rc = s.recent
-	local recent
+	local recent, flows
+	local since = active - Session.LOOKBACK
 	if rc then
 		local from = math.max(active - Session.RECENT, rc.from)
-		recent = { from = from, span = math.max(0, active - from), net = 0, unpriced = {} }
+		recent = { from = from, span = math.max(0, active - from) }
 		recent.warming = recent.span < Session.RECENT
-		for _, c in ipairs(rc.cash) do
-			if c.t >= from then
-				recent.net = recent.net + c.m
-			end
-		end
+		-- Timed economic contributions (see Report.Window), and the earliest
+		-- offset from which both item and cash flows are complete.
+		flows = {}
+		R.paceFrom = math.max(rc.from, rc.cover or rc.from)
 	else
 		recent = { unavailable = "recorded before recent pace tracking" }
 	end
@@ -580,14 +589,7 @@ function Report.Build(s, env)
 	for _, id in ipairs(ns.SortedKeys(s.items)) do
 		local it = s.items[id]
 		if sum(it.inBy) > 0 or sum(it.outBy) > 0 then
-			local row = itemRow(s, id, it, env, active, recent.from)
-			if recent.from then
-				if row.recentValue then
-					recent.net = recent.net + row.recentValue
-				else
-					recent.unpriced[#recent.unpriced + 1] = id
-				end
-			end
+			local row = itemRow(s, id, it, env, active, flows, since)
 			R.rows[#R.rows + 1] = row
 			R.byID[id] = row
 			ah.listed = ah.listed + row.listed
@@ -636,8 +638,24 @@ function Report.Build(s, env)
 	R.net = R.wallet.change - R.wallet.transfers + inventory
 	R.complete = #cov.unpriced == 0
 	R.netPerHour = ns.PerHour(R.net, active)
-	if recent.from then
-		recent.complete = #recent.unpriced == 0
+	if flows then
+		for _, c in ipairs(rc.cash) do
+			if c.t >= since then
+				flows[#flows + 1] = { t = c.t, v = c.m, cash = true, why = c.why, re = c.re }
+			end
+		end
+		for i, f in ipairs(flows) do
+			f.n = i
+		end
+		table.sort(flows, function(a, b)
+			if a.t ~= b.t then
+				return a.t < b.t
+			end
+			return a.n < b.n
+		end)
+		R.flows = flows
+		local w = Report.Window(R, recent.from, active)
+		recent.net, recent.unpriced, recent.complete = w.net, w.unpriced, w.complete
 		recent.perHour = ns.PerHour(recent.net, recent.span)
 	end
 	-- Price issues: distinct items unpriced, valued from a stale or undated
@@ -748,6 +766,227 @@ function Report.Build(s, env)
 	R.deaths = s.deaths
 	R.deadShare = active > 0 and dead / active or nil
 	return R
+end
+
+------------------------------------------------------------------------------
+-- Pace trend and rolling rate
+------------------------------------------------------------------------------
+
+-- Estimated net of the timed contributions with offsets in [a, b], or [a, b)
+-- when openEnd is set: { net, unpriced = sorted item IDs, complete }.
+function Report.Window(R, a, b, openEnd)
+	local net, open, ids = 0, {}, {}
+	for _, f in ipairs(R.flows or {}) do
+		if f.t >= a and (f.t < b or (not openEnd and f.t == b)) then
+			if f.v then
+				net = net + f.v
+			else
+				open[f.uk] = (open[f.uk] or 0) + f.q
+				ids[f.uk] = f.id
+			end
+		end
+	end
+	local seen, unpriced = {}, {}
+	for uk, n in pairs(open) do
+		if n ~= 0 and not seen[ids[uk]] then
+			seen[ids[uk]] = true
+			unpriced[#unpriced + 1] = ids[uk]
+		end
+	end
+	table.sort(unpriced)
+	return { net = net, unpriced = unpriced, complete = #unpriced == 0 }
+end
+
+-- Pace trend window lengths (seconds) and the change below which it is flat.
+Report.TREND_WINDOWS = { 60, 300, 600 }
+Report.TREND_FLAT = 100 -- copper per hour: 1 silver/h
+
+-- The estimated net per hour of the last W active seconds against the W
+-- before them: previous [T-2W, T-W), current [T-W, T]. Memoized on R.
+-- state: "up" | "down" | "flat" | "partial" (unpriced flows in either window) |
+-- "warming" (fewer than 2W covered yet) | "unavailable" (never will be).
+function Report.Trend(R, W)
+	R.trends = R.trends or {}
+	if R.trends[W] then
+		return R.trends[W]
+	end
+	local T = R.active
+	local tr = { window = W, need = 2 * W }
+	R.trends[W] = tr
+	if not R.flows then
+		tr.state, tr.reason = "unavailable", "recorded before recent pace tracking"
+		return tr
+	end
+	tr.have = math.max(0, T - R.paceFrom)
+	if T - 2 * W < R.paceFrom then
+		if R.state ~= "stopped" then
+			tr.state = "warming"
+		else
+			tr.state = "unavailable"
+			tr.reason = R.paceFrom > (R.session.recent.from or 0) and "the run kept less timed cash detail than two windows"
+				or "the run was shorter than two windows"
+		end
+		return tr
+	end
+	local function side(a, b, openEnd)
+		local w = Report.Window(R, a, b, openEnd)
+		w.from, w.to, w.perHour = a, b, w.net * 3600 / W
+		return w
+	end
+	tr.prev = side(T - 2 * W, T - W, true)
+	tr.cur = side(T - W, T)
+	tr.delta = tr.cur.perHour - tr.prev.perHour
+	if not (tr.prev.complete and tr.cur.complete) then
+		tr.state = "partial"
+	elseif math.abs(tr.delta) < Report.TREND_FLAT then
+		tr.state = "flat"
+	else
+		tr.state = tr.delta > 0 and "up" or "down"
+	end
+	return tr
+end
+
+Report.SAMPLES = 120
+Report.BUCKETS = 12
+
+-- Rolling W-second estimated net per hour over the last 2W active seconds, for
+-- the graph. points[k] = { t, rate (nil where the W seconds before t are not
+-- covered), partial (unpriced flows in them) }; the last point is the trend's
+-- current window. buckets[j] = { from, to, rate, ratePartial, partial,
+-- entered, aged }: rate is the rolling rate at `to` (nil if not covered),
+-- ratePartial whether that window holds unpriced flows, partial whether any
+-- point in the bucket does; entered and aged are the contributions entering
+-- the rolling window during the bucket and those leaving it (W seconds after
+-- they happened), grouped per item and source or
+-- reason (or cash category) and sign, with `effect` = value x 3600 / W, the
+-- change to the rolling rate. Memoized on R.
+function Report.Timeline(R, W)
+	R.timelines = R.timelines or {}
+	if R.timelines[W] then
+		return R.timelines[W]
+	end
+	local T = R.active
+	local span = 2 * W
+	local tl = { window = W, from = T - span, to = T, points = {}, buckets = {} }
+	R.timelines[W] = tl
+	if not R.flows then
+		tl.unavailable = R.recent.unavailable
+		return tl
+	end
+	local flows, avail = R.flows, R.paceFrom
+	local N = Report.SAMPLES
+	local sum, add, rem, open, nOpen = 0, 1, 1, {}, 0
+	local function touch(f, sign)
+		if f.v then
+			sum = sum + sign * f.v
+		else
+			local before = open[f.uk] or 0
+			local after = before + sign * f.q
+			open[f.uk] = after
+			if before == 0 and after ~= 0 then
+				nOpen = nOpen + 1
+			elseif before ~= 0 and after == 0 then
+				nOpen = nOpen - 1
+			end
+		end
+	end
+	for k = 0, N - 1 do
+		local t = k == N - 1 and T or tl.from + span * k / (N - 1)
+		while flows[add] and flows[add].t <= t do
+			touch(flows[add], 1)
+			add = add + 1
+		end
+		while rem < add and flows[rem].t < t - W do
+			touch(flows[rem], -1)
+			rem = rem + 1
+		end
+		local p = { t = t }
+		if t - W >= avail then
+			p.rate, p.partial = sum * 3600 / W, nOpen > 0
+		end
+		tl.points[k + 1] = p
+	end
+	-- The latest point is exactly the current window (no rolling rounding).
+	local last = tl.points[N]
+	if last.rate then
+		local w = Report.Window(R, T - W, T)
+		last.rate, last.partial = w.net * 3600 / W, not w.complete
+	end
+	local trend = Report.Trend(R, W)
+	tl.prev = trend.prev and trend.prev.perHour or nil
+
+	local B = Report.BUCKETS
+	local bw = span / B
+	for j = 1, B do
+		tl.buckets[j] = { from = tl.from + (j - 1) * bw, to = j == B and T or tl.from + j * bw, entered = {}, aged = {}, byKey = {} }
+	end
+	local function bucketOf(t)
+		if t < tl.from or t > T then
+			return nil
+		end
+		return tl.buckets[math.min(B, math.floor((t - tl.from) / bw) + 1)]
+	end
+	local function group(b, list, f, tag)
+		local sign = f.v and (f.v >= 0 and "+" or "-") or (f.q >= 0 and "u+" or "u-")
+		local key = tag .. (f.cash and ("$" .. tostring(f.why) .. (f.re and "r" or "")) or (f.id .. ":" .. tostring(f.src or f.why))) .. sign
+		local e = b.byKey[key]
+		if not e then
+			e = { id = f.id, cash = f.cash, why = f.why, src = f.src, re = f.re, q = 0, v = f.v and 0 or nil }
+			b.byKey[key] = e
+			list[#list + 1] = e
+		end
+		e.q = e.q + (f.q or 0)
+		if f.v then
+			e.v = e.v + f.v
+			e.effect = e.v * 3600 / W
+		end
+	end
+	for _, f in ipairs(flows) do
+		local b = bucketOf(f.t)
+		if b then
+			group(b, b.entered, f, "e")
+		end
+		-- Leaves the rolling window once it is more than W seconds old.
+		if f.t + W < T then
+			b = bucketOf(f.t + W)
+			if b then
+				group(b, b.aged, f, "a")
+			end
+		end
+	end
+	local function order(a, b)
+		if (a.effect ~= nil) ~= (b.effect ~= nil) then
+			return a.effect ~= nil
+		end
+		if a.effect and math.abs(a.effect) ~= math.abs(b.effect) then
+			return math.abs(a.effect) > math.abs(b.effect)
+		end
+		return tostring(a.id or a.why) < tostring(b.id or b.why)
+	end
+	for j, b in ipairs(tl.buckets) do
+		b.byKey = nil
+		table.sort(b.entered, order)
+		table.sort(b.aged, order)
+		b.gain, b.loss = 0, 0
+		for _, e in ipairs(b.entered) do
+			if e.effect and e.effect > 0 then
+				b.gain = b.gain + e.effect
+			elseif e.effect then
+				b.loss = b.loss + e.effect
+			end
+		end
+		-- The rolling rate at exactly the bucket's end, as the hover shows it.
+		if b.to - W >= avail then
+			local w = Report.Window(R, b.to - W, b.to)
+			b.rate, b.ratePartial = w.net * 3600 / W, not w.complete or nil
+		end
+		for _, p in ipairs(tl.points) do
+			if p.t >= b.from and p.t <= b.to and p.rate and p.partial then
+				b.partial = true
+			end
+		end
+	end
+	return tl
 end
 
 -- Sell-intact versus DE-all-eligible-gear what-ifs over the same farmed gear,

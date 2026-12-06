@@ -71,6 +71,7 @@ end
 Money.Colors = {
 	gain = "ff33dd33",
 	risk = "ffffcc33",
+	loss = "ffff5544",
 	neutral = "ffdddddd",
 	unknown = "ff999999",
 }

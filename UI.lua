@@ -183,6 +183,75 @@ local function recentText(R)
 		.. (c.complete and "" or Money.Colorize("  incomplete", "risk"))
 end
 
+-- Pace trend: the change in estimated net per hour between the last W
+-- seconds of active recording and the W before them (see Report.Trend).
+local WINDOW_LABEL = { [60] = "1m", [300] = "5m", [600] = "10m" }
+local function windowLabel(W)
+	return WINDOW_LABEL[W] or ns.Duration(W)
+end
+
+local function trendWindow()
+	return db and db.ui.panel and db.ui.panel.window or 300
+end
+
+-- A rate rounded for a narrow label: whole gold from 1g/h, whole silver below.
+local function compactRate(v)
+	local unit = math.abs(v) >= 10000 and 10000 or 100
+	return Money.Format(Money.Round(v / unit) * unit, { sign = true }) .. "/h"
+end
+
+local TREND_TONE = { up = "gain", down = "loss" }
+
+-- { state, short (narrow label), text (one line), tip (hover lines) }
+local function trendText(R, W)
+	local tr = Report.Trend(R, W)
+	local L = windowLabel(W)
+	local out = { state = tr.state }
+	local tip = {
+		("Pace trend, %s windows"):format(L),
+		("Change in estimated net value per hour: the last %s of active recording time against the %s before it, with the same cash and item values as the session rate. Paused time is excluded."):format(L, L),
+	}
+	if tr.state == "unavailable" then
+		out.short = Money.Colorize("n/a", "unknown")
+		out.text = Money.Colorize("unavailable: " .. tr.reason, "unknown")
+		tip[#tip + 1] = "Unavailable: " .. tr.reason .. "."
+	elseif tr.state == "warming" then
+		out.short = Money.Colorize("warming", "unknown")
+		out.text = Money.Colorize(("warming up: %s of %s covered"):format(ns.Duration(tr.have), ns.Duration(tr.need)), "unknown")
+		tip[#tip + 1] = ("Warming up: needs %s of covered recording (two %s windows), has %s."):format(ns.Duration(tr.need), L, ns.Duration(tr.have))
+	else
+		local cmp = ("previous %s %s, last %s %s"):format(L, goldRate(tr.prev.perHour), L, goldRate(tr.cur.perHour))
+		tip[#tip + 1] = ("Previous %s: %s = %s"):format(L, gold(tr.prev.net, true), goldRate(tr.prev.perHour))
+		tip[#tip + 1] = ("Last %s: %s = %s"):format(L, gold(tr.cur.net, true), goldRate(tr.cur.perHour))
+		tip[#tip + 1] = "Change: " .. goldRate(tr.delta)
+		if tr.state == "partial" then
+			local ids = {}
+			for _, w in ipairs({ tr.prev, tr.cur }) do
+				for _, id in ipairs(w.unpriced) do
+					ids[id] = true
+				end
+			end
+			local n = #ns.SortedKeys(ids)
+			out.short = Money.Colorize("partial", "risk")
+			out.text = Money.Colorize("partial", "risk") .. "  (" .. cmp .. ")"
+			tip[#tip + 1] = Money.Colorize(("%d item(s) unpriced in these windows: no direction shown."):format(n), "risk")
+		elseif tr.state == "flat" then
+			out.short = Money.Colorize("flat", "unknown")
+			out.text = "flat  (" .. cmp .. ")"
+			tip[#tip + 1] = "Flat: the change is under 1 silver/h."
+		else
+			local tone = TREND_TONE[tr.state]
+			out.short = Money.Colorize(compactRate(tr.delta), tone)
+			out.text = Money.Colorize((tr.state == "up" and "up " or "down ") .. goldRate(tr.delta), tone) .. "  (" .. cmp .. ")"
+			tip[#tip + 1] = "All flows in both windows are priced."
+		end
+	end
+	tip[#tip + 1] = ("Not the session average (%s). It describes observed recent value flow, not a forecast; one rare drop can swing a short window."):format(goldRate(R.netPerHour))
+	tip[#tip + 1] = coverageText(R)
+	out.tip = tip
+	return out
+end
+
 local sections = {}
 
 function sections.overview(R)
@@ -194,6 +263,8 @@ function sections.overview(R)
 	kv(lines, "Active time", ns.Duration(R.active) .. (R.warming and " (rates warming up)" or ""))
 	kv(lines, "Estimated net value", gold(R.net, true) .. "  " .. goldRate(R.netPerHour) .. (R.complete and "" or Money.Colorize("  incomplete", "risk")))
 	kv(lines, "Last 10 minutes", recentText(R))
+	local W = trendWindow()
+	kv(lines, ("Pace trend (%s)"):format(windowLabel(W)), trendText(R, W).text)
 	kv(lines, "  Actual wallet change", gold(R.wallet.change, true) .. (R.wallet.transfers ~= 0 and ("  (transfers " .. gold(R.wallet.transfers, true) .. " excluded)") or ""))
 	kv(lines, "  Cash earned / spent", gold(R.wallet.earned) .. " / " .. gold(R.wallet.spent))
 	kv(lines, "  Estimated inventory change", gold(R.inventory, true) .. ("  (vendor %s, AH %s, DE %s)"):format(gold(R.vendorPart, true), gold(R.ahPart, true), gold(R.dePart, true)))
@@ -554,6 +625,7 @@ local OUT_LABEL = {
 	["craft-input"] = "Crafting input",
 	["de-input"] = "Disenchanted",
 	["ah-post"] = "Posted to AH",
+	["ah-sold"] = "AH sale collected",
 	destroyed = "Destroyed",
 	unclassified = "Unexplained",
 }
@@ -1093,6 +1165,27 @@ function UI.Refresh()
 	paint(sections[key](R), key)
 end
 
+-- One timed contribution group of Report.Timeline: item, quantity and source
+-- or reason, or the cash category.
+local function contributionLabel(R, e)
+	if e.cash then
+		local l = e.why and (MONEY_LABEL[e.why] or e.why) or "older entry, no category kept"
+		return "Cash: " .. l .. (e.re and " (reclassified)" or "")
+	end
+	local row = R.byID[e.id]
+	local how = e.src and (Report.SOURCE_LABEL[e.src] or e.src) or (OUT_LABEL[e.why] or e.why or "?")
+	return ("%s x%d (%s)"):format(row and row.name or ("item:" .. tostring(e.id)), math.abs(e.q), how)
+end
+
 UI.Sections = sections
 -- Shared with the session panel so both show the same figures the same way.
-UI.Format = { gold = gold, goldRate = goldRate, rate = rate, coverage = coverageText }
+UI.Format = {
+	gold = gold,
+	goldRate = goldRate,
+	rate = rate,
+	coverage = coverageText,
+	compactRate = compactRate,
+	trend = trendText,
+	window = windowLabel,
+	contribution = contributionLabel,
+}
