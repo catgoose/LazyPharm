@@ -394,18 +394,33 @@ local function itemRow(s, id, it, env, active, flows, since)
 	row.routes = routes
 	-- Gross value acquired: each acquired lot at its pickup value, kept after
 	-- the copies are sold or used. Unpriced units are counted, not zeroed.
+	-- Also the priced quantity per pickup route, whether priced lots differ in
+	-- unit value, and their valuation notes (e.g. a DE range at its low end).
 	local acqValue, acqUnknown = 0, 0
+	local acqRoutes, acqNotes, firstUnit, varied = {}, {}, nil, false
 	for i, lot in ipairs(lots) do
 		if Report.ACQUIRED[lot.src] then
 			local u = unit(i)
 			if u.v then
 				acqValue = acqValue + lot.q * u.v
+				if u.route then
+					acqRoutes[u.route] = (acqRoutes[u.route] or 0) + lot.q
+				end
+				if u.why then
+					acqNotes[u.why] = true
+				end
+				if firstUnit == nil then
+					firstUnit = u.v
+				elseif u.v ~= firstUnit then
+					varied = true
+				end
 			else
 				acqUnknown = acqUnknown + lot.q
 			end
 		end
 	end
 	row.acquiredValue, row.acquiredUnknown = acqValue, acqUnknown
+	row.acquiredRoutes, row.acquiredNotes, row.acquiredVaried = acqRoutes, ns.SortedKeys(acqNotes), varied
 	local keys = ns.SortedKeys(next(routes) and routes or parts)
 	row.basis = #keys == 1 and keys[1] or (#keys > 1 and "Mixed") or (not best and disp) or nil
 	local gapKeys = ns.SortedKeys(gaps)
@@ -1088,8 +1103,10 @@ end
 -- Acquired items of report R ranked by gross value acquired: priced value
 -- first (a partly priced item by its known subtotal), then items with no known
 -- value, then quantity, name and item ID. One entry per item with
--- { itemID, name, qty, value, unknown, perHour, valuePerHour, stackSize,
---   stacksPerHour, row }.
+-- { itemID, name, qty, value, unknown, known, unit, perHour, valuePerHour,
+--   stackSize, stacksPerHour, row }. `value` is the captured pickup value of
+-- the priced copies (nil when none is priced); `unit` is its average over the
+-- `known` priced copies, never over unpriced ones.
 function Report.Acquired(R)
 	local out = {}
 	for _, row in ipairs(R.rows) do
@@ -1098,12 +1115,15 @@ function Report.Acquired(R)
 			local perHour = ns.PerHour(qty, R.active)
 			local unknown = row.acquiredUnknown or qty
 			local value = unknown < qty and (row.acquiredValue or 0) or nil
+			local known = math.max(0, qty - unknown)
 			out[#out + 1] = {
 				itemID = row.itemID,
 				name = (row.info and row.info.name) or row.name,
 				qty = qty,
 				value = value,
 				unknown = unknown,
+				known = known,
+				unit = value and known > 0 and value / known or nil,
 				perHour = perHour,
 				valuePerHour = value and ns.PerHour(value, R.active) or nil,
 				stackSize = row.stackSize,

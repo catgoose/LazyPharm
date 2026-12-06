@@ -9,6 +9,7 @@ local floor, abs = math.floor, math.abs
 local GOLD = "|TInterface\\MoneyFrame\\UI-GoldIcon:12:12:0:0|t"
 local SILVER = "|TInterface\\MoneyFrame\\UI-SilverIcon:12:12:0:0|t"
 local COPPER = "|TInterface\\MoneyFrame\\UI-CopperIcon:12:12:0:0|t"
+Money.GOLD_ICON, Money.SILVER_ICON, Money.COPPER_ICON = GOLD, SILVER, COPPER
 
 function Money.Round(x)
 	if x == nil then

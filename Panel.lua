@@ -26,10 +26,20 @@ local MINI_ICON, NORMAL_ICON = 20, 24 -- session icons: the same set, smaller on
 local ICON_GAP = 4
 local FOOTER_H = 32 -- the control row and its margins; Normal's body or the graph ends above it
 local MINI_TIP_ITEMS = 3 -- item rates in Mini's hover
+-- Top items: one line per item, the icon and name, then Each, Total and
+-- Items/h right-aligned under the list header's column labels. The columns
+-- fit the narrowest Normal beside the scroll bar: 300 - 20 - 10 = ROW_MIN.
+-- Wider rows give the name NAME_GROW more, then the money columns up to
+-- MONEY_GROW each, then the name the rest. Row height never changes.
 local ITEM_STEP = 17
+local ICON_W, NAME_MIN, COL_GAP = 18, 80, 4 -- the icon and its gap; the name
+local EACH_W, TOTAL_W, RATE_W = 54, 60, 46
+local ROW_MIN = ICON_W + NAME_MIN + 3 * COL_GAP + EACH_W + TOTAL_W + RATE_W
+local NAME_GROW, MONEY_GROW = 100, 60
+local TITLE_W = 34 -- the list title; the price indicator follows it
 local MORE_H = 14 -- the list's range line, shown when not every item fits
 local SCROLL_W = 10 -- the list's scroll bar and its gap
-local LIST_Y = -86 -- list header and price badge; item lines follow
+local LIST_Y = -86 -- list header: title, price indicator and column labels
 local ITEMS_Y = LIST_Y - 16 -- the first item line
 local PLOT = { left = 52, right = 4, top = 16, bottom = 14 } -- plot insets in the drawer
 local TIP_ROWS = 8 -- change rows in a graph hover
@@ -447,7 +457,7 @@ local EXPAND_TIP = {
 
 local renderItems, drawGraph -- defined with the refresh code
 local ext = 0 -- the open graph's height below Normal's body, fixed while a drag lasts
--- Normal's top items list: the room below its first row and above the control
+-- Normal's top items list: the room below its header and above the control
 -- row, its width, and the index before the first item shown.
 local listRoom, listWidth, offset = 0, 0, 0
 
@@ -479,7 +489,6 @@ local function reflow(w, h)
 	frame.sub:SetWidth(cw)
 	frame.recent:SetSize(cw, 14)
 	frame.recent.value:SetWidth(cw - 80)
-	at(frame.badge, frame, w - 10 - 150, LIST_Y + 1)
 	-- The item list fills the body above the control row.
 	listRoom, listWidth = body + ITEMS_Y - FOOTER_H - 3, cw
 	frame.more:SetSize(cw, MORE_H)
@@ -633,13 +642,15 @@ local function create()
 	hover(recent)
 	frame.recent = recent
 
-	frame.listLabel = text(std, "GameFontNormalSmall", 10, LIST_Y, 120)
-	frame.listLabel:SetText("Top items")
+	frame.listLabel = text(std, "GameFontNormalSmall", 10, LIST_Y, TITLE_W)
+	frame.listLabel:SetText("Items")
 
-	-- Price coverage badge: opens the Items report filtered to price issues.
+	-- Price coverage indicator after the list title: opens the Items report
+	-- filtered to price issues. Placed and fitted by renderItems().
 	local badge = CreateFrame("Button", nil, std)
-	badge:SetSize(150, 14)
-	badge.text = text(badge, "GameFontNormalSmall", 0, -1, 150, "RIGHT")
+	badge:SetHeight(14)
+	badge.text = text(badge, "GameFontNormalSmall", 0, -1, 0)
+	badge.texts = { "" }
 	hover(badge)
 	badge:SetScript("OnClick", function()
 		ns.UI.OpenPriceIssues()
@@ -650,7 +661,7 @@ local function create()
 	-- first needs them (see renderItems), and a bar when not all of them fit.
 	-- The mouse wheel scrolls anywhere over the list.
 	local list = CreateFrame("Frame", nil, std)
-	list:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, ITEMS_Y)
+	at(list, frame, 10, ITEMS_Y)
 	if list.SetClipsChildren then
 		list:SetClipsChildren(true)
 	end
@@ -658,6 +669,14 @@ local function create()
 	list:SetScript("OnMouseWheel", scrollItems)
 	frame.list = list
 	frame.items = {}
+	-- Column labels in the list header; placed by renderItems().
+	local cols = {}
+	for _, k in ipairs({ "each", "total", "rate" }) do
+		cols[k] = text(std, "GameFontNormalSmall", 0, LIST_Y, 0, "RIGHT")
+	end
+	cols.each:SetText("Each")
+	cols.total:SetText("Total")
+	frame.cols = cols
 	local bar = CreateFrame("Slider", nil, std)
 	bar:SetOrientation("VERTICAL")
 	bar:SetWidth(SCROLL_W - 2)
@@ -719,21 +738,135 @@ end
 -- Refresh
 ------------------------------------------------------------------------------
 
+-- The first of the texts that fits fs, else the last one.
+local function fitText(fs, texts)
+	for i, t in ipairs(texts) do
+		fs:SetText(t)
+		if i == #texts or fs:GetStringWidth() <= fs:GetWidth() then
+			return
+		end
+	end
+end
+
+local SUFFIX = { "", "k", "M", "B", "T" }
+
+-- Short forms of x >= 1, most precise first, as { text, value } ("12.3",
+-- "12", "4.5k", "45k" ... "999T"); { ">999T" } beyond, without a value.
+local function shortNumbers(x)
+	for i, suf in ipairs(SUFFIX) do
+		local scale = 1000 ^ (i - 1)
+		local y = x / scale
+		if Money.Round(y) < 1000 then
+			local out = {}
+			if y < 100 then
+				local d = ("%.1f"):format(y):gsub("%.0$", "")
+				out[1] = { d .. suf, tonumber(d) * scale }
+			end
+			local whole = ("%d"):format(Money.Round(y))
+			if not out[1] or out[1][1] ~= whole .. suf then
+				out[#out + 1] = { whole .. suf, tonumber(whole) * scale }
+			end
+			return out
+		end
+	end
+	return { { ">999T" } }
+end
+
+-- Texts of a captured amount for a list cell, exact first, then shorter ones:
+-- rounded to silver, then one coin with a short number. Compact amounts are
+-- assumed rounded; the hover has the exact amount. A known zero shows zero, a tiny
+-- estimate "<1c", an unpriced amount "?". `partial` marks a known subtotal or
+-- its average. The last text is short enough for the narrowest cell.
+local function moneyTexts(v, partial)
+	if v == nil or v ~= v then
+		return { Money.Colorize("?", "unknown") }
+	end
+	local mark = partial and Money.Colorize("*", "risk") or ""
+	if v > 0 and v < 0.5 then
+		return { "<" .. Money.Format(1) .. mark }
+	end
+	local exact = Money.Round(v)
+	local out = { Money.Format(v) .. mark }
+	if exact == 0 then
+		return out
+	end
+	if v >= 10000 then
+		local r = Money.Round(v / 100) * 100
+		out[#out + 1] = Money.Format(r) .. mark
+	end
+	local sign, a = v < 0 and "-" or "", math.abs(exact)
+	local unit, coin = 1, Money.COPPER_ICON
+	if a >= 10000 then
+		unit, coin = 10000, Money.GOLD_ICON
+	elseif a >= 100 then
+		unit, coin = 100, Money.SILVER_ICON
+	end
+	for _, n in ipairs(shortNumbers(a / unit)) do
+		out[#out + 1] = sign .. n[1] .. coin .. mark
+	end
+	return out
+end
+
+-- Items per hour, then shorter forms for a large rate.
+local function rateTexts(x)
+	if x == nil then
+		return { F.rate(nil), Money.Colorize("--", "unknown") }
+	end
+	if x > 0 and x < 0.05 then
+		return { "<0.1/h" }
+	end
+	local out = { F.rate(x) .. "/h" }
+	if x >= 1000 then
+		out[#out + 1] = ("%d/h"):format(Money.Round(x))
+		for _, n in ipairs(shortNumbers(x)) do
+			out[#out + 1] = n[1] .. "/h"
+		end
+	end
+	return out
+end
+
+-- "AH" or "AH 3, DE 1": the pickup routes of an item's priced copies.
+local function routesText(routes)
+	local keys = ns.SortedKeys(routes or {})
+	if #keys == 1 then
+		return keys[1]
+	end
+	local parts = {}
+	for _, k in ipairs(keys) do
+		parts[#parts + 1] = ("%s %d"):format(k, routes[k])
+	end
+	return table.concat(parts, ", ")
+end
+
 local function itemTip(e)
-	local tip = { e.name, ("Acquired %d (%s/h)"):format(e.qty, F.rate(e.perHour)) }
+	local tip = { e.name, ("Acquired %d (%s)"):format(e.qty, e.perHour and F.rate(e.perHour) .. "/h" or "items/h warming up") }
 	if e.stacksPerHour then
 		tip[#tip + 1] = ("%s stacks/h (stack of %d)"):format(F.rate(e.stacksPerHour), e.stackSize)
 	end
+	local r = e.row
 	if e.value == nil then
-		tip[#tip + 1] = "Value acquired: unknown (no price at pickup)"
+		tip[#tip + 1] = "Unit value: unpriced (no price at pickup)"
+		tip[#tip + 1] = "Total: unpriced, not counted as zero"
 	else
-		tip[#tip + 1] = ("Value acquired %s (%s)%s"):format(F.gold(e.value), F.goldRate(e.valuePerHour),
-			e.unknown > 0 and (", partial: %d unit(s) unpriced"):format(e.unknown) or "")
+		local partial = e.unknown > 0
+		local of = partial and (" (%d of %d priced)"):format(e.known, e.qty) or ""
+		tip[#tip + 1] = ("%s %s%s"):format(r.acquiredVaried and "Average unit value" or "Unit value", Money.Format(e.unit), of)
+		if partial then
+			tip[#tip + 1] = ("Total: known subtotal %s (%s); %d unpriced not counted"):format(Money.Format(e.value), F.goldRate(e.valuePerHour), e.unknown)
+		else
+			tip[#tip + 1] = ("Total: captured acquisition value %s (%s)"):format(Money.Format(e.value), F.goldRate(e.valuePerHour))
+		end
+		local routes = routesText(r.acquiredRoutes)
+		tip[#tip + 1] = Money.Colorize(("Valued at pickup%s; later quotes, sales and use do not change it. Not sale proceeds or net profit."):format(
+			routes ~= "" and (" by " .. routes) or ""), "unknown")
+		for _, note in ipairs(r.acquiredNotes or {}) do
+			tip[#tip + 1] = Money.Colorize(note, "risk")
+		end
 	end
 	local parts = {}
-	for _, src in ipairs(ns.SortedKeys(e.row.inBy)) do
-		if Report.ACQUIRED[src] and e.row.inBy[src] > 0 then
-			parts[#parts + 1] = ("%s %d"):format(Report.SOURCE_LABEL[src] or src, e.row.inBy[src])
+	for _, src in ipairs(ns.SortedKeys(r.inBy)) do
+		if Report.ACQUIRED[src] and r.inBy[src] > 0 then
+			parts[#parts + 1] = ("%s %d"):format(Report.SOURCE_LABEL[src] or src, r.inBy[src])
 		end
 	end
 	tip[#tip + 1] = "From " .. table.concat(parts, ", ")
@@ -744,19 +877,21 @@ local items = {} -- the acquired-item list Normal shows
 local itemsLive = false -- whether a session is shown (an empty list then says so)
 local itemsOf -- the session the list shows
 
--- Row i of the list's viewport, created the first time it is needed.
+-- Row i of the list's viewport, created the first time it is needed; placed
+-- by renderItems().
 local function itemRow(i)
 	local m = frame.items[i]
 	if m then
 		return m
 	end
 	m = CreateFrame("Frame", nil, frame.list)
-	m:SetPoint("TOPLEFT", frame.list, "TOPLEFT", 0, -(i - 1) * ITEM_STEP)
 	m.icon = m:CreateTexture(nil, "ARTWORK")
 	m.icon:SetSize(14, 14)
-	m.icon:SetPoint("LEFT", m, "LEFT", 0, 0)
-	m.name = text(m, "GameFontHighlight", 18, -2, 0)
-	m.rate = text(m, "GameFontHighlight", 0, -2, 70, "RIGHT")
+	m.icon:SetPoint("TOPLEFT", m, "TOPLEFT", 0, -1)
+	m.name = text(m, "GameFontHighlightSmall", ICON_W, -3, 0)
+	m.each = text(m, "GameFontHighlightSmall", 0, -3, 0, "RIGHT")
+	m.total = text(m, "GameFontHighlightSmall", 0, -3, 0, "RIGHT")
+	m.rate = text(m, "GameFontHighlightSmall", 0, -3, 0, "RIGHT")
 	hover(m)
 	m:SetScript("OnHide", dropTip)
 	m:EnableMouseWheel(true)
@@ -766,9 +901,29 @@ local function itemRow(i)
 	return m
 end
 
+-- The x and width of a row's cells in a row w wide (see ROW_MIN).
+local function columns(w)
+	local grow = math.max(0, math.min(2 * MONEY_GROW, w - ROW_MIN - NAME_GROW))
+	local ew = EACH_W + math.floor(grow / 2)
+	local tw = TOTAL_W + grow - math.floor(grow / 2)
+	local c = { rate = w - RATE_W, rateW = RATE_W, totalW = tw, eachW = ew }
+	c.total = c.rate - COL_GAP - tw
+	c.each = c.total - COL_GAP - ew
+	c.nameW = c.each - COL_GAP - ICON_W
+	return c
+end
+
+local function clearRow(m)
+	m.rate:SetText("")
+	m.each:SetText("")
+	m.total:SetText("")
+	m.tip = nil
+end
+
 -- The rows of the cached list from `offset` that fit listRoom. When not all
--- fit, a range line below and a bar at the right take some of the room.
--- Rebinds rows only: scrolling and resizing rebuild nothing.
+-- fit, a range line below and a bar at the right take some of the room. The
+-- header's labels and price indicator follow the rows' columns. Rebinds rows
+-- only: scrolling and resizing rebuild nothing.
 function renderItems()
 	local n = #items
 	local fit = math.max(1, math.floor(listRoom / ITEM_STEP))
@@ -777,7 +932,17 @@ function renderItems()
 	local last = over and n - rows or 0
 	offset = math.max(0, math.min(offset, last))
 	local w = listWidth - (over and SCROLL_W or 0)
+	local c = columns(w)
 	frame.list:SetSize(listWidth, rows * ITEM_STEP)
+	local cols, badge = frame.cols, frame.badge
+	for _, k in ipairs({ "each", "total", "rate" }) do
+		at(cols[k], frame, 10 + c[k], LIST_Y, c[k .. "W"])
+	end
+	fitText(cols.rate, { "Items/h", "/h" })
+	local bw = c.each - COL_GAP - TITLE_W
+	at(badge, frame, 10 + TITLE_W, LIST_Y + 1, bw)
+	badge.text:SetWidth(bw)
+	fitText(badge.text, badge.texts)
 	for i = 1, math.min(rows, math.max(n, 1)) do
 		itemRow(i)
 	end
@@ -785,33 +950,35 @@ function renderItems()
 		local e = i <= rows and items[offset + i]
 		local was = m.entry
 		m.entry = e or nil
-		m:SetSize(w, 16)
-		m.name:SetWidth(w - 18 - 70)
-		at(m.rate, m, w - 70, -2)
+		at(m, frame.list, 0, -(i - 1) * ITEM_STEP)
+		m:SetSize(w, ITEM_STEP - 1)
+		m.name:SetWidth(c.nameW)
+		at(m.each, m, c.each, -3, c.eachW)
+		at(m.total, m, c.total, -3, c.totalW)
+		at(m.rate, m, c.rate, -3, c.rateW)
 		if e then
 			local tex = icon(e.itemID)
 			m.icon:SetTexture(tex)
 			m.icon:SetShown(tex ~= nil)
 			m.name:SetText(e.name)
-			local r = e.perHour and (F.rate(e.perHour) .. "/h") or "--"
-			if e.unknown > 0 then
-				r = r .. Money.Colorize("*", "risk") -- value partly or wholly unknown
-			end
-			m.rate:SetText(r)
+			fitText(m.rate, rateTexts(e.perHour))
+			local partial = e.unknown > 0
+			fitText(m.each, moneyTexts(e.unit, partial))
+			fitText(m.total, moneyTexts(e.value, partial))
 			m.tip = itemTip(e)
 			m:Show()
 			if was ~= e and ownsTip(m) then
 				m:GetScript("OnEnter")(m) -- the hover follows the row's new item
 			end
 		elseif i == 1 and itemsLive and n == 0 then
+			clearRow(m)
 			m.icon:Hide()
+			m.name:SetWidth(w - ICON_W)
 			m.name:SetText(Money.Colorize("No items yet", "unknown"))
-			m.rate:SetText("")
-			m.tip = nil
 			dropTip(m)
 			m:Show()
 		else
-			m.tip = nil
+			clearRow(m)
 			m:Hide()
 		end
 	end
@@ -884,10 +1051,12 @@ local function showRecent(R)
 	r.tip = tip
 end
 
+-- The price indicator's texts, longest first; renderItems() fits one.
 local function showBadge(R)
 	local b = frame.badge
 	if not R then
-		b.text:SetText(Money.Colorize("Prices: --", "unknown"))
+		b.texts = { Money.Colorize("Prices --", "unknown"), Money.Colorize("--", "unknown") }
+		fitText(b.text, b.texts)
 		b:SetEnabled(false)
 		b.tip = { "No session: price coverage shows once a run records items." }
 		return
@@ -896,25 +1065,19 @@ local function showBadge(R)
 	local c = R.coverage
 	local n = #c.issues
 	if n == 0 then
-		b.text:SetText(Money.Colorize("Prices: OK", "gain"))
+		b.texts = { Money.Colorize("Prices OK", "gain"), Money.Colorize("OK", "gain") }
 	else
-		b.text:SetText(Money.Colorize(("Prices: %d issue%s"):format(n, n == 1 and "" or "s"), "risk"))
+		b.texts = {}
+		for _, t in ipairs({ ("%d price issue%s"):format(n, n == 1 and "" or "s"), ("%d issue%s"):format(n, n == 1 and "" or "s"), n .. "!" }) do
+			b.texts[#b.texts + 1] = Money.Colorize(t, "risk")
+		end
 	end
+	fitText(b.text, b.texts)
 	b.tip = {
 		n == 0 and "Every item flow has a current price." or ("%d item(s) with price issues:"):format(n),
 		("Unpriced %d, stale or undated quote %d, valued without a missing AH or DE price %d"):format(#c.unpriced, #c.stale, #c.gaps),
 		Money.Colorize("Click to list them in the Items report", "unknown"),
 	}
-end
-
--- The first of the texts that fits fs, else the last one.
-local function fitText(fs, texts)
-	for i, t in ipairs(texts) do
-		fs:SetText(t)
-		if i == #texts or fs:GetStringWidth() <= fs:GetWidth() then
-			return
-		end
-	end
 end
 
 -- Twice the window, as the graph's time span label.

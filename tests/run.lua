@@ -1513,6 +1513,66 @@ test("items rank by gross value acquired at pickup, not quantity or net", functi
 	eq(list[3].unknown, 2, "unknown is not zero value")
 end)
 
+test("Each and Total: pickup values averaged over priced copies, never repriced", function()
+	local s = fresh({}, 0, 0)
+	-- AH, Vendor and DE routes chosen at pickup.
+	s:In(LEATHER, 2, "skinning", { at = 10, val = pickup({ [LEATHER] = 1000 }, LEATHER) }) -- AH 950
+	s:In(TRASH, 3, "loot", { at = 20, val = pickup({}, TRASH) }) -- Vendor 300
+	local deQuotes = { [SWORD] = 3000, [M.ILLUSION_DUST] = 4000, [M.GREATER_ETERNAL] = 8000, [M.LARGE_BRILLIANT] = 10000 }
+	s:In(SWORD, 1, "loot", { at = 30, val = pickup(deQuotes, SWORD, true) }) -- DE low end: 4000 after the cut
+	-- Two copies at 1g and one at 4g (AH after the 5% cut): 6g in all, 2g each.
+	s:In(HERB, 2, "herbalism", { at = 40, val = pickup({ [HERB] = 10527 }, HERB) })
+	s:In(HERB, 1, "herbalism", { at = 50, val = pickup({ [HERB] = 42106 }, HERB) })
+	-- 3 priced at 950, 5 with no price at pickup.
+	s:In(SHARD, 3, "loot", { at = 60, val = pickup({ [SHARD] = 1000 }, SHARD) })
+	s:In(SHARD, 5, "loot", { at = 70, val = pickup({}, SHARD) })
+	s:In(77011, 4, "loot", { at = 80 }) -- item data pending: wholly unpriced
+	s:In(GEM, 2, "loot", { at = 90, val = { best = true, route = "AH", unit = 0, st = "ok" } }) -- captured at zero
+	-- Sold and used copies keep their acquisition price.
+	s:Out(LEATHER, 2, "vendor-sale", { at = 100 })
+	s:Out(HERB, 1, "consumed", { at = 110 })
+	local function byID(R)
+		local t = {}
+		for _, e in ipairs(Report.Acquired(R)) do
+			t[e.itemID] = e
+		end
+		return t
+	end
+	local R = Report.Build(s, env({}, nil, { now = 3600 }))
+	local A = byID(R)
+	local function same(e, value, unit, known, label)
+		eq(e.value, value, label .. ": total")
+		near(e.unit, unit, label .. ": each")
+		eq(e.known, known, label .. ": priced copies")
+	end
+	same(A[LEATHER], 1900, 950, 2, "AH, both sold")
+	eq(A[LEATHER].row.acquiredRoutes.AH, 2, "AH route")
+	same(A[TRASH], 900, 300, 3, "vendor")
+	eq(A[TRASH].row.acquiredRoutes.Vendor, 3, "vendor route")
+	same(A[SWORD], Money.Net(4000, 500), Money.Net(4000, 500), 1, "DE")
+	check(A[SWORD].row.acquiredRoutes.DE == 1 and #A[SWORD].row.acquiredNotes > 0, "DE route with its low-end note")
+	same(A[HERB], 60000, 20000, 3, "unequal pickup prices")
+	eq(A[HERB].qty, 3, "quantity counts every copy")
+	check(A[HERB].row.acquiredVaried and not A[TRASH].row.acquiredVaried, "averaged only where pickup values differ")
+	same(A[SHARD], 2850, 950, 3, "partial: priced copies only")
+	eq(A[SHARD].unknown, 5, "unpriced copies kept apart")
+	check(A[77011].value == nil and A[77011].unit == nil and A[77011].known == 0, "wholly unpriced: no value, no division")
+	same(A[GEM], 0, 0, 2, "known zero")
+	-- Later quotes, another cut and Disenchant knowledge change nothing captured.
+	local later = { [LEATHER] = 99999, [TRASH] = 99999, [SWORD] = 1, [HERB] = 1, [SHARD] = 99999, [GEM] = 99999 }
+	local B = byID(Report.Build(s, env(later, nil, { now = 7200, feeBps = 1500 })))
+	for id, e in pairs(A) do
+		check(B[id].value == e.value and B[id].unit == e.unit and B[id].qty == e.qty, "not repriced: " .. id)
+	end
+	-- Totals come from the unrounded facts.
+	local s2 = fresh({}, 0, 0)
+	s2:In(LEATHER, 1, "skinning", { at = 1, val = pickup({ [LEATHER] = 1001 }, LEATHER) }) -- 1001 - 51 = 950
+	s2:In(LEATHER, 2, "skinning", { at = 2, val = { best = true, route = "AH", unit = 950.5, st = "ok" } })
+	local e = Report.Acquired(Report.Build(s2, env({}, nil, { now = 60 })))[1]
+	eq(e.value, 950 + 2 * 950.5, "fractional captured values summed unrounded")
+	near(e.unit, (950 + 1901) / 3, "average from the unrounded total")
+end)
+
 test("retired pins are dropped from every character; runs and future schemas kept", function()
 	local s = fresh({ [CLOTH] = 3 }, 0, 0)
 	s:In(CLOTH, 2, "loot", { at = 10 })

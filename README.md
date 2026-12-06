@@ -107,23 +107,44 @@ Normal shows:
   divides by the time recorded so far (hover for the exact span). A `*` marks
   an unpriced flow inside the window. It freezes while paused and at Stop.
   Sessions recorded before this version show `n/a`;
-- **Prices**: `Prices: OK`, or how many items have a price issue: no usable
+- **Prices**: a small indicator after the **Items** title, `Prices OK` (or
+  `OK`), or how many items have a price issue, such as `3 issues`: no usable
   value, a stale or undated AH quote, or a value chosen without a missing AH or
   disenchant-material price. Hover for the breakdown; click it to open the
   Items report listing only those items, with why each is listed. **Show all**
   (or the Items tab) returns to every item. The filter only changes the view;
   nothing is repriced;
-- **Top items**: every item you acquired, by estimated value (three rows at
+- **Items**: every item you acquired, by estimated value (three rows at
   the default size, more when Normal is taller), each
-  pickup at the value it had when picked up, shown with units acquired per
-  hour, such as `Thick Leather 27/h`. Any item counts: mob loot, gathered or
+  pickup at the value it had when picked up. Each item shows three figures:
+  - **Each**: the value of one copy as captured at pickup, by the route
+    LazyPharm chose then (vendor, AH after the cut, or disenchant for an
+    enchanter). Copies picked up at different prices are averaged by quantity:
+    two at 1g and one at 4g show 2g each. The hover calls it **Average unit
+    value** when pickups differ.
+  - **Total**: the captured value of every copy acquired this run (6g in that
+    example), including copies later used or sold. It is an estimated gross
+    acquisition value, not sale proceeds, current bag value or net profit;
+    the session total above is the net figure.
+  - **Items/h**: units acquired per hour, such as `27/h`.
+
+  Later quotes, a changed AH cut or learning Disenchant never reprice earlier
+  pickups. Any item counts: mob loot, gathered or
   fished items, disenchant materials and things you created. Ranks and rates
   are gross: an item you used or sold later still counts as acquired.
   Purchases (vendor, AH or COD), mail, bank and trade are not counted. An item
   whose source LazyPharm could not establish still counts, shown as **Unknown source** in
-  its hover. An item with no price at pickup is listed after priced ones, never
-  as worth zero; a `*` marks a partly or wholly unpriced item. Hover an item for
-  stacks per hour, value acquired and its sources. When not every item fits,
+  its hover. An item with no price at pickup is listed after priced ones and
+  shows `?`, never zero. When only some copies had a price, Each and
+  Total use those copies and a `*` marks them; the hover says how many copies
+  were priced. Each item takes one line at every width: its icon and name,
+  then Each, Total and Items/h under the header's **Each**, **Total** and
+  **Items/h** (or **/h**) labels. A long name is cut. An amount too wide for its
+  cell is shortened to one coin, such as `12.3` gold for 12g 34s 56c, or
+  `4.5k` gold. Compact amounts are rounded. Large rates shorten the same way
+  (`1.2M/h`). A wider window gives the name room first, then shows more exact
+  amounts. Hover an item for its full name, exact amounts, stacks per hour,
+  pickup routes and sources. When not every item fits,
   scroll the list with the mouse wheel or the bar at its right; a line such as
   `1-12 of 16` below it shows which ones are in view.
 
