@@ -2149,6 +2149,38 @@ test("panel view preference", function()
 	check(ro and db.ui.panel.mode == "huge", "a newer schema is left untouched")
 end)
 
+test("Mini graph preference: separate from Normal's, closed by default", function()
+	local p = Store.Normalize({}).ui.panel
+	check(p.miniGraph == false and p.graph == false, "older saves: both graphs closed")
+	p = Store.Normalize({ ui = { panel = { graph = true } } }).ui.panel
+	check(p.miniGraph == false and p.graph == true, "Normal's open graph does not open Mini's")
+	p = Store.Normalize({ ui = { panel = { miniGraph = true } } }).ui.panel
+	check(p.miniGraph == true and p.graph == false, "Mini's open graph kept alone")
+	p = Store.Normalize({ ui = { panel = { miniGraph = "yes", mini = { w = 240, h = 110 } } } }).ui.panel
+	check(p.miniGraph == false and p.mini.w == 240 and p.mini.h == 110, "a malformed value closes it; Mini's body size is separate")
+	local again = Store.Normalize(Store.Normalize({ ui = { panel = { miniGraph = true } } }))
+	check(again.ui.panel.miniGraph == true, "normalizing again keeps it")
+	eq(Store.SIZES.miniGraph, 80, "fixed Mini graph height")
+	local future = { schema = Store.SCHEMA + 1, ui = { panel = { miniGraph = "x" } } }
+	local fdb, ro = Store.Normalize(future)
+	check(ro and fdb.ui.panel.miniGraph == "x", "a newer schema's Mini graph value is left untouched")
+end)
+
+test("retired Mini layout preference is cleared", function()
+	for _, v in ipairs({ "split", "rows", "huge", 1, true, {} }) do
+		local p = Store.Normalize({ ui = { panel = { miniLayout = v, mode = "mini", miniGraph = true, graph = true, window = 600,
+			mini = { w = 250, h = 120 }, standard = { w = 400, h = 300 }, graphHeight = 150 } } }).ui.panel
+		check(p.miniLayout == nil and p.mode == "mini" and p.miniGraph == true and p.graph == true and p.window == 600
+			and p.mini.w == 250 and p.mini.h == 120 and p.standard.w == 400 and p.graphHeight == 150,
+			tostring(v) .. " cleared; other panel choices untouched")
+	end
+	local again = Store.Normalize(Store.Normalize({ ui = { panel = { miniLayout = "rows", mode = "mini" } } }))
+	check(again.ui.panel.miniLayout == nil and again.ui.panel.mode == "mini", "normalizing again is stable")
+	local future = { schema = Store.SCHEMA + 1, ui = { panel = { miniLayout = "x", mode = "huge" } } }
+	local fdb, ro = Store.Normalize(future)
+	check(ro and fdb.ui.panel.miniLayout == "x" and fdb.ui.panel.mode == "huge" and fdb.schema == Store.SCHEMA + 1, "a newer schema's layout is left untouched")
+end)
+
 test("window size preferences", function()
 	local db = Store.Normalize({})
 	local p = db.ui.panel

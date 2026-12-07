@@ -8,8 +8,9 @@ local _, ns = ...
 --                 panel = { shown, point, mode = "standard" | "mini",
 --                           window = pace trend seconds (60 | 300 | 600),
 --                           graph = whether Normal shows the rolling graph,
---                           mini = { w, h }, standard = { w, h } (Normal
---                           without the graph), graphHeight = the graph's
+--                           miniGraph = whether Mini shows its compact one,
+--                           mini = { w, h }, standard = { w, h } (each
+--                           without its graph), graphHeight = the graph's
 --                           extension below Normal }
 --                 Sizes are frame units; each view keeps its own.
 --   chars[key]    { current = session, history = { stopped sessions, newest first },
@@ -70,6 +71,7 @@ Store.SIZES = {
 	mini = { w = 232, h = 100 },
 	standard = { w = 300, h = 202 },
 	graph = 150,
+	miniGraph = 80, -- fixed: Mini's graph is not resized
 	report = { w = 760, h = 560 },
 }
 Store.MAX_SIZE = 8192
@@ -116,6 +118,8 @@ function Store.Normalize(db)
 	panel.mode = panel.mode == "mini" and "mini" or "standard"
 	panel.window = (panel.window == 60 or panel.window == 600) and panel.window or 300
 	panel.graph = panel.graph == true
+	panel.miniGraph = panel.miniGraph == true
+	panel.miniLayout = nil -- retired: Mini has one layout
 	panel.mini = size(panel.mini, Store.SIZES.mini)
 	panel.standard = size(panel.standard, Store.SIZES.standard)
 	panel.graphHeight = Store.Dimension(panel.graphHeight, Store.SIZES.graph)

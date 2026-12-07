@@ -75,6 +75,7 @@ Money.Colors = {
 	loss = "ffff5544",
 	neutral = "ffdddddd",
 	unknown = "ff999999",
+	faint = "ff444444", -- the unlit dots of a pending value
 }
 
 function Money.Colorize(text, tone)

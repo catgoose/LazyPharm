@@ -2,30 +2,30 @@ local _, ns = ...
 
 -- The session panel: the Mini and Normal steps of the Mini / Normal / Report
 -- ladder on one frame. Normal shows the recording state, the estimated net per
--- hour and total, the last 10 minutes' net per hour, a price coverage badge
--- and the most valuable acquired items of the current session. Mini shows
--- state, time, net per hour and total (the rest on hover). Both views end in
--- the same Start/Pause/Resume, Stop and Clear icons, smaller on Mini, then the
--- pace trend arrow, its 1m / 5m / 10m window button and the graph button. The
--- graph opens as a drawer below Normal. It reads the same Report model as the
--- report. Header + and - move one step along the ladder; only one farming view
--- is shown at a time. The corner grip resizes the shown view; Mini and Normal
--- each keep their own saved size, and the open graph adds its own saved height
--- below Normal (see Store).
+-- hour and total, the last 10 minutes' net per hour, a price coverage badge and
+-- the most valuable acquired items of the current session. Mini shows state,
+-- time, net per hour and total side by side (the rest on hover). Both
+-- views end in the same Start/Pause/Resume, Stop and Clear icons, smaller on
+-- Mini, then the pace trend arrow, its 1m / 5m / 10m window button and the
+-- graph button. Each view's graph button opens its own graph below its body: a
+-- saved height below Normal, a fixed compact one below Mini. They read the same
+-- Report model as the report. Header + and - move one step along the ladder;
+-- only one farming view is shown at a time. The corner grip resizes the shown
+-- view; Mini and Normal each keep their own saved size without their graph (see
+-- Store).
 local Panel = {}
 ns.Panel = Panel
 
 local Money, Report, F = ns.Money, ns.Report, ns.UI.Format
 
 local frame, db
-local drawer -- the graph drawer, created when first opened
+local graphs = {} -- [mode] = that view's graph, created when first opened
 local dirty = true
 local SIZES = ns.Store.SIZES -- defaults and minimums of Mini, Normal and the graph
 local HEADER_BUTTON = 20 -- collapse, expand and settings icons; the close button is 24
 local MINI_ICON, NORMAL_ICON = 20, 24 -- session icons: the same set, smaller on Mini
 local ICON_GAP = 4
 local FOOTER_H = 32 -- the control row and its margins; Normal's body or the graph ends above it
-local MINI_TIP_ITEMS = 3 -- item rates in Mini's hover
 -- Top items: one line per item, the icon and name, then Each, Total and
 -- Items/h right-aligned under the list header's column labels. The columns
 -- fit the narrowest Normal beside the scroll bar: 300 - 20 - 10 = ROW_MIN.
@@ -41,8 +41,14 @@ local MORE_H = 14 -- the list's range line, shown when not every item fits
 local SCROLL_W = 10 -- the list's scroll bar and its gap
 local LIST_Y = -86 -- list header: title, price indicator and column labels
 local ITEMS_Y = LIST_Y - 16 -- the first item line
-local PLOT = { left = 52, right = 4, top = 16, bottom = 14 } -- plot insets in the drawer
+-- Graph profiles: Normal's labelled drawer and Mini's compact one, with only
+-- the time endpoints and the zero line; Mini's figures are on hover.
+local GRAPH = {
+	standard = { inset = 10, plot = { left = 52, right = 4, top = 16, bottom = 14 }, full = true },
+	mini = { inset = 8, plot = { left = 0, right = 0, top = 2, bottom = 12 } },
+}
 local TIP_ROWS = 8 -- change rows in a graph hover
+local STATUS_X = 24 -- Mini's elapsed time, right of the status icon
 
 local function main()
 	return ns.Main
@@ -57,6 +63,7 @@ local STATE = {
 	paused = Money.Colorize("Paused", "risk"),
 	stopped = Money.Colorize("Stopped", "neutral"),
 }
+local STATUS_NAME = { recording = "Recording", paused = "Paused", stopped = "Stopped", idle = "Idle" }
 
 local function icon(id)
 	local get = (C_Item and C_Item.GetItemIconByID) or _G.GetItemIcon
@@ -84,19 +91,48 @@ local function dropTip(self)
 	end
 end
 
--- Hovering owner shows the lines in owner.tip, if any.
+-- What a tip shows, to tell whether an open hover changed.
+local function tipText(tip)
+	local out = {}
+	for i, l in ipairs(tip) do
+		out[i] = type(l) == "table" and (l[1] .. "\t" .. l[2]) or l
+	end
+	return table.concat(out, "\n")
+end
+
+-- Hovering owner shows the lines in owner.tip, if any: a string is a wrapped
+-- line, a { label, value } pair a quiet label with its value right-aligned.
 local function hover(owner)
+	owner.tipShown = false
 	owner:EnableMouse(true)
 	owner:SetScript("OnEnter", function(self)
 		if GameTooltip and self.tip then
 			GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
 			for _, l in ipairs(self.tip) do
-				GameTooltip:AddLine(l, 1, 1, 1, true)
+				if type(l) == "table" then
+					GameTooltip:AddDoubleLine(l[1], l[2], 0.75, 0.75, 0.75, 1, 1, 1)
+				else
+					GameTooltip:AddLine(l, 1, 1, 1, true)
+				end
 			end
 			GameTooltip:Show()
+			self.tipShown = tipText(self.tip)
 		end
 	end)
 	owner:SetScript("OnLeave", hideTooltip)
+end
+
+-- An open hover follows its owner's new lines (a pending value's dots, a
+-- changed state); an unchanged one is left alone.
+local function retip(owner)
+	if not ownsTip(owner) then
+		return
+	end
+	if not owner.tip then
+		hideTooltip()
+	elseif tipText(owner.tip) ~= owner.tipShown then
+		owner:GetScript("OnEnter")(owner)
+	end
 end
 
 local function savePosition()
@@ -244,8 +280,21 @@ function Panel.Window()
 	return db and db.ui.panel.window or 300
 end
 
+-- Whether Normal's graph is open; Mini's is remembered separately.
 function Panel.GraphOpen()
 	return db ~= nil and db.ui.panel.graph == true
+end
+
+function Panel.MiniGraphOpen()
+	return db ~= nil and db.ui.panel.miniGraph == true
+end
+
+-- Whether the graph of view `mode` is open.
+local function graphOpen(mode)
+	if mode == "mini" then
+		return Panel.MiniGraphOpen()
+	end
+	return Panel.GraphOpen()
 end
 
 -- One view's Start/Pause/Resume, Stop and Clear icons along the bottom, below
@@ -282,8 +331,8 @@ end
 local CHART_GLYPH = { { -4, -2.5, 2, 5 }, { 0, -1, 2, 8 }, { 4, 0.5, 2, 11 } }
 
 -- The rest of one view's control row, right of the session icons: the pace
--- trend (arrow and change), its window button and the graph button. Placed
--- by placeTrend(); mini's graph button opens Normal with the graph.
+-- trend (arrow and change), its window button and the graph button, which
+-- opens or closes that view's own graph. Placed by placeTrend().
 local function trendControls(view, size, mini)
 	view.iconSize, view.windowWidth, view.arrowSize = size, mini and 26 or 30, mini and 10 or 12
 	local g = CreateFrame("Button", nil, view)
@@ -294,8 +343,7 @@ local function trendControls(view, size, mini)
 	g.glyph = glyph(g, CHART_GLYPH)
 	g:SetScript("OnClick", function()
 		if mini then
-			Panel.SetGraph(true)
-			Panel.SetMode("standard")
+			Panel.SetMiniGraph(not Panel.MiniGraphOpen())
 		else
 			Panel.SetGraph(not Panel.GraphOpen())
 		end
@@ -342,20 +390,65 @@ local function placeTrend(view, width)
 	t.text:SetWidth(tw - a - 3)
 end
 
+-- Mini's run status, left of its elapsed time: a steady green dot while
+-- recording, amber pause bars, a grey square when stopped, a hollow grey
+-- circle when idle. Its hover names the state; dragging it moves the panel.
+local DISC = "Interface\\CharacterFrame\\TempPortraitAlphaMask"
+local function createStatus(handle)
+	local st = CreateFrame("Frame", nil, frame)
+	st:SetSize(16, 16)
+	st:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, -5)
+	st:SetFrameLevel(handle:GetFrameLevel() + 1)
+	local function part(w, h, x, rgb, tex)
+		local t = st:CreateTexture(nil, "ARTWORK")
+		if tex then
+			t:SetTexture(tex)
+		else
+			t:SetColorTexture(1, 1, 1)
+		end
+		t:SetVertexColor(unpack(rgb))
+		t:SetSize(w, h)
+		t:SetPoint("CENTER", st, "CENTER", x, 0)
+		return t
+	end
+	local grey = { 0.6, 0.6, 0.6 }
+	st.parts = {
+		recording = { part(10, 10, 0, { 0.2, 0.87, 0.2 }, DISC) },
+		paused = { part(3, 9, -2.5, { 1, 0.8, 0.2 }), part(3, 9, 2.5, { 1, 0.8, 0.2 }) },
+		stopped = { part(8, 8, 0, grey) },
+		idle = { part(10, 10, 0, grey, DISC), part(6, 6, 0, { 0.05, 0.05, 0.05 }, DISC) },
+	}
+	hover(st)
+	st:RegisterForDrag("LeftButton")
+	st:SetScript("OnDragStart", handle:GetScript("OnDragStart"))
+	st:SetScript("OnDragStop", handle:GetScript("OnDragStop"))
+	frame.status = st
+end
+
 local function createMini()
 	local mini = CreateFrame("Frame", nil, frame)
 	mini:SetAllPoints(frame)
-	-- The metric body expands to Normal; it sits below the drag header and
-	-- takes the height above the control row. Sized by reflow().
+	-- The metric body: a click expands to Normal. It sits below the drag
+	-- header and takes the height above the control row. Sized by reflow(),
+	-- its figures placed by renderMini().
 	local body = CreateFrame("Button", nil, mini)
 	body:SetPoint("TOPLEFT", frame, "TOPLEFT", 8, -24)
-	body.value = text(body, "GameFontHighlightLarge", 0, -1, 0)
-	body.sub = text(body, "GameFontHighlightSmall", 0, -24, 0)
+	body.rateLabel = text(body, "GameFontDisableSmall", 0, 0, 0)
+	body.totalLabel = text(body, "GameFontDisableSmall", 0, 0, 0)
+	body.rateLabel:SetText("Per hour")
+	body.totalLabel:SetText("Net total")
+	body.value = text(body, "GameFontHighlightLarge", 0, 0, 0) -- the rate, or "No session"
+	body.sub = text(body, "GameFontHighlightLarge", 0, 0, 0) -- the net total, or the start hint
 	hover(body)
+	body:RegisterForClicks("LeftButtonUp")
 	body:SetScript("OnClick", function()
 		Panel.SetMode("standard")
 	end)
 	mini.body = body
+	-- Expanding or hiding takes the body's hover with it.
+	mini:SetScript("OnHide", function()
+		dropTip(body)
+	end)
 	sessionIcons(mini, MINI_ICON)
 	trendControls(mini, MINI_ICON, true)
 	frame.mini = mini
@@ -363,15 +456,18 @@ end
 
 local bucketTip
 
--- The graph drawer: plot, axis labels, partial shading, loot and expense
+-- One view's graph: plot, axis labels, partial shading, loot and expense
 -- markers and one hover region per Report.Timeline bucket. Line segments are
--- created as they are first needed. Built the first time the drawer opens;
--- placeGraph() sizes it.
-local function createGraph()
-	local g = CreateFrame("Frame", nil, frame.std)
-	g.title = text(g, "GameFontNormalSmall", 0, -1, 0)
+-- created as they are first needed. Built the first time the view's graph
+-- opens; placeGraph() sizes it. Mini's has no title, scale or previous-window
+-- label.
+local function createGraph(view, mode)
+	local P = GRAPH[mode]
+	local g = CreateFrame("Frame", nil, view)
+	g.profile, g.full = P, P.full == true
+	g.shows = {} -- R and tl: the report and timeline shown
 	local plot = CreateFrame("Frame", nil, g)
-	plot:SetPoint("TOPLEFT", g, "TOPLEFT", PLOT.left, -PLOT.top)
+	plot:SetPoint("TOPLEFT", g, "TOPLEFT", P.plot.left, -P.plot.top)
 	g.plot = plot
 	local bg = plot:CreateTexture(nil, "BACKGROUND")
 	bg:SetAllPoints(plot)
@@ -382,15 +478,19 @@ local function createGraph()
 	g.note = text(plot, "GameFontDisableSmall", 4, -4, 0)
 	g.zero = plot:CreateTexture(nil, "ARTWORK")
 	g.zero:SetColorTexture(0.75, 0.75, 0.75, 0.7)
-	g.prev = plot:CreateTexture(nil, "ARTWORK")
-	g.prev:SetColorTexture(0.45, 0.65, 1, 0.9)
-	g.prevLabel = text(plot, "GameFontDisableSmall", 0, 0, 90, "RIGHT")
-	g.yHi = text(g, "GameFontDisableSmall", 0, -PLOT.top, PLOT.left - 4, "RIGHT")
-	g.yZero = text(g, "GameFontDisableSmall", 0, 0, PLOT.left - 4, "RIGHT")
-	g.yLo = text(g, "GameFontDisableSmall", 0, 0, PLOT.left - 4, "RIGHT")
 	g.xLeft = text(g, "GameFontDisableSmall", 0, 0, 60)
-	g.xMid = text(g, "GameFontDisableSmall", 0, 0, 60, "CENTER")
 	g.xRight = text(g, "GameFontDisableSmall", 0, 0, 60, "RIGHT")
+	if g.full then
+		local left = P.plot.left
+		g.title = text(g, "GameFontNormalSmall", 0, -1, 0)
+		g.prev = plot:CreateTexture(nil, "ARTWORK")
+		g.prev:SetColorTexture(0.45, 0.65, 1, 0.9)
+		g.prevLabel = text(plot, "GameFontDisableSmall", 0, 0, 90, "RIGHT")
+		g.yHi = text(g, "GameFontDisableSmall", 0, -P.plot.top, left - 4, "RIGHT")
+		g.yZero = text(g, "GameFontDisableSmall", 0, 0, left - 4, "RIGHT")
+		g.yLo = text(g, "GameFontDisableSmall", 0, 0, left - 4, "RIGHT")
+		g.xMid = text(g, "GameFontDisableSmall", 0, 0, 60, "CENTER")
+	end
 	g.lines, g.hits, g.shade, g.up, g.down = {}, {}, {}, {}, {}
 	for j = 1, Report.BUCKETS do
 		local sh = plot:CreateTexture(nil, "BORDER")
@@ -406,7 +506,7 @@ local function createGraph()
 		g.down[j] = down
 		local hit = CreateFrame("Frame", nil, plot)
 		hit:EnableMouse(true)
-		hit.bucket = j
+		hit.bucket, hit.chart, hit.pending = j, g, false
 		hit:SetScript("OnEnter", bucketTip)
 		hit:SetScript("OnLeave", hideTooltip)
 		g.hits[j] = hit
@@ -416,27 +516,33 @@ local function createGraph()
 			dropTip(h)
 		end
 	end)
-	drawer = g
-	frame.graph = g
+	graphs[mode] = g
+	view.graph = g
+	if mode == "standard" then
+		frame.graph = g
+	end
+	return g
 end
 
--- The drawer below Normal's body (base high) in a window w wide, ext of it
+-- Graph g below its view's body (base high) in a window w wide, ext of it
 -- below the body. Moves the existing widgets; nothing is created.
-local function placeGraph(w, base, ext)
-	local g = drawer
-	local gw, gh = w - 20, ext - 4
-	at(g, frame, 10, -(base - FOOTER_H))
+local function placeGraph(g, w, base, ext)
+	local P = g.profile
+	local gw, gh = w - 2 * P.inset, ext - 4
+	at(g, frame, P.inset, -(base - FOOTER_H))
 	g:SetSize(gw, gh)
-	g.title:SetWidth(gw)
-	local pw, ph = gw - PLOT.left - PLOT.right, gh - PLOT.top - PLOT.bottom
+	local pw, ph = gw - P.plot.left - P.plot.right, gh - P.plot.top - P.plot.bottom
 	g.plot:SetSize(pw, ph)
 	g.pw, g.ph = pw, ph
 	g.note:SetWidth(pw - 8)
-	at(g.yLo, g, 0, -(PLOT.top + ph - 10))
-	local xy = -(PLOT.top + ph + 2)
-	at(g.xLeft, g, PLOT.left, xy)
-	at(g.xMid, g, PLOT.left + pw / 2 - 30, xy)
-	at(g.xRight, g, PLOT.left + pw - 60, xy)
+	local xy = -(P.plot.top + ph + 2)
+	at(g.xLeft, g, P.plot.left, xy)
+	at(g.xRight, g, P.plot.left + pw - 60, xy)
+	if g.full then
+		g.title:SetWidth(gw)
+		at(g.yLo, g, 0, -(P.plot.top + ph - 10))
+		at(g.xMid, g, P.plot.left + pw / 2 - 30, xy)
+	end
 	local hw = pw / Report.BUCKETS
 	for j = 1, Report.BUCKETS do
 		local x = (j - 1) * hw
@@ -455,8 +561,8 @@ local EXPAND_TIP = {
 	standard = { "Expand to Report", "The report of the current run" },
 }
 
-local renderItems, drawGraph -- defined with the refresh code
-local ext = 0 -- the open graph's height below Normal's body, fixed while a drag lasts
+local renderItems, renderMini, drawGraph -- defined with the refresh code
+local ext = 0 -- the open graph's height below the shown view's body, fixed while a drag lasts
 -- Normal's top items list: the room below its header and above the control
 -- row, its width, and the index before the first item shown.
 local listRoom, listWidth, offset = 0, 0, 0
@@ -469,20 +575,26 @@ end
 -- Moves and sizes the shown view's widgets to a w x h window, from cached
 -- display data: called on every step of a drag, so nothing is rebuilt.
 local function reflow(w, h)
-	local mini = Panel.Mode() == "mini"
+	local mode = Panel.Mode()
+	local mini = mode == "mini"
 	local right = 2 + 24 + HEADER_BUTTON * (mini and 2 or 3) + 4
-	frame.state:SetWidth(w - 8 - right)
+	local x = mini and STATUS_X or 8
+	at(frame.state, frame, x, -9, w - x - right)
 	frame.handle:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -right, 0)
+	local graph = graphOpen(mode) and graphs[mode]
+	local body = graph and h - ext or h
+	if graph then
+		placeGraph(graph, w, body, ext)
+	end
 	if mini then
-		local b = frame.mini.body
-		b:SetSize(w - 16, h - 24 - FOOTER_H)
-		b.value:SetWidth(w - 16)
-		b.sub:SetWidth(w - 16)
+		frame.mini.body:SetSize(w - 16, body - 24 - FOOTER_H)
+		renderMini()
 		placeTrend(frame.mini, w)
+		if graph then
+			drawGraph(graph)
+		end
 		return
 	end
-	local graph = Panel.GraphOpen()
-	local body = graph and h - ext or h
 	local cw = w - 20
 	frame.head:SetSize(cw, 36)
 	frame.headValue:SetWidth(cw - 80)
@@ -495,9 +607,8 @@ local function reflow(w, h)
 	frame.more.text:SetWidth(cw - 18)
 	renderItems()
 	placeTrend(frame.std, w)
-	if graph and drawer then
-		placeGraph(w, body, ext)
-		drawGraph()
+	if graph then
+		drawGraph(graph)
 	end
 end
 
@@ -506,33 +617,39 @@ end
 -- Header, left to right: state and time (the drag region), then -, +, the
 -- settings gear and X. Mini has no -.
 local function layout()
-	local mini = Panel.Mode() == "mini"
-	local graph = not mini and Panel.GraphOpen()
-	if graph and not drawer then
-		createGraph()
+	local mode = Panel.Mode()
+	local mini = mode == "mini"
+	local view = mini and frame.mini or frame.std
+	local graph = graphOpen(mode)
+	if graph and not graphs[mode] then
+		createGraph(view, mode)
 	end
 	local UI, p = ns.UI, db.ui.panel
 	local maxW, maxH = UI.ScreenMax(frame)
-	local d, saved = SIZES[Panel.Mode()], p[Panel.Mode()]
-	-- With the graph open, the saved graph height is fitted to leave room for
-	-- Normal's minimum body; the body takes the rest of the window.
-	ext = graph and UI.Clamp(p.graphHeight, SIZES.graph, maxH - d.h) or 0
+	local d, saved = SIZES[mode], p[mode]
+	-- With the graph open, Normal's saved graph height is fitted to leave room
+	-- for its minimum body; Mini's is fixed. The body takes the rest.
+	ext = 0
+	if graph then
+		ext = mini and SIZES.miniGraph or UI.Clamp(p.graphHeight, SIZES.graph, maxH - d.h)
+	end
 	local w = UI.Clamp(saved.w, d.w, maxW)
 	local h, minH = UI.Clamp(saved.h, d.h, maxH - ext) + ext, d.h + ext
 	UI.SetBounds(frame, d.w, minH, maxW, maxH)
-	if drawer then
-		drawer:SetShown(graph)
+	for m, g in pairs(graphs) do
+		g:SetShown(m == mode and graph)
 	end
 	frame.std:SetShown(not mini)
 	frame.mini:SetShown(mini)
+	frame.status:SetShown(mini)
 	frame.collapse:SetShown(not mini)
-	frame.expand.tip = EXPAND_TIP[Panel.Mode()]
+	frame.expand.tip = EXPAND_TIP[mode]
 	frame:SetSize(w, h)
 	reflow(w, h)
 end
 
 -- A finished drag: the shown view's new size. With the graph open the height
--- change goes to Normal's body; the graph keeps its height.
+-- change goes to the view's body; the graph keeps its height.
 local function sized()
 	local p, Dim = db.ui.panel, ns.Store.Dimension
 	local mode = Panel.Mode()
@@ -545,7 +662,8 @@ local function sized()
 end
 
 -- Right-click on the grip: the shown view back to its default size (Normal
--- with the graph open: the graph too). Position and other views are kept.
+-- with the graph open: the graph too; Mini's is fixed). Position and other
+-- views are kept.
 local function resetSize()
 	local p, mode = db.ui.panel, Panel.Mode()
 	p[mode] = { w = SIZES[mode].w, h = SIZES[mode].h }
@@ -557,7 +675,7 @@ local function resetSize()
 end
 
 local function create()
-	drawer = nil
+	graphs = {}
 	frame = CreateFrame("Frame", "LazyPharmPanel", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
 	frame:SetFrameStrata("MEDIUM")
 	frame:SetMovable(true)
@@ -590,6 +708,16 @@ local function create()
 		savePosition()
 	end)
 	frame.handle = handle
+	createStatus(handle)
+	-- Hiding the panel takes a graph or Mini hover with it.
+	frame:SetScript("OnHide", function()
+		dropTip(frame.mini.body)
+		for _, g in pairs(graphs) do
+			for _, h in ipairs(g.hits) do
+				dropTip(h)
+			end
+		end
+	end)
 
 	-- Normal view widgets; anchored to the frame, shown and hidden together.
 	local std = CreateFrame("Frame", nil, frame)
@@ -807,10 +935,11 @@ local function moneyTexts(v, partial)
 	return out
 end
 
--- Items per hour, then shorter forms for a large rate.
-local function rateTexts(x)
+-- Items per hour, then shorter forms for a large rate; pending for R's run
+-- before it has active time.
+local function rateTexts(x, R)
 	if x == nil then
-		return { F.rate(nil), Money.Colorize("--", "unknown") }
+		return { F.pending(R) }
 	end
 	if x > 0 and x < 0.05 then
 		return { "<0.1/h" }
@@ -838,8 +967,11 @@ local function routesText(routes)
 	return table.concat(parts, ", ")
 end
 
-local function itemTip(e)
-	local tip = { e.name, ("Acquired %d (%s)"):format(e.qty, e.perHour and F.rate(e.perHour) .. "/h" or "items/h warming up") }
+local function itemTip(e, R)
+	local tip = { e.name, ("Acquired %d (%s/h)"):format(e.qty, F.rate(e.perHour, nil, R)) }
+	if not e.perHour then
+		tip[#tip + 1] = "Items/h needs recorded active time"
+	end
 	if e.stacksPerHour then
 		tip[#tip + 1] = ("%s stacks/h (stack of %d)"):format(F.rate(e.stacksPerHour), e.stackSize)
 	end
@@ -852,9 +984,9 @@ local function itemTip(e)
 		local of = partial and (" (%d of %d priced)"):format(e.known, e.qty) or ""
 		tip[#tip + 1] = ("%s %s%s"):format(r.acquiredVaried and "Average unit value" or "Unit value", Money.Format(e.unit), of)
 		if partial then
-			tip[#tip + 1] = ("Total: known subtotal %s (%s); %d unpriced not counted"):format(Money.Format(e.value), F.goldRate(e.valuePerHour), e.unknown)
+			tip[#tip + 1] = ("Total: known subtotal %s (%s); %d unpriced not counted"):format(Money.Format(e.value), F.goldRate(e.valuePerHour, R), e.unknown)
 		else
-			tip[#tip + 1] = ("Total: captured acquisition value %s (%s)"):format(Money.Format(e.value), F.goldRate(e.valuePerHour))
+			tip[#tip + 1] = ("Total: captured acquisition value %s (%s)"):format(Money.Format(e.value), F.goldRate(e.valuePerHour, R))
 		end
 		local routes = routesText(r.acquiredRoutes)
 		tip[#tip + 1] = Money.Colorize(("Valued at pickup%s; later quotes, sales and use do not change it. Not sale proceeds or net profit."):format(
@@ -876,6 +1008,7 @@ end
 local items = {} -- the acquired-item list Normal shows
 local itemsLive = false -- whether a session is shown (an empty list then says so)
 local itemsOf -- the session the list shows
+local itemsR -- the report it came from
 
 -- Row i of the list's viewport, created the first time it is needed; placed
 -- by renderItems().
@@ -948,8 +1081,6 @@ function renderItems()
 	end
 	for i, m in ipairs(frame.items) do
 		local e = i <= rows and items[offset + i]
-		local was = m.entry
-		m.entry = e or nil
 		at(m, frame.list, 0, -(i - 1) * ITEM_STEP)
 		m:SetSize(w, ITEM_STEP - 1)
 		m.name:SetWidth(c.nameW)
@@ -961,15 +1092,13 @@ function renderItems()
 			m.icon:SetTexture(tex)
 			m.icon:SetShown(tex ~= nil)
 			m.name:SetText(e.name)
-			fitText(m.rate, rateTexts(e.perHour))
+			fitText(m.rate, rateTexts(e.perHour, itemsR))
 			local partial = e.unknown > 0
 			fitText(m.each, moneyTexts(e.unit, partial))
 			fitText(m.total, moneyTexts(e.value, partial))
-			m.tip = itemTip(e)
+			m.tip = itemTip(e, itemsR)
 			m:Show()
-			if was ~= e and ownsTip(m) then
-				m:GetScript("OnEnter")(m) -- the hover follows the row's new item
-			end
+			retip(m) -- the hover follows the row's new item or pending rate
 		elseif i == 1 and itemsLive and n == 0 then
 			clearRow(m)
 			m.icon:Hide()
@@ -1017,7 +1146,7 @@ local function showItems(R)
 			end
 		end
 	end
-	items, itemsLive, itemsOf = list, R ~= nil, of
+	items, itemsLive, itemsOf, itemsR = list, R ~= nil, of, R
 	renderItems()
 end
 
@@ -1027,10 +1156,7 @@ local function recentPace(R)
 	if c.unavailable then
 		return Money.Colorize("n/a", "unknown"), { "Recent pace unavailable: this session was " .. c.unavailable .. "." }
 	end
-	local v = F.goldRate(c.perHour) .. (c.complete and "" or Money.Colorize("*", "risk"))
-	if c.warming and c.perHour then
-		v = Money.Colorize("warming ", "unknown") .. v
-	end
+	local v = F.goldRate(c.perHour, R) .. (c.complete and "" or Money.Colorize("*", "risk"))
 	return v, {
 		"Estimated net value per hour over the last 10 minutes of active recording time: the same cash and item values as the session rate, counted when they happened. Paused time is excluded; deaths, travel and idle time count.",
 		c.warming and ("Covers %s of recording so far."):format(ns.Duration(c.span)) or ("Covers the last %s: %s."):format(ns.Duration(c.span), F.gold(c.net, true)),
@@ -1049,6 +1175,7 @@ local function showRecent(R)
 	local v, tip = recentPace(R)
 	r.value:SetText(v)
 	r.tip = tip
+	retip(r)
 end
 
 -- The price indicator's texts, longest first; renderItems() fits one.
@@ -1093,26 +1220,23 @@ local function showTrend(view, R)
 	local W = Panel.Window()
 	local L = F.window(W)
 	view.window.text:SetText(L)
-	view.window.tip = { "Pace trend window: " .. L,
-		("Click to cycle 1m, 5m, 10m. The arrow compares the last %s of recording with the %s before it; the graph follows."):format(L, L) }
-	if view == frame.mini then
-		view.graphButton.tip = { "Show graph", ("Expand to Normal with the rolling %s gold/hour graph open"):format(L) }
-	else
-		view.graphButton.tip = { Panel.GraphOpen() and "Hide graph" or "Show graph",
-			("Rolling %s net/h over the last %s, with what entered and left the window"):format(L, spanLabel(W)) }
-	end
+	view.window.tip = { "Trend window: " .. L, "Click to cycle: 1m / 5m / 10m" }
+	retip(view.window)
+	view.graphButton.tip = { graphOpen(view == frame.mini and "mini" or "standard") and "Hide graph" or "Show graph",
+		("Rolling %s net/h over the last %s, with what entered and left the window"):format(L, spanLabel(W)) }
 	local t = view.trend
 	if not R then
 		t.arrow:Hide()
 		t.flat:Hide()
 		t.text:SetText("")
 		t.tip = nil
+		retip(t)
 		return
 	end
 	local tt = F.trend(R, W)
 	local dir = ARROW[tt.state]
 	t.arrow:SetShown(dir ~= nil)
-	t.flat:SetShown(dir == nil)
+	t.flat:SetShown(dir == nil and not tt.pending) -- the dots alone while pending
 	if dir then
 		t.arrow:SetTexture(dir)
 		t.arrow:SetDesaturated(true)
@@ -1120,6 +1244,7 @@ local function showTrend(view, R)
 	end
 	fitText(t.text, { tt.short, (tt.short:gsub("/h", "")) })
 	t.tip = tt.tip
+	retip(t)
 end
 
 local function hideFrom(list, first)
@@ -1128,42 +1253,50 @@ local function hideFrom(list, first)
 	end
 end
 
--- The open graph drawer: rolling net per hour of the selected window over
--- twice that span (see Report.Timeline). Partial and uncovered stretches are
--- left undrawn and shaded rather than bridged.
-local graphR, graphTL -- the report and timeline the graph shows
-
-local function showGraph(R)
-	graphR, graphTL = R, R and Report.Timeline(R, Panel.Window())
-	drawGraph()
+-- An open graph: rolling net per hour of the selected window over twice that
+-- span (see Report.Timeline). Partial and uncovered stretches are left
+-- undrawn and shaded rather than bridged. Each graph keeps the report and
+-- timeline it shows, for redraws and its own hovers.
+local function showGraph(g, R)
+	g.shows.R, g.shows.tl = R, R and Report.Timeline(R, Panel.Window())
+	drawGraph(g)
+	for _, h in ipairs(g.hits) do
+		if h.pending and ownsTip(h) then
+			bucketTip(h) -- a pending rate's dots follow the tick
+		end
+	end
 end
 
--- Draws the cached timeline at the drawer's current size.
-function drawGraph()
-	local g, tl = drawer, graphTL
+-- Draws g's cached timeline at its current size.
+function drawGraph(g)
+	local tl = g.shows.tl
 	local W = Panel.Window()
 	local L = F.window(W)
-	g.title:SetText(("Rolling %s net/h, last %s"):format(L, spanLabel(W)) .. Money.Colorize("  hover for flows", "unknown"))
 	g.xLeft:SetText("-" .. spanLabel(W))
-	g.xMid:SetText("-" .. L)
 	g.xRight:SetText("Now")
+	if g.full then
+		g.title:SetText(("Rolling %s net/h, last %s"):format(L, spanLabel(W)) .. Money.Colorize("  hover for flows", "unknown"))
+		g.xMid:SetText("-" .. L)
+		g.prev:Hide()
+		g.prevLabel:Hide()
+	end
 	hideFrom(g.lines, 1)
 	hideFrom(g.shade, 1)
 	hideFrom(g.up, 1)
 	hideFrom(g.down, 1)
-	g.prev:Hide()
-	g.prevLabel:Hide()
 	local pw, ph = g.pw, g.ph
 	if not tl or tl.unavailable then
 		g.missing:ClearAllPoints()
 		g.missing:SetPoint("TOPLEFT", g.plot, "TOPLEFT", 0, 0)
 		g.missing:SetSize(pw, ph)
 		g.missing:Show()
-		g.note:SetText(tl and ("Unavailable: this session was " .. tl.unavailable .. ".") or "No session")
+		g.note:SetText(tl and (g.full and ("Unavailable: this session was " .. tl.unavailable .. ".") or "Unavailable") or "No session")
 		g.zero:Hide()
-		g.yHi:SetText("")
-		g.yZero:SetText("")
-		g.yLo:SetText("")
+		if g.full then
+			g.yHi:SetText("")
+			g.yZero:SetText("")
+			g.yLo:SetText("")
+		end
 		return
 	end
 	local pts = tl.points
@@ -1173,8 +1306,9 @@ function drawGraph()
 			lo, hi = math.min(lo, p.rate), math.max(hi, p.rate)
 		end
 	end
-	if tl.prev then
-		lo, hi = math.min(lo, tl.prev), math.max(hi, tl.prev)
+	local prev = g.full and tl.prev
+	if prev then
+		lo, hi = math.min(lo, prev), math.max(hi, prev)
 	end
 	if hi - lo <= 0 then
 		hi = 10000 -- all zero: a 1g/h scale rather than a flat, undivided one
@@ -1191,23 +1325,25 @@ function drawGraph()
 	g.zero:SetPoint("BOTTOMLEFT", g.plot, "BOTTOMLEFT", 0, Y(0))
 	g.zero:SetSize(pw, 1)
 	g.zero:Show()
-	if tl.prev then
+	if prev then
 		g.prev:ClearAllPoints()
-		g.prev:SetPoint("BOTTOMLEFT", g.plot, "BOTTOMLEFT", 0, Y(tl.prev))
+		g.prev:SetPoint("BOTTOMLEFT", g.plot, "BOTTOMLEFT", 0, Y(prev))
 		g.prev:SetSize(pw, 1)
 		g.prev:Show()
 		g.prevLabel:ClearAllPoints()
-		g.prevLabel:SetPoint("BOTTOMLEFT", g.plot, "BOTTOMLEFT", pw - 92, math.min(ph - 10, Y(tl.prev) + 1))
+		g.prevLabel:SetPoint("BOTTOMLEFT", g.plot, "BOTTOMLEFT", pw - 92, math.min(ph - 10, Y(prev) + 1))
 		g.prevLabel:SetText("previous " .. L)
 		g.prevLabel:Show()
 	end
-	g.yHi:SetText(F.compactRate(hi))
-	g.yLo:SetText(F.compactRate(lo))
-	local zy = Y(0)
-	g.yZero:ClearAllPoints()
-	g.yZero:SetPoint("TOPLEFT", g, "TOPLEFT", 0, -(PLOT.top + ph - zy - 5))
-	g.yZero:SetText((zy > 12 and zy < ph - 12) and "0" or "")
-	-- Uncovered prefix (warming, or older runs with less timed detail).
+	if g.full then
+		g.yHi:SetText(F.compactRate(hi))
+		g.yLo:SetText(F.compactRate(lo))
+		local zy = Y(0)
+		g.yZero:ClearAllPoints()
+		g.yZero:SetPoint("TOPLEFT", g, "TOPLEFT", 0, -(g.profile.plot.top + ph - zy - 5))
+		g.yZero:SetText((zy > 12 and zy < ph - 12) and "0" or "")
+	end
+	-- Uncovered prefix (not yet a full window, or older runs with less timed detail).
 	local first
 	for k, p in ipairs(pts) do
 		if p.rate then
@@ -1354,8 +1490,9 @@ end
 -- Hover of one graph bucket: its time range and the rolling rate at its end,
 -- then the value that entered the window and the value that aged out of it.
 function bucketTip(self)
-	local tl, R = graphTL, graphR
+	local tl, R = self.chart.shows.tl, self.chart.shows.R
 	local b = tl and not tl.unavailable and tl.buckets[self.bucket]
+	self.pending = false
 	if not (GameTooltip and b) then
 		return
 	end
@@ -1364,7 +1501,8 @@ function bucketTip(self)
 		return d < 0.5 and "now" or ("-" .. ns.Duration(d))
 	end
 	GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-	local pace = b.rate == nil and Money.Colorize("Warming", "unknown") or F.goldRate(b.rate)
+	local pace = F.goldRate(b.rate, R)
+	self.pending = b.rate == nil
 	GameTooltip:AddDoubleLine(("%s to %s"):format(ago(b.from), ago(b.to)), ("%s pace: %s"):format(F.window(tl.window), pace), 1, 0.82, 0, 1, 1, 1)
 	if b.ratePartial then
 		GameTooltip:AddLine("Partial: known value only", 1, 0.8, 0.2)
@@ -1393,46 +1531,145 @@ function bucketTip(self)
 	GameTooltip:Show()
 end
 
--- Mini: state and time in the header, net per hour large, total below; the
--- recent pace, price coverage and item rates are on hover.
-local function showMini(R)
-	local b = frame.mini.body
-	if not R then
-		b.value:SetFontObject("GameFontHighlightLarge")
+-- Mini's price warning, nil without price issues: distinct issues, unpriced
+-- among them.
+local function priceWarning(R)
+	local c = R.coverage
+	local n, u = #c.issues, #c.unpriced
+	if n == 0 then
+		return not R.complete and "Incomplete" or nil
+	end
+	return ("%d issue%s"):format(n, n == 1 and "" or "s") .. (u > 0 and (" (%d unpriced)"):format(u) or "")
+end
+
+-- Mini's visible amount of v: one coin, gold to one decimal from 1g, else
+-- silver to one decimal, else whole copper, "<1" for a tiny nonzero estimate.
+-- Texts most precise first, then k/M forms for fitText. A loss is in the loss
+-- color; `signed` adds + to a gain. The hover has the exact amount.
+local function miniAmounts(v, signed)
+	local a = math.abs(v)
+	local sign = (v < 0 and "-") or (signed and v > 0 and "+") or ""
+	local function oneDecimal(x)
+		return (("%.1f"):format(x):gsub("%.0$", ""))
+	end
+	local nums, coin = {}, Money.COPPER_ICON
+	if a >= 9995 then
+		local g = a / 10000
+		nums[1], coin = oneDecimal(g), Money.GOLD_ICON
+		if g >= 1000 then
+			for _, n in ipairs(shortNumbers(g)) do
+				nums[#nums + 1] = n[1]
+			end
+		end
+	elseif a >= 99.5 then
+		nums[1], coin = oneDecimal(a / 100), Money.SILVER_ICON
+	elseif a >= 0.5 then
+		nums[1] = ("%d"):format(Money.Round(a))
+	else
+		nums[1] = a > 0 and "<1" or "0"
+	end
+	local out = {}
+	for i, n in ipairs(nums) do
+		-- Beyond the short forms (">999T") the bound carries the sign.
+		local amount = n:sub(1, 1) == ">" and (v < 0 and "<-" .. n:sub(2) or ">" .. sign .. n:sub(2)) or sign .. n
+		out[i] = (v < 0 and Money.Colorize(amount, "loss") or amount) .. " " .. coin
+	end
+	return out
+end
+
+-- Mini's figures in the body: a Per hour and a Net total column, each a
+-- quiet label over its amount, each amount kept to its own column.
+local MINI_GAP = 8 -- between the columns
+
+-- Mini's display, cached so a resize refits it without a build: nil when
+-- idle, else the rate's and total's texts (most precise first, for fitText)
+-- and the hover rows above its click hint.
+local miniShown
+
+-- Places Mini's figures in the body's current size, fits the cached texts to
+-- them and updates the hover.
+function renderMini()
+	local b, m = frame.mini.body, miniShown
+	local W, H = b:GetWidth(), b:GetHeight()
+	b.rateLabel:SetShown(m ~= nil)
+	b.totalLabel:SetShown(m ~= nil)
+	if not m then
+		b.sub:SetFontObject("GameFontHighlightSmall")
+		at(b.value, b, 0, -1, W)
+		at(b.sub, b, 0, -24, W)
 		b.value:SetText(Money.Colorize("No session", "unknown"))
 		b.sub:SetText("Click play below to start recording")
-		b.tip = { "No session yet", Money.Colorize("Click to expand to Normal", "unknown") }
+		b.tip = { "No session", Money.Colorize("Click play to start", "unknown") }
+		retip(b)
 		return
 	end
-	local rate = F.goldRate(R.netPerHour) .. (R.complete and "" or Money.Colorize("*", "risk"))
-	b.value:SetFontObject("GameFontHighlightLarge")
-	b.value:SetText(rate)
-	if b.value:GetStringWidth() > b.value:GetWidth() then
-		b.value:SetFontObject("GameFontHighlight") -- a smaller font rather than a cut amount
+	-- Labels on one line, amounts on the next, centered in the body's height.
+	local colW = math.floor((W - MINI_GAP) / 2)
+	local x2, y = W - colW, -math.max(0, math.floor((H - 34) / 2))
+	at(b.rateLabel, b, 0, y, colW)
+	at(b.totalLabel, b, x2, y, colW)
+	b.sub:SetFontObject("GameFontHighlightLarge")
+	at(b.value, b, 0, y - 14, colW)
+	at(b.sub, b, x2, y - 14, colW)
+	fitText(b.value, m.rates)
+	fitText(b.sub, m.totals)
+	local tip = {}
+	for i, row in ipairs(m.tip) do
+		tip[i] = row
 	end
-	local total = "Total " .. F.gold(R.net, true)
-	local warming = R.warming and ("  " .. Money.Colorize("warming", "unknown")) or ""
-	local incomplete = R.complete and "" or ("  " .. Money.Colorize("* incomplete", "risk"))
-	fitText(b.sub, { total .. warming .. incomplete, total .. warming, F.gold(R.net, true) .. warming })
-	local recent = recentPace(R)
-	local tip = {
-		"Est. net/h " .. rate .. ", total " .. F.gold(R.net, true),
-		"Last 10m " .. recent,
-		("Pace trend %s: %s"):format(F.window(Panel.Window()), F.trend(R, Panel.Window()).text),
-		F.coverage(R),
-	}
-	local list = Report.Acquired(R)
-	for i = 1, math.min(#list, MINI_TIP_ITEMS) do
-		local e = list[i]
-		tip[#tip + 1] = ("%s: %d (%s/h)"):format(e.name, e.qty, e.perHour and F.rate(e.perHour) or "--")
-	end
-	if #list > MINI_TIP_ITEMS then
-		tip[#tip + 1] = ("+%d more"):format(#list - MINI_TIP_ITEMS)
-	elseif #list == 0 then
-		tip[#tip + 1] = "No items yet"
-	end
-	tip[#tip + 1] = Money.Colorize("Click to expand to Normal", "unknown")
+	tip[#tip + 1] = Money.Colorize("Click to expand", "unknown")
 	b.tip = tip
+	retip(b)
+end
+
+-- Mini: status and time in the header, the session's net per hour and net
+-- total in the body; the hover sums up the run with exact amounts: session
+-- average, net total, last 10 minutes and any price warning. The details are
+-- in Normal and the report.
+local function showMini(R)
+	if not R then
+		miniShown = nil
+		renderMini()
+		return
+	end
+	local mark = R.complete and "" or Money.Colorize("*", "risk")
+	local function texts(v, signed, unavailable)
+		if v == nil then
+			return { unavailable .. mark }
+		end
+		local out = miniAmounts(v, signed)
+		for i, t in ipairs(out) do
+			out[i] = t .. mark
+		end
+		return out
+	end
+	local tip = {
+		{ "Session average", F.goldRate(R.netPerHour, R) .. mark },
+		{ "Net total", F.gold(R.net, true) .. mark },
+		{ "Last 10m", (recentPace(R)) },
+	}
+	local warn = priceWarning(R)
+	if warn then
+		tip[#tip + 1] = { Money.Colorize("Prices", "risk"), Money.Colorize(warn, "risk") }
+	end
+	miniShown = {
+		rates = texts(R.netPerHour, false, F.goldRate(nil, R)),
+		totals = texts(R.net, true, F.gold(nil)),
+		tip = tip,
+	}
+	renderMini()
+end
+
+-- Mini's status icon: the run's state as a shape, and its name on hover.
+local function showStatus(state)
+	local st, k = frame.status, state or "idle"
+	for name, parts in pairs(st.parts) do
+		for _, t in ipairs(parts) do
+			t:SetShown(name == k)
+		end
+	end
+	st.tip = { STATUS_NAME[k] or k }
+	retip(st)
 end
 
 local PRIMARY = {
@@ -1484,16 +1721,21 @@ function Panel.Refresh()
 	local cur = main().Current()
 	local R = cur and main().Build(cur)
 	local state = cur and cur.state
-	frame.state:SetText(R and ("%s  %s"):format(STATE[state] or state, ns.Duration(R.active)) or "Idle")
 	showControls(cur)
 	if Panel.Mode() == "mini" then
+		frame.state:SetText(R and ns.Duration(R.active) or "")
+		showStatus(state)
 		showTrend(frame.mini, R)
+		if Panel.MiniGraphOpen() then
+			showGraph(graphs.mini, R)
+		end
 		showMini(R)
 		return
 	end
+	frame.state:SetText(R and ("%s  %s"):format(STATE[state] or state, ns.Duration(R.active)) or "Idle")
 	showTrend(frame.std, R)
 	if Panel.GraphOpen() then
-		showGraph(R)
+		showGraph(graphs.standard, R)
 	end
 	showRecent(R)
 	showBadge(R)
@@ -1506,15 +1748,8 @@ function Panel.Refresh()
 		return
 	end
 	frame.headLabel:SetText("Est. net/h")
-	frame.headValue:SetText(F.goldRate(R.netPerHour) .. (R.complete and "" or Money.Colorize("*", "risk")))
-	local notes = {}
-	if R.warming then
-		notes[#notes + 1] = Money.Colorize("warming up", "unknown")
-	end
-	if not R.complete then
-		notes[#notes + 1] = Money.Colorize("* incomplete", "risk")
-	end
-	frame.sub:SetText(("Total %s%s"):format(F.gold(R.net, true), #notes > 0 and ("  " .. table.concat(notes, ", ")) or ""))
+	frame.headValue:SetText(F.goldRate(R.netPerHour, R) .. (R.complete and "" or Money.Colorize("*", "risk")))
+	frame.sub:SetText(("Total %s%s"):format(F.gold(R.net, true), R.complete and "" or ("  " .. Money.Colorize("* incomplete", "risk"))))
 	frame.head.tip = {
 		"Estimated net value per active hour and in total this session: cash gained or spent plus items at their best vendor, AH or (for an enchanter) disenchant value, minus items used. An estimate, not completed sales; same figures as the report.",
 		F.coverage(R),
@@ -1568,17 +1803,28 @@ function Panel.CycleWindow()
 	ns.UI.Refresh()
 end
 
--- Opens or closes Normal's graph drawer (a Mini panel stays Mini).
-function Panel.SetGraph(open)
+-- Opens or closes one view's graph: saved key "graph" (Normal) or "miniGraph".
+-- The view, the run and the other view's graph are unchanged.
+local function setGraph(key, open)
 	if not db then
 		return
 	end
 	ns.UI.StopSizing(frame)
-	db.ui.panel.graph = open and true or false
+	db.ui.panel[key] = open and true or false
 	if frame then
 		layout()
 		Panel.Refresh()
 	end
+end
+
+-- Normal's graph drawer (a Mini panel stays Mini).
+function Panel.SetGraph(open)
+	setGraph("graph", open)
+end
+
+-- Mini's compact graph (a Normal panel stays Normal).
+function Panel.SetMiniGraph(open)
+	setGraph("miniGraph", open)
 end
 
 -- Back to the default anchor, shown or hidden; the saved position is cleared.

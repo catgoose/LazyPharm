@@ -36,6 +36,15 @@ local function measure(text, font)
 	return chars * (FONT_W[font] or 7) + icons * 12
 end
 
+-- Text without color codes, as it reads.
+local function plain(text)
+	return (tostring(text or ""):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""))
+end
+-- No rendered "warming" wording anywhere.
+local function noWarming(text)
+	return not plain(text):lower():find("warm", 1, true)
+end
+
 local function widget(name)
 	local w = { _scripts = {}, _shown = false, _name = name, _text = "" }
 	setmetatable(w, {
@@ -53,6 +62,12 @@ local function widget(name)
 	end
 	function w:SetParent(p)
 		self._parent = p
+	end
+	function w:RegisterForClicks(...)
+		self._clicks = { ... }
+	end
+	function w:SetJustifyH(j)
+		self._justify = j
 	end
 	function w:SetPoint(...)
 		self._point = { ... }
@@ -89,6 +104,12 @@ local function widget(name)
 	end
 	function w:IsShown()
 		return self._shown
+	end
+	function w:SetAlpha(a)
+		self._alpha = a
+	end
+	function w:GetAlpha()
+		return rawget(self, "_alpha") or 1
 	end
 	function w:SetText(t)
 		self._text = t
@@ -673,6 +694,94 @@ local function hintText(b)
 	GameTooltip.AddLine = addLine
 	return lines[1]
 end
+-- Mini's body hover as GameTooltip shows it: rows of { left[, right] }.
+local function miniTip()
+	local b = P.mini.body
+	b._scripts.OnEnter(b)
+	local rows = GameTooltip._tipLines
+	b._scripts.OnLeave(b)
+	return rows
+end
+-- Mini's visible amount of v as it reads: one coin, gold from 1g or silver
+-- from 1s to one decimal (a trailing .0 dropped), else whole copper or "<1".
+local function miniAmount(v, signed)
+	local Mo = ns.Money
+	local a = math.abs(v)
+	local sign = v < 0 and "-" or (signed and v > 0 and "+" or "")
+	local n, coin = nil, Mo.COPPER_ICON
+	-- A lower coin whose display would read 100 moves up a coin.
+	if a >= 10000 or ("%.1f"):format(a / 100) == "100.0" then
+		n, coin = ("%.1f"):format(a / 10000), Mo.GOLD_ICON
+	elseif a >= 100 or Mo.Round(a) == 100 then
+		n, coin = ("%.1f"):format(a / 100), Mo.SILVER_ICON
+	else
+		n = a == 0 and "0" or (Mo.Round(a) == 0 and "<1" or tostring(Mo.Round(a)))
+	end
+	return sign .. n:gsub("%.0$", "") .. " " .. coin
+end
+-- Approximate line heights of the fonts Mini's figures use.
+local FONT_H = { GameFontHighlightLarge = 18, GameFontHighlight = 14, GameFontHighlightSmall = 12, GameFontDisableSmall = 12 }
+-- Mini's labels and amounts placed in the body: the two labels whole, every
+-- box inside the body, no two boxes overlapping, as two equal columns with
+-- aligned labels and amounts. Returns ok and the first problem.
+local function miniLayout(b)
+	local fs = { b.rateLabel, b.totalLabel, b.value, b.sub }
+	local box = {}
+	for i, f in ipairs(fs) do
+		local p = f._point
+		-- Fake font strings start hidden; only the labels are ever hidden.
+		if (i <= 2 and not f:IsShown()) or not p or p[2] ~= b or p[1] ~= "TOPLEFT" then
+			return false, "not placed in the body: " .. i
+		end
+		box[i] = { x = p[4], y = -p[5], w = f._w, h = FONT_H[f._font] or 14 }
+		local r = box[i]
+		if r.x < 0 or r.y < 0 or r.x + r.w > b._w or r.y + r.h > b._h then
+			return false, "outside the body: " .. i
+		end
+		if f:IsTruncated() then
+			return false, "truncated: " .. tostring(f:GetText())
+		end
+	end
+	for i = 1, 4 do
+		for j = i + 1, 4 do
+			local p, q = box[i], box[j]
+			if p.x < q.x + q.w and q.x < p.x + p.w and p.y < q.y + q.h and q.y < p.y + p.h then
+				return false, ("overlap %d %d"):format(i, j)
+			end
+		end
+	end
+	if plain(b.rateLabel:GetText()) ~= "Per hour" or plain(b.totalLabel:GetText()) ~= "Net total" then
+		return false, "labels"
+	end
+	local rl, tl, v, t = box[1], box[2], box[3], box[4]
+	local ok = rl.x == 0 and v.x == 0 and tl.x == t.x and tl.x > v.w and t.x + t.w == b._w and rl.w == tl.w and v.w == t.w
+		and rl.y == tl.y and v.y == t.y and v.y > rl.y and b.value._justify == "LEFT" and b.sub._justify == "LEFT"
+		and b.value._font == "GameFontHighlightLarge" and b.sub._font == "GameFontHighlightLarge"
+	return ok, ok or "columns"
+end
+-- A hover's text, color codes removed.
+local function rowsText(rows)
+	local out = {}
+	for i, r in ipairs(rows) do
+		out[i] = plain(table.concat(r, "\t"))
+	end
+	return table.concat(out, "\n")
+end
+-- The state Mini's status icon shows: the one part group shown.
+local function miniStatus()
+	local found
+	for name, parts in pairs(P.status.parts) do
+		local on = true
+		for _, t in ipairs(parts) do
+			on = on and t:IsShown()
+		end
+		if on then
+			check(found == nil, "one status shape at a time")
+			found = name
+		end
+	end
+	return found
+end
 -- Header, left to right: drag region with the state, then -, +, gear and X.
 local function headerChecks(label)
 	local W = P._w
@@ -757,7 +866,70 @@ check(M.Current() == s and s.state == "paused" and #M.History() == 0 and P.start
 check(printed[#printed]:find("^|cff66cc66LazyPharm|r: Paused"), "pause confirmation")
 P.start._scripts.OnClick(P.start)
 check(M.Current() == s and s.state == "recording" and #M.History() == 0 and P.start.tip[1] == "Pause", "panel Resume continues the same run")
-check(P.state:GetText():find("Recording") and P.headValue:GetText():find("warming"), "zero active time shows warming, not a rate")
+check(P.state:GetText():find("Recording") and plain(P.headValue:GetText()) == "..." and noWarming(P.headValue:GetText()) and noWarming(P.sub:GetText()),
+	"zero active time shows pending dots, not a rate or warming text")
+-- No active time yet: the report shows the same pending dots, never warming text.
+do
+	local F, Mo = UI.Format, ns.Money
+	local R0 = M.Build(s)
+	check(R0.active == 0 and R0.netPerHour == nil and R0.state == "recording", "pending: a recording run without active time")
+	local texts = {}
+	for _, sec in ipairs(ns.Report.SECTIONS) do
+		for _, l in ipairs(UI.Sections[sec.key](R0).lines) do
+			for _, c in ipairs(l) do
+				texts[#texts + 1] = tostring(c)
+			end
+		end
+	end
+	UI.OpenReport()
+	for i = 1, 4 do
+		texts[#texts + 1] = LazyPharmFrame.lines[i]:GetText()
+	end
+	local all = table.concat(texts, "\n")
+	check(noWarming(all) and plain(LazyPharmFrame.lines[2]:GetText()):find("   %.%.%.$"), "report: pending net/h dots, no warming wording in any section")
+	local trendRow
+	for _, l in ipairs(UI.Sections.overview(R0).lines) do
+		if l[1] == "Pace trend (5m)" then
+			trendRow = l[2]
+		end
+	end
+	check(trendRow and plain(trendRow) == "...", "report: pending pace trend shows the dots alone")
+	LazyPharmFrame:Hide()
+	slash("")
+	-- Pending formatting by run state: animated while recording, still while
+	-- paused, unavailable for a stopped run or no run.
+	local rec, paused, stopped = { state = "recording" }, { state = "paused" }, { state = "stopped" }
+	local r1, p1 = F.pending(rec), F.pending(paused)
+	tick(1)
+	check(plain(r1) == "..." and plain(F.pending(rec)) == "..." and F.pending(rec) ~= r1, "pending: recording dots advance with the tick")
+	check(F.pending(paused) == p1 and p1 == Mo.Colorize("...", "unknown"), "pending: paused dots are still")
+	check(plain(F.pending(stopped)) == "n/a" and plain(F.pending(nil)) == "n/a" and plain(F.goldRate(nil)) == "n/a" and plain(F.rate(nil)) == "n/a",
+		"pending: a stopped run or none is unavailable, not spinning")
+	check(F.goldRate(0, rec) == Mo.Format(0, { sign = true }) .. "/h" and F.rate(0, nil, rec) == "0", "pending: a measured zero stays zero")
+	-- The pace hover for each trend state, from a given Report.Trend result:
+	-- a few aligned rows, labelled with the selected window.
+	local function trendTip(state, tr, W)
+		local R = { state = state, trends = { [W] = tr } }
+		return F.trend(R, W).tip
+	end
+	local function win(perHour, unpriced)
+		return { perHour = perHour, net = perHour, unpriced = unpriced or {}, complete = not unpriced }
+	end
+	local flat = trendTip("recording", { state = "flat", prev = win(5000), cur = win(5050), delta = 50 }, 600)
+	check(#flat == 3 and flat[1][1] == "Previous 10m" and flat[1][2] == F.goldRate(5000) and flat[2][1] == "Current 10m" and flat[2][2] == F.goldRate(5050)
+		and flat[3][2] == Mo.Colorize(F.goldRate(50), "unknown"), "pace hover: flat keeps its actual figures, quiet change")
+	local part = trendTip("recording", { state = "partial", prev = win(-2000, { 7, 9 }), cur = win(3000, { 9, 11 }), delta = 5000 }, 60)
+	local star = Mo.Colorize("*", "risk")
+	check(#part == 4 and part[1][2] == F.goldRate(-2000) .. star and part[2][2] == F.goldRate(3000) .. star and part[3][1] == "Change"
+		and part[3][2] == Mo.Colorize("Partial", "risk") and part[4][2] == Mo.Colorize("3 unpriced", "risk"), "pace hover: partial, deduplicated unpriced count")
+	for _, st in ipairs({ "recording", "paused" }) do
+		local w = trendTip(st, { state = "warming", need = 120, have = 30 }, 60)
+		check(#w == 2 and w[1][1] == "Pace (1m)" and w[1][2] == F.pending({ state = st }) and w[2] == Mo.Colorize("Needs two 1m windows", "unknown"),
+			"pace hover: " .. st .. " pending, two lines")
+	end
+	local na = trendTip("stopped", { state = "unavailable", reason = "the run was shorter than two windows" }, 300)
+	check(#na == 2 and na[1][1] == "Pace (5m)" and plain(na[1][2]) == "n/a" and plain(na[2]) == "History unavailable", "pace hover: unavailable, brief")
+end
 check(P.items[1]:IsShown() and P.items[1].name:GetText():find("No items yet"), "no items yet")
 
 -- Skinning: cast, loot window from a creature, receipt line.
@@ -886,9 +1058,10 @@ do
 	check(P.items[1].name:IsTruncated() and P.items[1].tip[1] == "Large Brilliant Shard", "a long name is cut in its row, whole on hover")
 	check(P.listLabel:GetText() == "Items", "neutral list label")
 	check(P.sub:GetText():find("^Total "), "estimated total shown under the rate")
-	check(P.recent.label:GetText() == "Last 10m" and P.recent.value:GetText():find("warming", 1, true) and P.recent.value:GetText():find(F.goldRate(R.recent.perHour), 1, true),
-		"recent pace shown, warming up")
-	check(R.recent.span == R.active and R.recent.from == 0, "warming window covers the tracked time so far")
+	check(P.recent.label:GetText() == "Last 10m" and P.recent.value:GetText() == F.goldRate(R.recent.perHour) and R.recent.warming,
+		"partial-span recent pace shown at once, no startup notice")
+	check(R.recent.span == R.active and R.recent.from == 0, "short window covers the tracked time so far")
+	check(noWarming(P.sub:GetText()) and noWarming(table.concat(P.recent.tip, " ")) and noWarming(table.concat(P.head.tip, " ")), "Normal: no warming wording")
 	check(P.recent.tip[2]:find("so far"), "recent hover states the actual span")
 	check(P.badge:IsEnabled() and P.badge.text:GetText():find("Prices OK", 1, true) and P.badge.tip[2]:find("^Unpriced "), "price badge with breakdown")
 	for _, fs in ipairs({ P.state, P.headLabel, P.headValue, P.sub, P.items[1].rate, P.items[1].each, P.items[1].total, P.items[2].name,
@@ -1005,8 +1178,19 @@ do
 		check(not m.name:GetText():find("|T", 1, true) and m._scripts.OnClick == nil and rawget(m, "itemID") == nil, "panel items carry no pin state or click")
 	end
 	Panel.SetMode("mini")
-	local tip = table.concat(P.mini.body.tip, "\n")
-	check(tip:find("Golf: 1 (1/h)", 1, true) and tip:find("+5 more", 1, true) and not tip:find("RaidTargeting", 1, true), "Mini hover lists the top items by value")
+	do
+		local realAcquired, n = ns.Report.Acquired, 0
+		ns.Report.Acquired = function(...)
+			n = n + 1
+			return realAcquired(...)
+		end
+		Panel.Refresh()
+		local rows = miniTip()
+		ns.Report.Acquired = realAcquired
+		local tip = rowsText(rows)
+		check(n == 0 and (#rows == 4 or #rows == 5) and not tip:find("Golf", 1, true) and not tip:find("more", 1, true)
+			and not tip:find("RaidTargeting", 1, true), "Mini hover: no item list, no item ranking work")
+	end
 	Panel.SetMode("standard")
 	M.Build = realBuild
 	P.items[1].tip = nil
@@ -1222,14 +1406,78 @@ do
 	check(P._point[1] == "TOPRIGHT" and P._point[4] == -220, "mode change keeps the anchor")
 	local R = M.Build(s)
 	local b = P.mini.body
-	check(b.value:GetText():find(F.goldRate(R.netPerHour), 1, true) == 1, "Mini net/h is the report's")
-	check(b.sub:GetText():find(F.gold(R.net, true), 1, true), "Mini total is the report's")
-	check(P.state:GetText():find("Recording") and P.state:GetText():find(ns.Duration(R.active), 1, true), "Mini shows state and elapsed time")
-	local tip = table.concat(b.tip, "\n")
-	check(tip:find("Last 10m", 1, true) and tip:find("Coverage", 1, true) and tip:find("/h)", 1, true) and tip:find("Click to expand to Normal", 1, true),
-		"Mini hover: recent pace, coverage, item rates")
+	local rmark = R.complete and "" or "*"
+	check(plain(b.value:GetText()) == miniAmount(R.netPerHour) .. rmark and plain(b.rateLabel:GetText()) == "Per hour", "Mini net/h is the report's, one coin, labelled")
+	check(plain(b.sub:GetText()) == miniAmount(R.net, true) .. rmark and plain(b.totalLabel:GetText()) == "Net total", "Mini net total is the report's, labelled")
+	check(P.state:GetText() == ns.Duration(R.active) and P.status:IsShown() and miniStatus() == "recording" and P.status.tip[1] == "Recording",
+		"Mini shows the status icon and elapsed time, no status word")
+	check(hintText(P.status) == "Recording" and not P.status._scripts.OnClick and P.status._scripts.OnDragStart == P.handle._scripts.OnDragStart
+		and P.status._scripts.OnDragStop == P.handle._scripts.OnDragStop, "status icon: hover names the state, drags the panel, no click action")
+	check(P.status._point[1] == "TOPLEFT" and P.status._point[4] >= 4 and P.status._point[4] + P.status._w <= P.state._point[4]
+		and -P.status._point[5] + P.status._h <= P.handle._h and P.status:GetFrameLevel() > P.handle:GetFrameLevel(), "status icon: in the header, left of the time")
+	-- The recording dot stays solid green across ticks, one build per tick.
+	do
+		local dot, realBuild, n = P.status.parts.recording[1], M.Build, 0
+		M.Build = function(...)
+			n = n + 1
+			return realBuild(...)
+		end
+		local steady = true
+		for _ = 1, 4 do
+			tick(1)
+			steady = steady and dot:IsShown() and dot:GetAlpha() == 1
+		end
+		local rgb = dot._vertex
+		check(steady and n == 4 and rgb[1] < 0.5 and rgb[2] > 0.8 and rgb[3] < 0.5, "status icon: solid green across ticks, one build per tick")
+		Panel.Hide(true)
+		n = 0
+		tick(3)
+		check(n == 0 and dot:GetAlpha() == 1, "status icon: a hidden panel does no work")
+		Panel.Show()
+		M.Build = realBuild
+	end
+	do
+		local rows, R = miniTip(), M.Build(s)
+		local mark = R.complete and "" or "*"
+		local warn = #R.coverage.issues > 0 or not R.complete
+		check(#rows == (warn and 5 or 4) and rows[1][1] == "Session average" and plain(rows[1][2]) == plain(F.goldRate(R.netPerHour, R)) .. mark
+			and rows[2][1] == "Net total" and plain(rows[2][2]) == F.gold(R.net, true) .. mark
+			and rows[3][1] == "Last 10m" and #rows[#rows] == 1 and plain(rows[#rows][1]) == "Click to expand",
+			"Mini hover: session average, net total, last 10m, then the click hint")
+		local tip = rowsText(rows)
+		check(not tip:find("Coverage", 1, true) and not tip:find("trend", 1, true) and not tip:find("more", 1, true)
+			and not tip:find("\n\n", 1, true) and not tip:find("complete", 1, true), "Mini hover: no coverage, trend or item paragraphs")
+		for i = 1, 3 do
+			check(#rows[i] == 2 and not rows[i][2]:find("\n", 1, true), "Mini hover: aligned label and value " .. i)
+		end
+	end
 	for _, fs in ipairs({ P.state, b.value, b.sub }) do
 		check(not fs:IsTruncated(), "Mini text fits: " .. tostring(fs:GetText()))
+	end
+	check(P._w == 232 and b._w == 216 and b._h == 44 and LazyPharmDB.ui.panel.miniLayout == nil and Panel.MiniLayout == nil,
+		"Mini default: side by side in the 216 x 44 body, no layout choice")
+	check(select(2, miniLayout(b)) == true, "Mini: two columns inside the body: " .. tostring(select(2, miniLayout(b))))
+	-- Left click only: a right-click is not registered, so it neither switches
+	-- nor expands; a left click expands and takes the hover with it.
+	do
+		check(#b._clicks == 1 and b._clicks[1] == "LeftButtonUp", "Mini body takes left clicks only")
+		-- With Mini's graph open the figures keep to the same body.
+		local realBuild, n = M.Build, 0
+		M.Build = function(...)
+			n = n + 1
+			return realBuild(...)
+		end
+		Panel.SetMiniGraph(true)
+		n = 0
+		local ok, why = miniLayout(b)
+		check(ok == true and b._h == 44 and b._point[5] - b._h >= P.mini.graph._point[5], "graph open: Mini above the graph: " .. tostring(why))
+		Panel.SetMiniGraph(false)
+		M.Build = realBuild
+		b._scripts.OnEnter(b)
+		b._scripts.OnClick(b, "LeftButton")
+		check(Panel.Mode() == "standard" and not GameTooltip:IsOwned(b), "left click expands and dismisses the body hover")
+		Panel.SetMode("mini")
+		check(Panel.Mode() == "mini" and select(2, miniLayout(b)) == true, "back to Mini: same figures")
 	end
 	-- Hit regions: drag header, buttons and body are separate and inside.
 	check(not P.collapse:IsShown() and P.expand._scripts.OnClick, "Mini has + but no -")
@@ -1240,7 +1488,7 @@ do
 	P.handle._scripts.OnDragStop(P.handle)
 	check(Panel.Mode() == "mini" and LazyPharmDB.ui.panel.point[3] == 70, "dragging Mini moves it without expanding")
 
-	-- Honest values: losses, large amounts, warming, incomplete, idle and stopped.
+	-- Honest values: losses, large amounts, pending, incomplete, idle and stopped.
 	local realBuild, realCurrent = M.Build, M.Current
 	local fake = M.Build(s)
 	M.Build = function()
@@ -1248,30 +1496,177 @@ do
 	end
 	fake.netPerHour, fake.net, fake.complete, fake.warming = -98765432, -123456789, false, true
 	Panel.Refresh()
-	check(b.value:GetText():find("^%-9876") and b.value:GetText():find("*", 1, true) and not b.value:IsTruncated(), "large loss keeps its sign and marker without truncation")
-	check(b.sub:GetText():find("-12345", 1, true) and not b.sub:IsTruncated(), "large negative total fits")
+	-- Hover rows: signed native coin amounts, the incomplete marker and one
+	-- deduplicated price warning.
+	do
+		local cov0, recent0, Money = fake.coverage, fake.recent, ns.Money
+		local function cov(unpriced, stale, issues)
+			return setmetatable({ unpriced = unpriced, stale = stale, gaps = {}, issues = issues, why = {} }, { __index = cov0 })
+		end
+		fake.coverage = cov({ 7 }, { 7, 8 }, { 7, 8 })
+		fake.recent = { span = 600, net = 4200, perHour = 25200, complete = true, unpriced = {}, from = 0 }
+		Panel.Refresh()
+		local rows = miniTip()
+		check(#rows == 5 and plain(rows[1][2]) == plain(F.goldRate(-98765432)) .. "*" and plain(rows[2][2]) == Money.Format(-123456789, { sign = true }) .. "*"
+			and rows[2][2]:find("^%-") and rows[2][2]:find("|T", 1, true), "Mini hover: losses keep their sign, coins and incomplete marker")
+		check(plain(rows[3][2]) == plain(F.goldRate(25200)) and plain(rows[4][1]) == "Prices" and plain(rows[4][2]) == "2 issues (1 unpriced)"
+			and rows[4][2]:find("|cffffcc33", 1, true), "Mini hover: one amber price warning, issues counted once")
+		fake.net, fake.netPerHour, fake.complete = 0, 0, true
+		fake.coverage = cov({}, { 8 }, { 8 })
+		fake.recent = { span = 120, net = 50, perHour = 1500, complete = false, unpriced = { 9 }, from = 0, warming = true }
+		Panel.Refresh()
+		rows = miniTip()
+		check(#rows == 5 and plain(rows[2][2]) == Money.Format(0, { sign = true }) and not plain(rows[1][2]):find("*", 1, true)
+			and plain(rows[3][2]) == plain(F.goldRate(1500)) .. "*" and plain(rows[4][2]) == "1 issue",
+			"Mini hover: zero total, stale price warning, a partial recent window marked on its own")
+		fake.net, fake.netPerHour = 98765, 4321
+		fake.coverage = cov({}, {}, {})
+		fake.recent = { unavailable = "recorded before recent pace tracking" }
+		Panel.Refresh()
+		rows = miniTip()
+		check(#rows == 4 and plain(rows[2][2]) == "+" .. Money.Format(98765) and plain(rows[3][2]) == "n/a", "Mini hover: gain signed, no warning, older run's recent pace n/a")
+		-- An open hover follows new figures without re-entering.
+		b._scripts.OnEnter(b)
+		fake.net = 12345
+		Panel.Refresh()
+		check(GameTooltip:IsOwned(b) and plain(GameTooltip._tipLines[2][2]) == "+" .. Money.Format(12345), "Mini hover: open hover follows the figures")
+		b._scripts.OnLeave(b)
+		fake.coverage, fake.recent = cov0, recent0
+		fake.netPerHour, fake.net, fake.complete = -98765432, -123456789, false
+		Panel.Refresh()
+	end
+	do
+		local G = ns.Money.GOLD_ICON
+		check(plain(b.value:GetText()) == "-9876.5 " .. G .. "*" and b.value:GetText():find("|cffff5544-9876.5|r", 1, true) and not b.value:IsTruncated(),
+			"large loss: one gold decimal, sign, loss color and marker without truncation")
+		check(plain(b.sub:GetText()) == "-12345.7 " .. G .. "*" and not b.sub:IsTruncated(), "large negative total fits its column with its marker")
+	end
+	-- One coin per amount: thresholds, rounding, zero, tiny and signs; the
+	-- hover keeps the exact amounts.
+	do
+		local Mo = ns.Money
+		local G, S, C = Mo.GOLD_ICON, Mo.SILVER_ICON, Mo.COPPER_ICON
+		local cases = {
+			{ 486000, 184000, "48.6 " .. G, "+18.4 " .. G },
+			{ 10000, 10000, "1 " .. G, "+1 " .. G },
+			{ 12345, -12345, "1.2 " .. G, "-1.2 " .. G },
+			{ 9995, 9994, "1 " .. G, "+99.9 " .. S },
+			{ 150, 100, "1.5 " .. S, "+1 " .. S },
+			{ 99.5, 99.4, "1 " .. S, "+99 " .. C },
+			{ -2500, -1, "-25 " .. S, "-1 " .. C },
+			{ 0, 0, "0 " .. C, "0 " .. C },
+			{ 0.3, 0.3, "<1 " .. C, "+<1 " .. C },
+			{ -0.3, -0.3, "-<1 " .. C, "-<1 " .. C },
+		}
+		for _, c in ipairs(cases) do
+			fake.netPerHour, fake.net, fake.complete = c[1], c[2], true
+			Panel.Refresh()
+			local rows = miniTip()
+			local v, t = b.value:GetText(), b.sub:GetText()
+			check(plain(v) == c[3] and plain(t) == c[4] and miniAmount(c[1]) == c[3] and miniAmount(c[2], true) == c[4]
+				and not b.value:IsTruncated() and not b.sub:IsTruncated(), "Mini one-coin amounts: " .. c[1] .. "/h, " .. c[2])
+			check(plain(rows[1][2]) == plain(F.goldRate(c[1])) and plain(rows[2][2]) == F.gold(c[2], true), "Mini hover exact: " .. c[1] .. "/h, " .. c[2])
+			check((c[1] < 0) == (v:find("|cffff5544", 1, true) ~= nil) and (c[2] < 0) == (t:find("|cffff5544", 1, true) ~= nil), "Mini loss color only on losses: " .. c[1] .. ", " .. c[2])
+			local ok, why = miniLayout(b)
+			check(ok == true, "Mini fits: " .. c[1] .. "/h, " .. c[2] .. ": " .. tostring(why))
+		end
+		-- Rounded display differs from the exact hover.
+		fake.netPerHour, fake.net = 486123, 184321
+		Panel.Refresh()
+		local rows = miniTip()
+		check(plain(b.value:GetText()) == "48.6 " .. G and plain(rows[1][2]) == Mo.Format(486123, { sign = true }) .. "/h"
+			and plain(rows[2][2]) == Mo.Format(184321, { sign = true }), "Mini rounds to one coin; the hover is exact")
+		-- Beyond the width: bounded short forms, sign, label and marker kept.
+		fake.netPerHour, fake.net, fake.complete = -1e22, 1e30, false
+		Panel.Refresh()
+		check(plain(b.value:GetText()) == "<-999T " .. G .. "*" and plain(b.sub:GetText()) == ">+999T " .. G .. "*"
+			and not b.value:IsTruncated() and not b.sub:IsTruncated(), "Mini amounts beyond the width: bounded, signed, labelled, marked")
+		local ok, why = miniLayout(b)
+		check(ok == true and plain(b.value:GetText()):find("%*$") and plain(b.sub:GetText()):find("%*$"), "Mini keeps the marker at the bounds: " .. tostring(why))
+		fake.netPerHour, fake.net = 123456789012, -123456789012
+		Panel.Refresh()
+		check(plain(b.value:GetText()) == "12.3M " .. G .. "*" and plain(b.sub:GetText()) == "-12.3M " .. G .. "*" and not b.value:IsTruncated()
+			and not b.sub:IsTruncated(), "Mini shortens large gold to fit its column, sign and marker kept")
+		fake.netPerHour, fake.net, fake.complete = -98765432, -123456789, false
+		Panel.Refresh()
+	end
 	fake.netPerHour, fake.net, fake.complete, fake.warming = 1234, 1234, true, true
 	Panel.Refresh()
-	check(b.sub:GetText():find("warming") and not b.value:GetText():find("*", 1, true), "warming shown, complete estimate unmarked")
+	check(plain(b.value:GetText()) == "12.3 " .. ns.Money.SILVER_ICON and noWarming(b.sub:GetText()) and noWarming(rowsText(miniTip()))
+		and plain(miniTip()[1][2]) == plain(F.goldRate(1234)), "first-minute rate shown at once, no startup notice")
+	-- No active time yet: pending dots in a fixed footprint, advanced by ticks.
 	fake.netPerHour = nil
 	Panel.Refresh()
-	check(b.value:GetText():find("warming") and not b.value:GetText():find("0 ", 1, true), "no fictitious zero rate before time exists")
+	local v1 = b.value:GetText()
+	tick(1)
+	local v2 = b.value:GetText()
+	check(plain(v1) == "..." and plain(v2) == "..." and v1 ~= v2 and measure(v1) == measure(v2) and not plain(v1):find("0", 1, true),
+		"pending dots cycle with the tick at a fixed width, no fictitious zero")
+	check(miniTip()[1][1] == "Session average" and plain(miniTip()[1][2]) == "..." and noWarming(rowsText(miniTip())), "Mini hover: pending rate named, no warming")
+	check(miniLayout(b) == true, "Mini: pending dots in the rate's column")
+	do
+		local realBuild2, n = M.Build, 0
+		M.Build = function(...)
+			n = n + 1
+			return realBuild2(...)
+		end
+		b._scripts.OnEnter(b)
+		local shown = GameTooltip._tipLines[1][2]
+		tick(1)
+		check(GameTooltip:IsOwned(b) and GameTooltip._tipLines[1][2] ~= shown and plain(GameTooltip._tipLines[1][2]) == plain(shown) and n == 1,
+			"an open pending hover follows the tick, no extra builds")
+		M.Build = realBuild2
+	end
+	b._scripts.OnLeave(b)
 	for _, st in ipairs({ "paused", "stopped" }) do
 		M.Current = function()
 			return setmetatable({ state = st }, { __index = s })
 		end
+		fake.state = st
 		Panel.Refresh()
-		check(P.state:GetText():lower():find(st), "Mini shows the " .. st .. " state")
+		local v3 = b.value:GetText()
+		tick(2)
+		Panel.Refresh()
+		check(miniStatus() == st and P.status.tip[1]:lower() == st and P.status.parts.recording[1]:GetAlpha() == 1 and P.state:GetText() == ns.Duration(fake.active),
+			"Mini shows the " .. st .. " status, the recording dot steady")
+		check(b.value:GetText() == v3 and plain(v3) == (st == "paused" and "..." or "n/a"), "Mini " .. st .. ": " .. (st == "paused" and "static dots" or "unavailable, not spinning"))
+		b._scripts.OnEnter(b)
+		local open = GameTooltip._tipLines[1][2]
+		tick(2)
+		check(GameTooltip:IsOwned(b) and GameTooltip._tipLines[1][2] == open and open == v3, "Mini hover " .. st .. ": " .. (st == "paused" and "static dots" or "n/a"))
+		check(miniLayout(b) == true and #b._clicks == 1, "Mini " .. st .. ": figures fit, left click only")
+		b._scripts.OnLeave(b)
 	end
+	fake.state = s.state
 	M.Current = function()
 		return nil
 	end
 	Panel.Refresh()
-	check(P.state:GetText() == "Idle" and b.value:GetText():find("No session") and not b.value:GetText():find("/h", 1, true), "idle Mini invents no earnings")
+	check(P.state:GetText() == "" and miniStatus() == "idle" and P.status.tip[1] == "Idle" and b.value:GetText():find("No session") and not b.value:GetText():find("/h", 1, true),
+		"idle Mini: hollow status icon, invents no earnings")
+	check(rowsText(miniTip()) == "No session\nClick play to start", "idle Mini hover: no session, how to start")
+	check(not b.rateLabel:IsShown() and not b.totalLabel:IsShown() and b.value._w == b._w and b.sub._w == b._w and not b.sub:IsTruncated(),
+		"idle Mini: the hint across the body, no empty labels")
 	M.Build, M.Current = realBuild, realCurrent
 	Panel.Refresh()
+	active0 = s.active -- the ticks above ran the clock; only the view actions below must not
 
-	-- Expanding, by body or button, only changes the view.
+	-- Expanding, by body or button, only changes the view and drops the hover;
+	-- hiding drops it too, but never another owner's tooltip.
+	b._scripts.OnEnter(b)
+	b._scripts.OnClick(b)
+	check(not GameTooltip:IsShown(), "expanding drops the Mini hover")
+	Panel.SetMode("mini")
+	b._scripts.OnEnter(b)
+	Panel.Hide(true)
+	check(not GameTooltip:IsShown(), "hiding the panel drops the Mini hover")
+	Panel.Show()
+	GameTooltip:SetOwner(UIParent)
+	GameTooltip:Show()
+	Panel.SetMode("standard")
+	check(GameTooltip:IsOwned(UIParent), "switching views leaves another owner's tooltip")
+	GameTooltip:Hide()
+	Panel.SetMode("mini")
 	b._scripts.OnClick(b)
 	check(Panel.Mode() == "standard" and P._w == 300 and P.std:IsShown() and not P.mini:IsShown() and P:IsShown(), "clicking the body expands")
 	check(C.standard._locked and not C.mini._locked, "settings selector follows the panel")
@@ -1815,6 +2210,7 @@ end
 
 -- Reload: the recording run pauses at its last saved moment.
 Panel.SetMode("mini")
+LazyPharmDB.ui.panel.miniLayout = "rows" -- an older build's Rows choice
 tick(10)
 fire("PLAYER_LOGOUT")
 local saved = LazyPharmDB
@@ -1830,6 +2226,7 @@ check(#again.events > 0 and again.events[#again.events].state == "paused", "relo
 check(saved == LazyPharmDB, "same saved table")
 P = LazyPharmPanel
 check(Panel.Mode() == "mini" and P._w <= 240 and P.mini:IsShown() and not P.std:IsShown(), "reload restores the Mini view")
+check(LazyPharmDB.ui.panel.miniLayout == nil and select(2, miniLayout(P.mini.body)) == true, "reload: an old Rows save shows the side-by-side figures")
 Panel.SetMode("standard")
 check(P:IsShown() and P._point[1] == "TOPLEFT" and P._point[3] == "BOTTOMLEFT" and P._point[4] == 333 and P._point[5] == 444, "reload restores panel visibility and position")
 check(not LazyPharmFrame:IsShown(), "reload does not open the report")
@@ -2159,7 +2556,7 @@ local function lifecycle(mode)
 	check(M.History()[UI.viewIndex] == viewed, V .. " open history view stays on its run")
 	stillView("Clear")
 	if mode == "mini" then
-		check(P.state:GetText() == "Idle" and b.value:GetText():find("No session") and not b.value:GetText():find("/h", 1, true), "cleared Mini is idle, no invented earnings")
+		check(miniStatus() == "idle" and P.state:GetText() == "" and b.value:GetText():find("No session") and not b.value:GetText():find("/h", 1, true), "cleared Mini is idle, no invented earnings")
 	else
 		check(P.state:GetText() == "Idle" and P.headLabel:GetText() == "No session yet" and P.headValue:GetText() == "", "cleared Normal is idle, no invented earnings")
 	end
@@ -2197,11 +2594,13 @@ local function lifecycle(mode)
 	chatLoot("You receive loot: " .. link(4304) .. ".")
 	tick(30)
 	click(view.stop)
-	check(s4.state == "stopped" and M.Current() == s4 and P.state:GetText():find("Stopped"), V .. " Stop freezes the run")
+	check(s4.state == "stopped" and M.Current() == s4 and (mode == "mini" and miniStatus() == "stopped" or P.state:GetText():find("Stopped")), V .. " Stop freezes the run")
 	stillView("Stop")
 	local R = M.Build(s4)
 	if mode == "mini" then
-		check(b.value:GetText():find(F.goldRate(R.netPerHour), 1, true) == 1 and b.sub:GetText():find(F.gold(R.net, true), 1, true), "stopped Mini keeps the final figures")
+		local rmark = R.complete and "" or "*"
+		check(plain(b.value:GetText()) == miniAmount(R.netPerHour) .. rmark and plain(b.sub:GetText()) == miniAmount(R.net, true) .. rmark,
+			"stopped Mini keeps the final figures")
 	else
 		check(P.headValue:GetText():find(F.goldRate(R.netPerHour), 1, true) == 1 and P.sub:GetText():find(F.gold(R.net, true), 1, true), "stopped Normal keeps the final figures")
 	end
@@ -2222,7 +2621,7 @@ local function lifecycle(mode)
 	P = LazyPharmPanel
 	view = viewOf()
 	check(M.Current() == nil and #M.History() == nhist + 3 and M.History()[1] == s4, V .. " reload after Clear: idle, history kept")
-	check(visibleView() == mode and P.state:GetText() == "Idle", V .. " reload after Clear restores the idle view")
+	check(visibleView() == mode and (mode == "mini" and miniStatus() == "idle" or P.state:GetText() == "Idle"), V .. " reload after Clear restores the idle view")
 	offers("Start", false, false, "reloaded idle offers Start only")
 	-- An uncleared recording run comes back paused.
 	click(view.start)
@@ -2235,6 +2634,7 @@ local function lifecycle(mode)
 	view = viewOf()
 	check(M.Current() and M.Current().state == "paused" and M.Current().startedAt == s5.startedAt and #M.History() == nhist + 3, V .. " reload keeps an uncleared run, paused")
 	offers("Resume", true, true, "reloaded paused offers Resume, Stop and Clear")
+	check(mode ~= "mini" or (miniStatus() == "paused" and P.status.parts.recording[1]:GetAlpha() == 1), "reloaded paused Mini shows pause bars")
 	click(view.start)
 	check(M.Current().state == "recording", V .. " Resume after reload")
 end
@@ -2257,6 +2657,15 @@ do
 	local function click(b)
 		b._scripts.OnClick(b)
 	end
+	-- The pace hover stays a few aligned facts: no totals, equations or prose.
+	local function terse(tip)
+		for _, w in ipairs({ "Not the session", "forecast", "Coverage", "=", "priced.", "average", "rare drop", "Last ", "has " }) do
+			if tip:find(w, 1, true) then
+				return false
+			end
+		end
+		return true
+	end
 	-- Report rows still shown (the fake reload leaves the row pool on the
 	-- first window's content).
 	local function overviewValue(label)
@@ -2277,7 +2686,19 @@ do
 	local panel = LazyPharmDB.ui.panel
 	check(panel.window == 300 and panel.graph == false, "pace: 5m window, graph closed by default")
 	Panel.Refresh()
-	check(P._h == 202 and P.std.window.text:GetText() == "5m" and P.std.trend.text:GetText():find("warming"), "pace: Normal footer shows 5m, warming")
+	check(P._h == 202 and P.std.window.text:GetText() == "5m" and plain(P.std.trend.text:GetText()) == "..." and not P.std.trend.flat:IsShown()
+		and not P.std.trend.arrow:IsShown(), "pace: Normal footer shows 5m, the trend pending")
+	do
+		local tip, l = tipLines(P.std.trend)
+		check(#l == 2 and l[1][1] == "Pace (5m)" and plain(l[1][2]) == "..." and plain(l[2][1]) == "Needs two 5m windows" and not l[2][2]
+			and noWarming(tip) and terse(tip), "pace: pending trend hover: dots and its requirement, two lines")
+		local t1, d1 = P.std.trend.text:GetText(), l[1][2]
+		tick(1)
+		check(P.std.trend.text:GetText() ~= t1 and plain(P.std.trend.text:GetText()) == "...", "pace: pending trend dots follow the tick")
+		check(GameTooltip:IsOwned(P.std.trend) and #GameTooltip._tipLines == 2 and GameTooltip._tipLines[1][2] ~= d1 and plain(GameTooltip._tipLines[1][2]) == "...",
+			"pace: an open pending trend hover follows the tick")
+		P.std.trend._scripts.OnLeave(P.std.trend)
+	end
 	-- Footer: session icons, trend, window and graph buttons in one row inside
 	-- the frame, clear of the corner grip.
 	for _, mode in ipairs({ "mini", "standard" }) do
@@ -2304,6 +2725,16 @@ do
 		lines0 = lines0 + (l:IsShown() and 1 or 0)
 	end
 	check(lines0 == 0 and G.missing:IsShown() and G.missing._w == G.pw, "pace: nothing covered yet, nothing drawn")
+	do
+		local h1 = G.hits[#G.hits]
+		local htip, hl = tipLines(h1)
+		local before = hl[1][2]
+		check(plain(before) == "5m pace: ..." and noWarming(htip), "pace: graph hover before a full window: pending dots")
+		tick(1)
+		check(GameTooltip:IsOwned(h1) and GameTooltip._tipLines[1][2] ~= before and plain(GameTooltip._tipLines[1][2]) == "5m pace: ...",
+			"pace: an open pending graph hover follows the tick")
+		h1._scripts.OnLeave(h1)
+	end
 	check(#G.hits == ns.Report.BUCKETS, "pace: one hover region per bucket")
 	for j, h in ipairs(G.hits) do
 		check(h._point[4] >= 0 and h._point[4] + h._w <= G.pw + 1e-6 and (j == 1 or G.hits[j - 1]._point[4] + G.hits[j - 1]._w <= h._point[4] + 1e-6), "pace: hover regions inside the plot, not overlapping " .. j)
@@ -2318,12 +2749,22 @@ do
 	Panel.Refresh()
 	local t = P.std.trend
 	check(t.arrow:IsShown() and t.arrow._tex == "Interface\\Buttons\\Arrow-Down-Up" and t.text:GetText():find("-60", 1, true), "pace: slower minute: red down arrow with -60g/h")
-	check(not t.flat:IsShown() and tipLines(t):find("Not the session average", 1, true), "pace: hover explains the difference from the session rate")
+	-- The hover: both windows' exact rates and the signed change, three rows.
+	local function paceRows(tone, label)
+		local tr = ns.Report.Trend(M.Build(s), 60)
+		local tip, l = tipLines(t)
+		check(#l == 3 and l[1][1] == "Previous 1m" and l[1][2] == UI.Format.goldRate(tr.prev.perHour) and l[2][1] == "Current 1m"
+			and l[2][2] == UI.Format.goldRate(tr.cur.perHour) and l[3][1] == "Change" and l[3][2] == ns.Money.Colorize(UI.Format.goldRate(tr.delta), tone)
+			and terse(tip), "pace: " .. label .. " hover: previous, current and the change, exact: " .. tip)
+		t._scripts.OnLeave(t)
+		return tr
+	end
+	local down = paceRows("loss", "down")
+	check(not t.flat:IsShown() and down.prev.perHour == 600000 and down.cur.perHour == 0 and down.delta == -600000, "pace: down figures are the windows' own")
 	s:Money(30000, "loot", time())
 	Panel.Refresh()
 	check(t.arrow._tex == "Interface\\Buttons\\Arrow-Up-Up" and t.arrow._vertex[2] > t.arrow._vertex[1] and t.text:GetText():find("+120", 1, true), "pace: faster minute: green up arrow with +120g/h")
-	local tip = tipLines(t)
-	check(tip:find("Previous 1m", 1, true) and tip:find("Last 1m", 1, true) and tip:find("Change:", 1, true), "pace: hover gives both windows and the change")
+	paceRows("gain", "up")
 	-- Line, markers and hover breakdown.
 	local shown, finite = 0, true
 	for _, l in ipairs(rawget(G.plot, "_lines") or {}) do
@@ -2462,6 +2903,15 @@ do
 	s:In(99999, 1, "loot", { at = time() })
 	Panel.Refresh()
 	check(t.text:GetText():find("partial") and not t.arrow:IsShown() and t.flat:IsShown(), "pace: unpriced flow: partial, no arrow")
+	do
+		local tr = ns.Report.Trend(M.Build(s), 60)
+		local tip, l = tipLines(t)
+		local star = ns.Money.Colorize("*", "risk")
+		check(#l == 4 and l[1][1] == "Previous 1m" and l[1][2] == UI.Format.goldRate(tr.prev.perHour) and l[2][1] == "Current 1m"
+			and l[2][2] == UI.Format.goldRate(tr.cur.perHour) .. star and plain(l[3][2]) == "Partial" and plain(l[4][1]) == "Prices"
+			and plain(l[4][2]) == "1 unpriced" and terse(tip), "pace: partial hover: known subtotals, * on the unpriced window, one price row: " .. tip)
+		t._scripts.OnLeave(t)
+	end
 	check(G.shade[#G.shade]:IsShown(), "pace: partial bucket shaded")
 	-- Display actions change nothing.
 	events = #s.events
@@ -2472,9 +2922,69 @@ do
 	Panel.SetMode("mini")
 	check(P._h == 100 and not G:IsShown() and P.mini.window.text:GetText() == "5m", "pace: Mini keeps its size and shares the window")
 	check(P.mini.trend.text:GetText() ~= "" and not P.mini.trend.text:IsTruncated(), "pace: Mini trend fits")
+	do
+		local tip, l = tipLines(P.mini.trend)
+		local want = UI.Format.trend(M.Build(s), 300).tip
+		local same = #l == #want
+		for i, r in ipairs(want) do
+			same = same and (type(r) == "table" and l[i][1] == r[1] and l[i][2] == r[2] or l[i][1] == r)
+		end
+		check(same and #l <= 4 and l[1][1]:find("5m", 1, true) and terse(tip), "pace: Mini's trend hover is the same short form, 5m window: " .. tip)
+		P.mini.trend._scripts.OnLeave(P.mini.trend)
+	end
+	-- Mini's chart button: its own compact graph, below its body, in Mini.
+	check(panel.miniGraph == false and hintText(P.mini.graphButton) == "Show graph", "pace: Mini graph closed by default")
+	check(panel.graph == true, "pace: Normal's graph left open")
 	click(P.mini.graphButton)
-	check(Panel.Mode() == "standard" and panel.graph and P._h == 352 and G:IsShown(), "pace: Mini graph button opens Normal with the graph")
+	local MG = P.mini.graph
+	check(Panel.Mode() == "mini" and visibleView() == "mini" and panel.miniGraph == true and panel.graph == true and P._w == 232 and P._h == 180
+		and MG:IsShown() and MG._parent == P.mini and MG ~= G and not G:IsShown() and hintText(P.mini.graphButton) == "Hide graph",
+		"pace: Mini chart opens Mini's own 80-unit graph, Normal's untouched")
+	check(panel.mini.w == 232 and panel.mini.h == 100 and P._bounds[2] == 180, "pace: Mini's saved body size kept; the graph adds its fixed height")
+	local mb = P.mini.body
+	check(mb._point[5] - mb._h >= MG._point[5] and MG._point[5] == -(100 - 32) and MG._point[5] - MG._h >= -(180 - 32) and MG._point[4] == 8 and MG._w == 216 and MG._h == 76,
+		"pace: Mini graph between the metric body and the control row, Mini's width")
+	check(rawget(MG, "title") == nil and rawget(MG, "yHi") == nil and rawget(MG, "prevLabel") == nil and MG.xLeft:GetText() == "-10m" and MG.xRight:GetText() == "Now"
+		and MG.zero:IsShown(), "pace: Mini graph: time endpoints and the zero line only")
+	check(#MG.hits == ns.Report.BUCKETS and MG.ph >= 50 and MG.pw == 216, "pace: Mini graph keeps one hover region per bucket")
+	for j, h in ipairs(MG.hits) do
+		check(h._point[4] >= 0 and h._point[4] + h._w <= MG.pw + 1e-6 and h._w >= 16 and h._h == MG.ph and h.chart == MG,
+			"pace: Mini hover regions inside its plot, owned by it " .. j)
+	end
+	for _, c in ipairs({ P.mini.start, P.mini.trend, P.mini.window, P.mini.graphButton }) do
+		check(c._point[5] == 8 and c._point[5] + c._h <= 180 + MG._point[5] - MG._h, "pace: Mini controls below its graph")
+	end
+	-- The same timeline as Normal's graph: endpoints and hovers.
+	do
+		local R2 = M.Build(s)
+		local tl2 = ns.Report.Timeline(R2, 300)
+		local mtl = MG.shows.tl
+		check(mtl.to == tl2.to and mtl.points[#mtl.points].rate == tl2.points[#tl2.points].rate and #mtl.points == #tl2.points,
+			"pace: Mini graph shows the same timeline as the report")
+		local mtip, mlines = tipLines(MG.hits[#MG.hits])
+		local lastB = MG.shows.tl.buckets[#MG.shows.tl.buckets]
+		check(mlines[1][2] == "5m pace: " .. F.goldRate(lastB.rate, MG.shows.R) and noWarming(mtip), "pace: Mini graph hover gives the bucket's exact rate")
+		MG.hits[#MG.hits]._scripts.OnEnter(MG.hits[#MG.hits])
+		Panel.SetMode("standard")
+		check(not GameTooltip:IsShown() and panel.miniGraph == true and panel.graph and P._h == 352 and G:IsShown() and not MG:IsShown(),
+			"pace: switching views closes Mini's graph hover; Normal keeps its own graph")
+		Panel.SetMode("mini")
+		check(P._h == 180 and MG:IsShown(), "pace: Mini graph state remembered")
+		MG.hits[1]._scripts.OnEnter(MG.hits[1])
+		Panel.Hide(true)
+		check(not GameTooltip:IsShown(), "pace: hiding the panel closes a graph hover")
+		slash("")
+	end
 	check(#s.events == events and s.active == active and M.Current() == s, "pace: display actions record nothing")
+	P.mini.body._scripts.OnClick(P.mini.body)
+	check(Panel.Mode() == "standard" and panel.graph and P._h == 352, "pace: Mini body still expands to Normal")
+	Panel.SetMode("mini")
+	P.expand._scripts.OnClick(P.expand)
+	check(Panel.Mode() == "standard", "pace: + still expands to Normal")
+	click(P.std.graphButton)
+	check(not panel.graph and panel.miniGraph and P._h == 202 and not G:IsShown() and not MG:IsShown(), "pace: Normal's chart closes only Normal's graph")
+	click(P.std.graphButton)
+	check(panel.graph and panel.miniGraph and P._h == 352 and G:IsShown(), "pace: and reopens it")
 	-- Report overview follows the selected window, live and for history.
 	UI.Show()
 	LazyPharmDB.ui.section = "overview"
@@ -2496,9 +3006,14 @@ do
 	fire("ADDON_LOADED", "LazyPharm")
 	fire("PLAYER_LOGIN")
 	P = LazyPharmPanel
-	check(LazyPharmDB.ui.panel.window == 300 and LazyPharmDB.ui.panel.graph == true, "pace: window and drawer kept across reload")
+	check(LazyPharmDB.ui.panel.window == 300 and LazyPharmDB.ui.panel.graph == true and LazyPharmDB.ui.panel.miniGraph == true, "pace: window and both graphs kept across reload")
 	Panel.SetGraph(false)
 	check(P._h == 202, "pace: closed drawer restores Normal")
+	Panel.SetMode("mini")
+	check(P._h == 180 and P.mini.graph:IsShown(), "pace: Mini graph reopened after reload")
+	click(P.mini.graphButton)
+	check(Panel.Mode() == "mini" and P._h == 100 and LazyPharmDB.ui.panel.miniGraph == false and LazyPharmDB.ui.panel.mini.h == 100, "pace: closing Mini's graph returns to its saved body")
+	Panel.SetMode("standard")
 	ladder("pace: ")
 end
 
@@ -2676,13 +3191,62 @@ do
 	check(P._w == 232 and P._h == 100, "resize: Mini at its own default")
 	drag(P, 320, 140)
 	local body = P.mini.body
-	check(panel.mini.w == 320 and panel.mini.h == 140 and panel.standard.w == 300 and body._w == 304 and body._h == 140 - 56 and body.value._w == 304,
+	check(panel.mini.w == 320 and panel.mini.h == 140 and panel.standard.w == 300 and body._w == 304 and body._h == 140 - 56,
 		"resize: Mini saved alone; its body takes the room")
+	if M.Current() then
+		local ok, why = miniLayout(body)
+		check(ok == true and body.value._w == 148, "resize: Mini refits the resized body: " .. tostring(why))
+	else
+		check(plain(body.value:GetText()) == "No session" and body.value._w == 304 and not body.sub:IsTruncated(), "resize: idle Mini hint takes the resized body")
+	end
 	check(P.mini.graphButton._point[4] + P.mini.graphButton._w <= 320 - g._w - 3 and P.mini.trend.text._w >= 140, "resize: Mini controls follow the width")
+	-- A paused run gets no live tick: each drag step refits the shown figures
+	-- from the cache without a build.
+	do
+		local cur = M.Current()
+		if cur.state == "recording" then
+			M.Pause()
+		end
+		Panel.Refresh()
+		local b1, rate = builds, body.value:GetText()
+		down(g)
+		P:SetSize(232, 100)
+		local ok1, why1 = miniLayout(body)
+		local narrow = body.value._w
+		P:SetSize(400, 160)
+		local ok2, why2 = miniLayout(body)
+		check(ok1 == true and ok2 == true and body.value._w > narrow and body._w == 384 and builds == b1 and P.mini:IsShown(),
+			"resize: paused Mini refits each drag step, no build: " .. tostring(why1) .. " " .. tostring(why2))
+		up(g)
+		check(builds == b1 + 1 and M.Current().state == "paused" and panel.mini.w == 400, "resize: the drag end refreshes once per drag")
+		check(body.value:GetText() == rate, "resize: the paused figures are unchanged")
+		M.Resume()
+		drag(P, 320, 140)
+		events, active = #s.events, s.active -- the deliberate pause and resume above
+	end
 	Panel.SetMode("standard")
 	check(P._w == 300 and P._h == 202, "resize: Normal keeps its own size")
 	Panel.SetMode("mini")
 	check(P._w == 320 and P._h == 140, "resize: Mini restored")
+	-- Mini's graph adds a fixed 80 below the saved body; the drag height goes to the body.
+	Panel.SetMiniGraph(true)
+	local MG = P.mini.graph
+	check(P._w == 320 and P._h == 220 and MG:IsShown() and MG._w == 304 and MG._h == 76 and P._bounds[2] == 180 and body._h == 140 - 56,
+		"resize: Mini graph below the resized body, at Mini's width")
+	drag(P, 360, 300)
+	check(panel.mini.w == 360 and panel.mini.h == 220 and MG._h == 76 and MG._w == 344 and body._h == 220 - 56 and MG._point[5] == -(220 - 32),
+		"resize: Mini graph keeps its height; the body takes the drag")
+	check(P.mini.graphButton._point[4] + P.mini.graphButton._w <= 360 - g._w - 3 and body._point[5] - body._h >= MG._point[5], "resize: Mini controls and body clear of its graph")
+	UIParent:SetSize(1920, 250)
+	P._scripts.OnEvent(P)
+	check(P._h == 250 and MG._h == 76 and panel.mini.h == 220 and body._h == 170 - 56, "resize: a short screen fits Mini's body, not its graph, without saving")
+	UIParent:SetSize(1920, 1080)
+	P._scripts.OnEvent(P)
+	up(g, "RightButton")
+	check(P._w == 232 and P._h == 180 and panel.mini.w == 232 and panel.mini.h == 100 and MG:IsShown() and Panel.MiniGraphOpen(), "resize: reset Mini keeps its graph open")
+	drag(P, 320, 220)
+	Panel.SetMiniGraph(false)
+	check(P._w == 320 and P._h == 140 and panel.mini.h == 140 and not MG:IsShown() and Panel.Mode() == "mini", "resize: closing Mini's graph returns to the saved body")
 	-- A view switch, hide or settings ends a drag and saves it to the view being left.
 	down(g)
 	P:SetSize(330, 150)
@@ -2767,7 +3331,9 @@ do
 		check(P.graph:IsShown() and P.graph._h == 146 and P.more.text:GetText() == "51-89 of 200", "list: graph open keeps the position")
 		Panel.SetGraph(false)
 		Panel.SetMode("mini")
-		check(P.mini.body.tip[5]:find("Many 1:", 1, true) and P.mini.body.tip[8] == "+197 more", "list: Mini hover keeps its top three")
+		local mrows = miniTip()
+		check((#mrows == 4 or #mrows == 5) and not rowsText(mrows):find("Many", 1, true) and not rowsText(mrows):find("more", 1, true),
+			"list: Mini hover stays small with 200 items")
 		Panel.SetMode("standard")
 		check(P.more.text:GetText() == "51-89 of 200", "list: Mini and back keeps the position")
 		-- Largest and smallest sizes.
@@ -2819,7 +3385,7 @@ do
 			entry(3, "Partial", 8, 4500, 5, 8), -- 3 priced at 15s
 			entry(4, "Tiny", 4, 1.2, 0, 4), -- 0.3c each
 			entry(5, "None", 2, nil, 2, 2),
-			entry(6, "Zero", 1, 0, 0, nil), -- warming: no rate yet
+			entry(6, "Zero", 1, 0, 0, nil), -- pending: no rate yet
 			entry(7, "Coins", 1, 123456, 0, 1234567), -- 12g 34s 56c
 			entry(8, "Partial Coins", 4, 3 * 123456, 1, 0.01),
 			entry(9, "Hoard", 1, 1.234567891e19, 0, 5e15), -- past every short form
@@ -2882,8 +3448,8 @@ do
 		local m5, e5, t5 = row(5)
 		check(e5 == Mo.Colorize("?", "unknown") and t5 == e5 and table.concat(m5.tip, "\n"):find("Total: unpriced, not counted as zero", 1, true), "values: unpriced")
 		local m6, e6, t6, r6 = row(6)
-		check(e6 == Mo.Format(0) and t6 == Mo.Format(0) and r6:find("warming", 1, true) and m6.tip[2]:find("warming up", 1, true),
-			"values: known zero; rate warming, value shown")
+		check(e6 == Mo.Format(0) and t6 == Mo.Format(0) and plain(r6) == "..." and plain(m6.tip[2]) == "Acquired 1 (.../h)"
+			and m6.tip[3] == "Items/h needs recorded active time" and noWarming(table.concat(m6.tip, " ")), "values: known zero; rate pending, value shown")
 		local m7, e7, t7, r7 = row(7)
 		check(e7 == "12.3" .. Mo.GOLD_ICON and t7 == Mo.Format(123500) and r7 == "1.2M/h" and table.concat(m7.tip, "\n"):find(Mo.Format(123456), 1, true),
 			"values: compact amounts keep the coin detail that fits, exact on hover")
@@ -2991,6 +3557,60 @@ do
 	check(LazyPharmFrame._w == 760 and LazyPharmFrame._h == 560 and LazyPharmDB.ui.size.w == 760, "resize: report reset to default")
 	Panel.SetMode("standard")
 	slash("")
+end
+
+-- An open report item hover follows its row: pending dots until the rate is
+-- ready, still while paused, then the number, frozen again by a pause.
+do
+	if M.Current() then
+		M.Stop()
+		M.Clear()
+	end
+	M.Start()
+	local cur = M.Current()
+	cur:In(4304, 1, "loot", { at = clock })
+	UI.filter = nil
+	LazyPharmDB.ui.section = "items"
+	UI.OpenReport()
+	local row
+	for _, f in ipairs(frames) do
+		local d = rawget(f, "data")
+		if f._shown and d and d.row and d.row.itemID == 4304 then
+			row = f
+		end
+	end
+	local function rateLine()
+		for _, l in ipairs(GameTooltip._tipLines or {}) do
+			if l[1]:find("Gained/h", 1, true) then
+				return l[1]
+			end
+		end
+	end
+	check(row ~= nil, "report hover: item row shown")
+	row._scripts.OnEnter(row)
+	local d1 = rateLine()
+	check(plain(d1) == "Gained/h ..., used/h ..., net/h ..." and noWarming(d1), "report hover: pending dots before active time")
+	M.Pause()
+	UI.Refresh()
+	local paused = rateLine()
+	tick(2)
+	UI.Refresh()
+	check(GameTooltip:IsOwned(row) and rateLine() == paused and plain(paused) == "Gained/h ..., used/h ..., net/h ...", "report hover: paused pending dots stand still")
+	M.Resume()
+	tick(1)
+	UI.Refresh()
+	local ready = rateLine()
+	check(GameTooltip:IsOwned(row) and ready and ready:find("^Gained/h %d") and not plain(ready):find("...", 1, true),
+		"report hover: an open hover shows the rate once ready: " .. tostring(ready))
+	M.Pause()
+	UI.Refresh()
+	local frozen = rateLine()
+	tick(3)
+	UI.Refresh()
+	check(rateLine() == frozen and frozen == ready, "report hover: the rate freezes while paused")
+	row._scripts.OnLeave(row)
+	LazyPharmFrame:Hide()
+	M.Stop()
 end
 
 -- A newer saved schema disables recording without touching data.

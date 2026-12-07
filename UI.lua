@@ -15,6 +15,7 @@ local ROW_HEIGHT = 16
 local MAX_ROWS = 400
 local rows = {}
 local dirty = true
+local shownR -- the report shown, for its row hovers
 
 -- Window geometry in the frame's own units, so it holds at any UI scale. The
 -- default size is also the smallest; a dragged size is saved in ui.size.
@@ -45,9 +46,25 @@ local function signed(n)
 	return tostring(n)
 end
 
-local function rate(x, signedRate)
+-- A rate or comparison that needs more recorded time: three dots, lit one
+-- more at each tick while recording (the unlit ones keep the width), all lit
+-- and still while paused. A stopped run never gets that time: "n/a".
+local pendingPhase, phaseAt = 0, -math.huge
+local function pending(R)
+	local state = R and R.state
+	if state == "recording" then
+		local n = pendingPhase % 3 + 1
+		return Money.Colorize(("."):rep(n), "unknown") .. (n < 3 and Money.Colorize(("."):rep(3 - n), "faint") or "")
+	elseif state == "paused" then
+		return Money.Colorize("...", "unknown")
+	end
+	return Money.Colorize("n/a", "unknown")
+end
+
+-- A nil rate has no active time yet: pending for R's run, "n/a" without one.
+local function rate(x, signedRate, R)
 	if x == nil then
-		return Money.Colorize("warming", "unknown")
+		return pending(R)
 	end
 	local v = math.floor(x * 10 + (x >= 0 and 0.5 or -0.5)) / 10
 	local s = (v == math.floor(v)) and ("%d"):format(v) or ("%.1f"):format(v)
@@ -64,9 +81,9 @@ local function gold(v, signedValue)
 	return Money.Format(v, { sign = signedValue })
 end
 
-local function goldRate(v)
+local function goldRate(v, R)
 	if v == nil then
-		return Money.Colorize("warming", "unknown")
+		return pending(R)
 	end
 	return Money.Format(v, { sign = true }) .. "/h"
 end
@@ -113,7 +130,7 @@ local function metricLines(R)
 		gold(w.inTotal, true),
 		gold(-w.outTotal, true),
 		gold(w.change, true),
-		goldRate(R.walletPerHour),
+		goldRate(R.walletPerHour, R),
 	}
 	for _, row in ipairs(R.rows) do
 		lines[#lines + 1] = {
@@ -121,7 +138,7 @@ local function metricLines(R)
 			signed(row.inQty),
 			row.outQty > 0 and ("-" .. row.outQty) or "0",
 			signed(row.net),
-			rate(row.netPerHour, true),
+			rate(row.netPerHour, true, R),
 			itemID = row.itemID,
 			row = row,
 		}
@@ -181,7 +198,7 @@ local function recentText(R)
 	if c.unavailable then
 		return Money.Colorize("unavailable: " .. c.unavailable, "unknown")
 	end
-	return goldRate(c.perHour) .. ("  (%s over %s%s)"):format(gold(c.net, true), ns.Duration(c.span), c.warming and ", warming up" or "")
+	return goldRate(c.perHour, R) .. ("  (%s over %s)"):format(gold(c.net, true), ns.Duration(c.span))
 		.. (c.complete and "" or Money.Colorize("  incomplete", "risk"))
 end
 
@@ -204,28 +221,30 @@ end
 
 local TREND_TONE = { up = "gain", down = "loss" }
 
--- { state, short (narrow label), text (one line), tip (hover lines) }
+-- { state, short (narrow label), text (one line), tip (hover rows: each a
+-- { label, value } pair or a muted note) }
 local function trendText(R, W)
 	local tr = Report.Trend(R, W)
 	local L = windowLabel(W)
 	local out = { state = tr.state }
-	local tip = {
-		("Pace trend, %s windows"):format(L),
-		("Change in estimated net value per hour: the last %s of active recording time against the %s before it, with the same cash and item values as the session rate. Paused time is excluded."):format(L, L),
-	}
 	if tr.state == "unavailable" then
 		out.short = Money.Colorize("n/a", "unknown")
 		out.text = Money.Colorize("unavailable: " .. tr.reason, "unknown")
-		tip[#tip + 1] = "Unavailable: " .. tr.reason .. "."
+		out.tip = { { ("Pace (%s)"):format(L), out.short }, Money.Colorize("History unavailable", "unknown") }
 	elseif tr.state == "warming" then
-		out.short = Money.Colorize("warming", "unknown")
-		out.text = Money.Colorize(("warming up: %s of %s covered"):format(ns.Duration(tr.have), ns.Duration(tr.need)), "unknown")
-		tip[#tip + 1] = ("Warming up: needs %s of covered recording (two %s windows), has %s."):format(ns.Duration(tr.need), L, ns.Duration(tr.have))
+		out.short = pending(R)
+		out.text = out.short
+		out.pending = true
+		out.tip = { { ("Pace (%s)"):format(L), out.short }, Money.Colorize(("Needs two %s windows"):format(L), "unknown") }
 	else
 		local cmp = ("previous %s %s, last %s %s"):format(L, goldRate(tr.prev.perHour), L, goldRate(tr.cur.perHour))
-		tip[#tip + 1] = ("Previous %s: %s = %s"):format(L, gold(tr.prev.net, true), goldRate(tr.prev.perHour))
-		tip[#tip + 1] = ("Last %s: %s = %s"):format(L, gold(tr.cur.net, true), goldRate(tr.cur.perHour))
-		tip[#tip + 1] = "Change: " .. goldRate(tr.delta)
+		local function windowRate(w)
+			return goldRate(w.perHour) .. (w.complete and "" or Money.Colorize("*", "risk"))
+		end
+		local tip = {
+			{ "Previous " .. L, windowRate(tr.prev) },
+			{ "Current " .. L, windowRate(tr.cur) },
+		}
 		if tr.state == "partial" then
 			local ids = {}
 			for _, w in ipairs({ tr.prev, tr.cur }) do
@@ -236,21 +255,22 @@ local function trendText(R, W)
 			local n = #ns.SortedKeys(ids)
 			out.short = Money.Colorize("partial", "risk")
 			out.text = Money.Colorize("partial", "risk") .. "  (" .. cmp .. ")"
-			tip[#tip + 1] = Money.Colorize(("%d item(s) unpriced in these windows: no direction shown."):format(n), "risk")
+			tip[3] = { "Change", Money.Colorize("Partial", "risk") }
+			if n > 0 then
+				tip[4] = { Money.Colorize("Prices", "risk"), Money.Colorize(n .. " unpriced", "risk") }
+			end
 		elseif tr.state == "flat" then
 			out.short = Money.Colorize("flat", "unknown")
 			out.text = "flat  (" .. cmp .. ")"
-			tip[#tip + 1] = "Flat: the change is under 1 silver/h."
+			tip[3] = { "Change", Money.Colorize(goldRate(tr.delta), "unknown") }
 		else
 			local tone = TREND_TONE[tr.state]
 			out.short = Money.Colorize(compactRate(tr.delta), tone)
 			out.text = Money.Colorize((tr.state == "up" and "up " or "down ") .. goldRate(tr.delta), tone) .. "  (" .. cmp .. ")"
-			tip[#tip + 1] = "All flows in both windows are priced."
+			tip[3] = { "Change", Money.Colorize(goldRate(tr.delta), tone) }
 		end
+		out.tip = tip
 	end
-	tip[#tip + 1] = ("Not the session average (%s). It describes observed recent value flow, not a forecast; one rare drop can swing a short window."):format(goldRate(R.netPerHour))
-	tip[#tip + 1] = coverageText(R)
-	out.tip = tip
 	return out
 end
 
@@ -262,8 +282,8 @@ function sections.overview(R)
 	kv(lines, "Session", s:Label())
 	kv(lines, "Character", s.character or "?")
 	kv(lines, "Started", date and date("%Y-%m-%d %H:%M", s.startedAt) or tostring(s.startedAt))
-	kv(lines, "Active time", ns.Duration(R.active) .. (R.warming and " (rates warming up)" or ""))
-	kv(lines, "Estimated net value", gold(R.net, true) .. "  " .. goldRate(R.netPerHour) .. (R.complete and "" or Money.Colorize("  incomplete", "risk")))
+	kv(lines, "Active time", ns.Duration(R.active))
+	kv(lines, "Estimated net value", gold(R.net, true) .. "  " .. goldRate(R.netPerHour, R) .. (R.complete and "" or Money.Colorize("  incomplete", "risk")))
 	kv(lines, "Last 10 minutes", recentText(R))
 	local W = trendWindow()
 	kv(lines, ("Pace trend (%s)"):format(windowLabel(W)), trendText(R, W).text)
@@ -278,7 +298,7 @@ function sections.overview(R)
 	for _, g in ipairs(R.groups) do
 		if g.source ~= "loot" and g.source ~= "unknown" then
 			local top = g.rows[1]
-			kv(lines, g.label, ("%d unit(s) of %d item(s)%s"):format(g.total, #g.rows, top and (", e.g. " .. itemText(top.row) .. " " .. rate(top.perHour) .. "/h") or ""))
+			kv(lines, g.label, ("%d unit(s) of %d item(s)%s"):format(g.total, #g.rows, top and (", e.g. " .. itemText(top.row) .. " " .. rate(top.perHour, nil, R) .. "/h") or ""))
 		end
 	end
 	span(lines, coverageText(R))
@@ -348,8 +368,8 @@ function sections.items(R)
 				signed(row.inQty),
 				row.outQty > 0 and ("-" .. row.outQty) or "0",
 				signed(row.net),
-				rate(row.gainedPerHour),
-				row.stackSize and rate(row.stacksPerHour) or Money.Colorize("unknown", "unknown"),
+				rate(row.gainedPerHour, nil, R),
+				row.stackSize and rate(row.stacksPerHour, nil, R) or Money.Colorize("unknown", "unknown"),
 				row.basis or "?",
 				row.ahUnit and gold(row.ahUnit) or Money.Colorize(row.ahReason or "?", "unknown"),
 				row.vendorUnit and gold(row.vendorUnit) or "?",
@@ -363,8 +383,8 @@ function sections.items(R)
 		end
 	end
 	span(lines, "Each pickup is valued at its best vendor, AH or (if the character knew Disenchant) disenchant return when picked up. Hover for sources and uses.")
-	span(lines, ("Selected-route components: vendor %s (%s), AH %s (%s), DE %s. Actual vendor cash received: %s."):format(gold(R.vendorPart, true), goldRate(R.vendorPerHour),
-		gold(R.ahPart, true), goldRate(R.ahPerHour), gold(R.dePart, true), gold(R.wallet.inBy["vendor-sale"] or 0)))
+	span(lines, ("Selected-route components: vendor %s (%s), AH %s (%s), DE %s. Actual vendor cash received: %s."):format(gold(R.vendorPart, true), goldRate(R.vendorPerHour, R),
+		gold(R.ahPart, true), goldRate(R.ahPerHour, R), gold(R.dePart, true), gold(R.wallet.inBy["vendor-sale"] or 0)))
 	return { columns = ITEM_COLS, lines = lines }
 end
 
@@ -383,7 +403,7 @@ function sections.materials(R)
 			lines[#lines + 1] = {
 				itemText(row),
 				tostring(e.qty),
-				rate(e.perHour),
+				rate(e.perHour, nil, R),
 				tostring(row.outQty),
 				signed(row.net),
 				row.sourceValue and row.sourceValue[g.source] and gold(row.sourceValue[g.source]) or Money.Colorize(row.valueReason or "unpriced", "unknown"),
@@ -437,7 +457,7 @@ function sections.consumables(R)
 			signed(row.inQty),
 			c.used > 0 and ("-" .. c.used) or "0",
 			tostring(row.current),
-			rate(c.usePerHour),
+			rate(c.usePerHour, nil, R),
 			c.spent and gold(c.spent) or (c.used > 0 and Money.Colorize(row.valueReason or "unpriced", "unknown") or "-"),
 			itemID = row.itemID,
 			row = row,
@@ -490,7 +510,7 @@ function sections.gold(R)
 		kv(lines, "AH paid, not matched to a delivery", ("%d (%s)"):format(R.ah.pendingBuys, gold(R.ah.pendingCash)))
 	end
 	kv(lines, "Estimated inventory change", gold(R.inventory, true))
-	kv(lines, "Estimated net value", gold(R.net, true) .. "  " .. goldRate(R.netPerHour))
+	kv(lines, "Estimated net value", gold(R.net, true) .. "  " .. goldRate(R.netPerHour, R))
 	span(lines, "Expenses are part of the wallet change once; the breakdown is not subtracted again. Item values are estimates, not sales.")
 	span(lines, "A purchase swaps cash for an item valued at its best return, so buying alone barely moves the estimate; using, selling or listing the item settles it once.")
 	return { columns = KV, lines = lines }
@@ -503,7 +523,7 @@ function sections.scenarios(R)
 	local lines = {}
 	lines[#lines + 1] = { header = true, "Result", "", "Sell as found", "DE eligible gear", "Difference" }
 	lines[#lines + 1] = { "Net total", "", gold(sc.intact, true), Valuation.ProceedsText(sc.deMin, sc.deMax), Valuation.ProceedsText(sc.diffMin, sc.diffMax) }
-	lines[#lines + 1] = { "Net per hour", "", goldRate(sc.intactPerHour), sc.deMinPerHour and (Valuation.ProceedsText(sc.deMinPerHour, sc.deMaxPerHour) .. "/h") or "warming", "" }
+	lines[#lines + 1] = { "Net per hour", "", goldRate(sc.intactPerHour, R), sc.deMinPerHour and (Valuation.ProceedsText(sc.deMinPerHour, sc.deMaxPerHour) .. "/h") or pending(R), "" }
 	if sc.deExp then
 		lines[#lines + 1] = { "DE expected value", "", "", gold(sc.deExp, true), "reference odds" }
 	end
@@ -537,7 +557,7 @@ function sections.deaths(R)
 	kv(lines, "Deaths", ("%d (PvP %d, NPC %d, unknown cause %d)"):format(d.count, d.pvp, d.npc, d.unknown))
 	kv(lines, "Dead / ghost time", ns.Duration(R.dead) .. (R.deadShare and ("  (%.0f%% of active time)"):format(R.deadShare * 100) or ""))
 	kv(lines, "Alive time", ns.Duration(R.alive))
-	kv(lines, "Net per hour (all active time)", goldRate(R.netPerHour))
+	kv(lines, "Net per hour (all active time)", goldRate(R.netPerHour, R))
 	kv(lines, "Net per alive hour (excludes death time)", R.netPerAliveHour and goldRate(R.netPerAliveHour) or "n/a")
 	span(lines, "The primary rate includes deaths and corpse runs. Alive time still includes travel and waiting.")
 	for _, e in ipairs(d.log) do
@@ -644,7 +664,7 @@ local function tooltip(owner, row)
 		GameTooltip:AddLine(("On the AH: %d listed (still owned), %d sold"):format(row.listed, row.ahSold), 0.8, 0.8, 0.8)
 	end
 	GameTooltip:AddLine(("Opening %d, current %d%s"):format(row.opening, row.current, row.paused ~= 0 and (", changed while paused " .. signed(row.paused)) or ""), 0.8, 0.8, 0.8)
-	GameTooltip:AddLine(("Gained/h %s, used/h %s, net/h %s"):format(rate(row.gainedPerHour), rate(row.usedPerHour), rate(row.netPerHour, true)), 0.8, 0.8, 0.8)
+	GameTooltip:AddLine(("Gained/h %s, used/h %s, net/h %s"):format(rate(row.gainedPerHour, nil, shownR), rate(row.usedPerHour, nil, shownR), rate(row.netPerHour, true, shownR)), 0.8, 0.8, 0.8)
 	if row.ahUnit then
 		GameTooltip:AddLine(("AH %s each, %s total (%s, %s)%s"):format(gold(row.ahUnit), gold(row.ahTotal), row.ahProvider or "?", ns.Prices.AgeText(row.ahAgeDays),
 			row.ahPartial and "; some units had no quote" or ""), 0.8, 0.8, 0.8)
@@ -819,6 +839,12 @@ local function paint(model, key)
 		rows[i].data = nil
 	end
 	frame.content:SetHeight(math.max(1, n * ROW_HEIGHT))
+	-- An open row hover follows the repainted row (a pending rate becoming ready).
+	for i = 1, n do
+		if GameTooltip and GameTooltip:IsOwned(rows[i]) then
+			rows[i]:GetScript("OnEnter")(rows[i])
+		end
+	end
 end
 
 ------------------------------------------------------------------------------
@@ -1167,6 +1193,14 @@ function UI.Init(database)
 	ns.On("changed", function()
 		dirty = true
 	end)
+	-- Pending dots advance with the one-second tick, before the views refresh;
+	-- at most one step per tick time, however many tick handlers fire.
+	ns.On("tick", function()
+		local now = GetTime()
+		if now - phaseAt >= 0.5 then
+			pendingPhase, phaseAt = pendingPhase + 1, now
+		end
+	end)
 	ns.On("tick", function()
 		if frame:IsShown() then
 			local s = selected()
@@ -1259,7 +1293,7 @@ local function headerLines(s, R)
 		return
 	end
 	frame.lines[1]:SetText(("%s  %s  %s"):format(STATE_TEXT[s.state] or s.state, s:Label(), ns.Duration(R.active)))
-	frame.lines[2]:SetText(("Estimated net value %s   %s%s"):format(gold(R.net, true), goldRate(R.netPerHour), R.complete and "" or Money.Colorize("  (incomplete)", "risk")))
+	frame.lines[2]:SetText(("Estimated net value %s   %s%s"):format(gold(R.net, true), goldRate(R.netPerHour, R), R.complete and "" or Money.Colorize("  (incomplete)", "risk")))
 	frame.lines[3]:SetText(("Wallet (actual) %s · inventory (est.) %s · deaths %d, dead %s"):format(gold(R.wallet.change, true), gold(R.inventory, true), R.deaths.count, ns.Duration(R.dead)))
 	frame.lines[4]:SetText(where ~= "" and where or coverageText(R))
 end
@@ -1298,6 +1332,7 @@ function UI.Refresh()
 	if R then
 		R.frozen = s.state == "stopped"
 	end
+	shownR = R
 	headerLines(s, R)
 	if not R then
 		paint({ columns = KV, lines = {} }, "none")
@@ -1316,6 +1351,7 @@ UI.Format = {
 	gold = gold,
 	goldRate = goldRate,
 	rate = rate,
+	pending = pending,
 	coverage = coverageText,
 	compactRate = compactRate,
 	trend = trendText,

@@ -73,23 +73,32 @@ forgotten.
 
 With the graph open, dragging the height changes Normal's top items list; the
 graph keeps its height below the list. Closing or reopening the graph keeps the
-same list. Right-click resets Normal and the graph's height.
+same list. Right-click resets Normal and the graph's height. Mini's graph is a
+fixed 80 units below Mini's own size: dragging changes Mini's body, closing the
+graph returns Mini to that size, and right-click resets Mini without closing it.
 
 ## Session panel
 
 Mini and Normal are the same small window, which you can drag by its header. It
 remembers where you put it, whether it was open, its view, the pace trend
-window and whether the graph is open.
+window and whether each view's graph is open.
 
-- **Mini**, for watching while you farm: the state and active time in the
-  header, the estimated net per hour in large type and the session **Total**
-  below it. Losses keep their minus sign, a `*` marks an incomplete estimate and
-  **warming** shows until there is enough time for a rate. Hover for the last
-  10 minutes' pace, the pace trend, price coverage and your top items with
-  their quantities and units per hour. The session icons run the session without expanding (see
-  below); hover one for its name and what it does. Click the figures, or
-  **+**, to expand to Normal. Drag Mini by its header; dragging never expands
-  it.
+- **Mini**, for watching while you farm: a status icon and the active time in
+  the header, then two labelled figures: **Per hour**, the estimated net per
+  hour (the session average), and the session's estimated **Net total**, side
+  by side with each label above its amount. Each amount shows one coin: gold to one decimal from 1 gold (`48.6g`), else silver, else
+  copper (`<1c` for a tiny estimate); an amount too wide for its column
+  is shortened (`12.3M`) rather than cut. The status icon is a steady green dot
+  while recording, amber pause bars when paused, a grey square
+  when stopped and a hollow grey circle when idle; hover it for the state's
+  name. Losses keep their minus sign and show in red, a `*` marks an incomplete
+  estimate and a small `...` shows until there is any active time for a rate.
+  Hover the figures for a short summary: session average, net total and the last
+  10 minutes, plus a **Prices** warning when items are unpriced or priced from
+  stale or missing quotes. Items and price details are in Normal and the report.
+  The session icons run the session without expanding (see below); hover one for
+  its name and what it does. Click the figures, or **+**, to expand to Normal.
+  Drag Mini by its header; dragging never expands it.
 - **Normal**, described below, with the item list and the same session icons,
   a little larger. **-**
   returns to Mini and **+** opens the report of the current run.
@@ -103,8 +112,8 @@ Normal shows:
 - **Last 10m**: the estimated net per hour over the last 10 minutes of active
   recording time, using the same cash and item values as the session rate,
   counted when they happened. Paused time does not count; deaths, travel and
-  idle time do. Until 10 minutes have been recorded it shows **warming** and
-  divides by the time recorded so far (hover for the exact span). A `*` marks
+  idle time do. Until 10 minutes have been recorded it divides by the time
+  recorded so far (hover for the exact span). A `*` marks
   an unpriced flow inside the window. It freezes while paused and at Stop.
   Sessions recorded before this version show `n/a`;
 - **Prices**: a small indicator after the **Items** title, `Prices OK` (or
@@ -177,17 +186,19 @@ button and a graph button.
   the signed amount, or a grey dash with **flat** when the change is under
   1 silver/h. Improving from -30g/h to -10g/h points up. It is a change in
   copper per hour, never a percentage. The label is rounded (whole gold from
-  1g/h, whole silver below); hover for the exact previous and last windows, their
-  nets and rates, the change and price coverage. It needs two full windows
-  (2, 10 or 20 recorded minutes) and shows **warming** until then; **partial**,
-  with no direction, when either window holds an unpriced flow. Windows with no
-  loot at all count as zero. It is not the session average (**Est. net/h**)
+  1g/h, whole silver below); hover for the exact previous and current rates
+  and the change. It needs two full windows (2, 10 or 20 recorded minutes)
+  and shows `...` until then; **partial**, with no direction, when either
+  window holds an unpriced flow (the hover marks that window with `*` and
+  counts the unpriced items). Windows with no loot at all count as zero. It is not the session average (**Est. net/h**)
   and not a forecast: one rare drop can swing a short window.
 - **Window button** (`1m`, `5m` or `10m`, 5m by default): click to cycle
   1m -> 5m -> 10m. Mini, Normal, the graph and the report's Overview all use
   it. Changing it only changes the view; nothing is recorded or repriced.
-- **Graph button** (three bars): on Normal it opens or closes a drawer below the
-  panel; on Mini it expands to Normal with the drawer open. The drawer shows a
+- **Graph button** (three bars): opens or closes the shown view's own graph,
+  remembered separately for Mini and Normal; it never changes the view. On
+  Mini it is a compact graph below the figures with only the time span, **Now**
+  and the zero line; hover it for the figures. On Normal the drawer shows a
   line of the rolling net per hour of the selected window over the last 2W
   (left edge, midpoint and **Now** labelled), with a zero line and a blue line
   for the previous window's rate. Its last point is the trend's current
@@ -212,8 +223,13 @@ captured at pickup, actual cash, transfers and AH escrow excluded, and a sold
 or disenchanted item leaving at its pickup value as the cash or materials
 arrive. LazyPharm keeps timed cash for the last 30 minutes of recording. Runs
 recorded by an earlier version only kept 10 minutes of it, so their longer
-windows warm up again; a stopped run without enough timed detail, or shorter
-than two windows, shows **n/a**.
+windows need that time again; a stopped run without enough timed detail, or
+shorter than two windows, shows **n/a**.
+
+A figure that needs more recorded time shows `...`, the dots filling one by one
+each second while recording and standing still while paused. A stopped run
+that never got that time shows **n/a**. Missing prices are never shown this
+way: they stay **Unpriced**, `?` or **Partial**.
 
 Completed sessions are kept per character until you delete them. **Sessions**
 in the report (or `/lph history`) lists every session, newest first, with
