@@ -208,15 +208,23 @@ button and a graph button.
   is shaded yellow) where the window holds an unpriced flow, and grey where
   there is not yet a full window of recording behind it. Green and red marks
   show where gains and losses (cash spent, items used, sold or disenchanted)
-  entered the window. Hover any part of the graph for its time range and the
-  window's rate at its end, then one row per change: `+` or `-`, the item's
-  icon, name and quantity (or **Cash**), a short cue such as `Loot`, `Used`,
-  `Sold` or `Repair`, and its captured value. **Value in / out** is what
+  entered the window. Hover any part of Normal's graph for its time range and
+  the window's rate at its end, then one row per change: `+` or `-`, the
+  item's icon, name and quantity (or **Cash**), a short cue such as `Loot`,
+  `Used`, `Sold` or `Repair`, and its captured value. **Value in / out** is what
   entered the window there; **Aged out** is earlier value leaving it, with an
   arrow for which way that moves the rate, not a new gain or loss.
   **Unpriced** marks a value that is not known, and **Partial** a rate that
   counts known value only. A hover shows the eight largest changes and counts
-  the rest; all of them count in the line.
+  the rest; all of them count in the line. Mini's hover is shorter: the
+  window and point (such as `10m at -2m 00s`) with its rate, then one row per
+  item and direction that moved during that whole window, its icon, name and
+  signed quantity (`+3`, `-1`), and on the right the total value captured for
+  those units (`+2g 40s`, `-35s`). A `*` after the total means some of the
+  units have no captured value: the total counts the priced ones only. `?`
+  means none of them has one. Cash counts in the rate but has no row, and
+  value that aged out is not listed; **No item flow** means no item moved in
+  that window.
 
 The trend and graph use the same accounting as everything else: values
 captured at pickup, actual cash, transfers and AH escrow excluded, and a sold

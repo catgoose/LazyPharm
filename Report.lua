@@ -812,6 +812,70 @@ function Report.Window(R, a, b, openEnd)
 	return { net = net, unpriced = unpriced, complete = #unpriced == 0 }
 end
 
+-- Item units that moved in the rolling window [T-W, T] (Report.Window's
+-- inclusive bounds), from the timed flows only: one group per item and
+-- direction, gains and removals kept apart, cash excluded. groups[k] = { id,
+-- q (signed units), v (signed sum of the captured values known, nil when none
+-- is), known and unknown (units with and without a captured value), mag
+-- (summed |captured value| of its valued flows) }, largest captured value
+-- first, then quantity, name and ID. nil when the run has no timed flows.
+-- Memoized on R.
+function Report.ItemFlow(R, W, T)
+	if not R.flows then
+		return nil
+	end
+	R.itemFlows = R.itemFlows or {}
+	local key = W .. ":" .. T
+	if R.itemFlows[key] then
+		return R.itemFlows[key]
+	end
+	local groups, byKey = {}, {}
+	for _, f in ipairs(R.flows) do
+		if f.t > T then
+			break
+		end
+		if f.t >= T - W and not f.cash and f.q and f.q ~= 0 then
+			local k = f.id .. (f.q > 0 and "+" or "-")
+			local e = byKey[k]
+			if not e then
+				e = { id = f.id, q = 0, mag = 0, known = 0, unknown = 0 }
+				byKey[k] = e
+				groups[#groups + 1] = e
+			end
+			e.q = e.q + f.q
+			if f.v then
+				e.v = (e.v or 0) + f.v
+				e.known = e.known + math.abs(f.q)
+				e.mag = e.mag + math.abs(f.v)
+			else
+				e.unknown = e.unknown + math.abs(f.q)
+			end
+		end
+	end
+	local function name(id)
+		local row = R.byID and R.byID[id]
+		return row and row.name or ""
+	end
+	table.sort(groups, function(a, b)
+		if a.mag ~= b.mag then
+			return a.mag > b.mag
+		end
+		if math.abs(a.q) ~= math.abs(b.q) then
+			return math.abs(a.q) > math.abs(b.q)
+		end
+		if a.id ~= b.id then
+			local na, nb = name(a.id), name(b.id)
+			if na ~= nb then
+				return na < nb
+			end
+			return a.id < b.id
+		end
+		return a.q > b.q
+	end)
+	R.itemFlows[key] = groups
+	return groups
+end
+
 -- Pace trend window lengths (seconds) and the change below which it is flat.
 Report.TREND_WINDOWS = { 60, 300, 600 }
 Report.TREND_FLAT = 100 -- copper per hour: 1 silver/h

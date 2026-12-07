@@ -95,7 +95,7 @@ end
 local function tipText(tip)
 	local out = {}
 	for i, l in ipairs(tip) do
-		out[i] = type(l) == "table" and (l[1] .. "\t" .. l[2]) or l
+		out[i] = type(l) ~= "table" and l or l[2] and (l[1] .. "\t" .. l[2]) or l[1]
 	end
 	return table.concat(out, "\n")
 end
@@ -1256,13 +1256,14 @@ end
 -- An open graph: rolling net per hour of the selected window over twice that
 -- span (see Report.Timeline). Partial and uncovered stretches are left
 -- undrawn and shaded rather than bridged. Each graph keeps the report and
--- timeline it shows, for redraws and its own hovers.
+-- timeline it shows, for redraws and its own hovers. An open hover follows
+-- the tick: a pending rate's dots, and on Mini any change to its window.
 local function showGraph(g, R)
 	g.shows.R, g.shows.tl = R, R and Report.Timeline(R, Panel.Window())
 	drawGraph(g)
 	for _, h in ipairs(g.hits) do
-		if h.pending and ownsTip(h) then
-			bucketTip(h) -- a pending rate's dots follow the tick
+		if (h.pending or not g.full) and ownsTip(h) then
+			bucketTip(h)
 		end
 	end
 end
@@ -1405,6 +1406,16 @@ local function texture(path, size)
 	return ("|T%s:%d:%d:0:0|t"):format(tostring(path), size, size)
 end
 
+-- An item's report name, shortened past TIP_NAME characters.
+local function tipName(R, id)
+	local row = R.byID[id]
+	local name = row and row.name or ("item:" .. tostring(id))
+	if #name > TIP_NAME then
+		name = name:sub(1, TIP_NAME - 3):gsub("[\192-\255][\128-\191]*$", "") .. "..."
+	end
+	return name
+end
+
 -- A muted arrow for value aging out: up when the rate rises, down when it falls.
 local function agedMark(up)
 	return ("|T%s:12:12:0:0:16:16:0:16:0:16:%s|t"):format(up and ARROW.up or ARROW.down, up and "110:170:110" or "190:120:110")
@@ -1422,12 +1433,7 @@ local function flowRow(R, e, aged)
 			cue = cue .. " (reclassified)"
 		end
 	else
-		local row = R.byID[e.id]
-		name = row and row.name or ("item:" .. tostring(e.id))
-		if #name > TIP_NAME then
-			name = name:sub(1, TIP_NAME - 3):gsub("[\192-\255][\128-\191]*$", "") .. "..."
-		end
-		name = ("%s x%d"):format(name, math.abs(e.q))
+		name = ("%s x%d"):format(tipName(R, e.id), math.abs(e.q))
 		ic = icon(e.id) or QUESTION
 		local k = e.src or e.why
 		cue = k and (ITEM_CUE[k] or k) or "?"
@@ -1487,14 +1493,79 @@ local function pickFlows(b)
 	return kept(b.entered), kept(b.aged), math.max(0, #all - TIP_ROWS)
 end
 
+-- A Mini graph row's captured total: signed coins, an amber * when some units
+-- have no captured value (the known subtotal only), ? when none has.
+local function groupValue(e)
+	if not e.v then
+		return Money.Colorize("?", "unknown")
+	end
+	local r = Money.Round(e.v)
+	local text = Money.Colorize(Money.Format(e.v, { sign = true }), r > 0 and "gain" or r < 0 and "loss" or "neutral")
+	return e.unknown > 0 and text .. Money.Colorize("*", "risk") or text
+end
+
+-- Mini's hover of one graph bucket: the rolling rate at its end, then the item
+-- units that moved in that rolling window, signed, with their captured total.
+-- An open hover is redrawn only when its text changed.
+local function miniBucketTip(self, tl, R, b)
+	local W = tl.window
+	local d = tl.to - b.to
+	local when = d < 0.5 and "now" or ("at -" .. ns.Duration(d))
+	local lines = { { ("%s %s"):format(F.window(W), when), F.goldRate(b.rate, R), "head" } }
+	self.pending = b.rate == nil
+	if b.ratePartial then
+		lines[#lines + 1] = { "Partial: known value only", nil, "warn" }
+	end
+	local groups = Report.ItemFlow(R, W, b.to) or {}
+	for i = 1, math.min(TIP_ROWS, #groups) do
+		local e = groups[i]
+		lines[#lines + 1] = {
+			texture(icon(e.id) or QUESTION, 14) .. " " .. tipName(R, e.id) .. " "
+				.. Money.Colorize(("%+d"):format(e.q), e.q > 0 and "gain" or "loss"),
+			groupValue(e),
+		}
+	end
+	if #groups == 0 then
+		lines[#lines + 1] = { "No item flow", nil, "note" }
+	elseif #groups > TIP_ROWS then
+		lines[#lines + 1] = { ("%d more"):format(#groups - TIP_ROWS), nil, "note" }
+	end
+	local text = tipText(lines)
+	if ownsTip(self) and self.tipShown == text then
+		return
+	end
+	GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+	for _, l in ipairs(lines) do
+		if l[3] == "head" then
+			GameTooltip:AddDoubleLine(l[1], l[2], 1, 0.82, 0, 1, 1, 1)
+		elseif l[3] == "warn" then
+			GameTooltip:AddLine(l[1], 1, 0.8, 0.2)
+		elseif l[3] == "note" then
+			GameTooltip:AddLine(l[1], 0.6, 0.6, 0.6)
+		else
+			GameTooltip:AddDoubleLine(l[1], l[2], 1, 1, 1, 1, 1, 1)
+		end
+	end
+	GameTooltip:Show()
+	self.tipShown = text
+end
+
 -- Hover of one graph bucket: its time range and the rolling rate at its end,
 -- then the value that entered the window and the value that aged out of it.
+-- Mini shows its shorter item hover instead.
 function bucketTip(self)
 	local tl, R = self.chart.shows.tl, self.chart.shows.R
 	local b = tl and not tl.unavailable and tl.buckets[self.bucket]
 	self.pending = false
-	if not (GameTooltip and b) then
+	if not b then
+		dropTip(self) -- an open hover whose report or bucket is gone
 		return
+	end
+	if not GameTooltip then
+		return
+	end
+	if not self.chart.full then
+		return miniBucketTip(self, tl, R, b)
 	end
 	local function ago(t)
 		local d = tl.to - t

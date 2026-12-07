@@ -2010,6 +2010,112 @@ test("rolling graph: hover rates at each bucket's displayed end", function()
 	check(tl.buckets[12].ratePartial and not tl.buckets[11].ratePartial, "hover rate partial only when its own window holds the unpriced flow")
 end)
 
+test("rolling graph: item flow of the window ending at a hovered point", function()
+	local q = { [LEATHER] = 1000, [ORE] = 1000, [GEM] = 52632 }
+	local s = fresh({}, 0, 0)
+	s:In(GEM, 1, "loot", { at = 99, val = pickup(q, GEM) }) -- just before [100, 160]
+	s:In(LEATHER, 2, "skinning", { at = 100, val = pickup(q, LEATHER) }) -- lower bound
+	s:In(LEATHER, 1, "loot", { at = 110, val = pickup(q, LEATHER) }) -- same item, another source
+	s:Money(700, "loot", 120) -- cash: no item row
+	s:In(77060, 2, "loot", { at = 130 }) -- no item data: unpriced
+	s:Out(LEATHER, 1, "consumed", { at = 150 }) -- removal kept apart from the gains
+	s:In(ORE, 1, "loot", { at = 160, val = pickup(q, ORE) }) -- upper bound
+	s:In(GEM, 1, "loot", { at = 161, val = pickup(q, GEM) }) -- after the hovered point
+	s:Fold(300)
+	local R = Report.Build(s, env(q, nil, { now = 300 }))
+	local tl = Report.Timeline(R, 60)
+	local function shape()
+		local out = { #R.flows, R.net, R.recent.net }
+		for _, b in ipairs(tl.buckets) do
+			out[#out + 1] = ("%s/%s/%d/%d"):format(tostring(b.rate), tostring(b.ratePartial), #b.entered, #b.aged)
+		end
+		for _, p in ipairs(tl.points) do
+			out[#out + 1] = tostring(p.rate) .. tostring(p.partial)
+		end
+		return table.concat(out, ",")
+	end
+	local before, events = shape(), #s.events
+	local g = Report.ItemFlow(R, 60, 160)
+	local by = {}
+	for _, e in ipairs(g) do
+		by[e.id .. (e.q > 0 and "+" or "-")] = e
+	end
+	check(#g == 4 and by[LEATHER .. "+"].q == 3 and by[LEATHER .. "-"].q == -1 and by[ORE .. "+"].q == 1 and by[77060 .. "+"].q == 2,
+		"gains and removals per item, sources collapsed, both bounds inside")
+	check(not by[GEM .. "+"], "just before the window and after the point excluded")
+	check(g[1] == by[LEATHER .. "+"] and g[1].mag == 3 * 950 and g[4] == by[77060 .. "+"] and g[4].mag == 0,
+		"largest captured value first; an unpriced group keeps its units, last")
+	check(Report.ItemFlow(R, 60, 160) == g, "memoized per window and point")
+	local now = Report.ItemFlow(R, 60, 161)
+	by = {}
+	for _, e in ipairs(now) do
+		by[e.id .. (e.q > 0 and "+" or "-")] = e
+	end
+	check(#now == 5 and by[GEM .. "+"].q == 1 and by[LEATHER .. "+"].q == 1, "one second on: the lower-bound pickup ages out, never a negative row")
+	eq(#Report.ItemFlow(R, 60, 300), 0, "an item-quiet window: no rows")
+	eq(#Report.ItemFlow(R, 60, 40), 0, "before any flow: nothing claimed")
+	check(shape() == before and #s.events == events, "reading changes no fact, rate or bucket")
+	-- Zero-quantity corrections and cash are not item flow.
+	local syn = { flows = { { t = 5, id = ORE, q = 0, v = 0 }, { t = 5, cash = true, v = 100 }, { t = 6, id = ORE, q = 4 } }, byID = {} }
+	local sg = Report.ItemFlow(syn, 60, 10)
+	check(#sg == 1 and sg[1].q == 4 and sg[1].mag == 0, "zero quantities and cash excluded")
+	-- A run without timed facts has no item flow.
+	local old = ns.Copy(s)
+	old.recent, old.state = nil, "stopped"
+	check(Report.ItemFlow(Report.Build(Session.Load(old), env(q, nil, { now = 300 })), 60, 300) == nil, "no flow from aggregate totals")
+end)
+
+test("rolling graph: captured item values per group, with coverage", function()
+	local s = fresh({}, 0, 0)
+	s:In(LEATHER, 2, "skinning", { at = 100, val = pickup({ [LEATHER] = 1000 }, LEATHER) }) -- 2 x 950
+	s:In(LEATHER, 1, "loot", { at = 110, val = pickup({ [LEATHER] = 3000 }, LEATHER) }) -- 2850, its own price
+	s:In(77060, 2, "loot", { at = 120 }) -- never priced
+	s:Out(LEATHER, 2, "consumed", { at = 150 }) -- the oldest copies leave at their captured value
+	s:Fold(300)
+	local later = { [LEATHER] = 90000, [77060] = 50000 }
+	local R = Report.Build(s, env(later, nil, { now = 300 }))
+	local before, events = #R.flows, #s.events
+	local g = Report.ItemFlow(R, 60, 160)
+	local by = {}
+	for _, e in ipairs(g) do
+		by[e.id .. (e.q > 0 and "+" or "-")] = e
+	end
+	local gain, loss, none = by[LEATHER .. "+"], by[LEATHER .. "-"], by[77060 .. "+"]
+	check(gain.q == 3 and gain.v == 2 * 950 + 2850 and gain.known == 3 and gain.unknown == 0,
+		"several pickup prices and sources: each copy's captured value summed, not a quote times quantity")
+	check(loss.q == -2 and loss.v == -2 * 950 and loss.known == 2 and loss.unknown == 0, "the removal: its own signed captured sum")
+	check(none.q == 2 and none.v == nil and none.known == 0 and none.unknown == 2, "never priced: units, no value")
+	check(gain.mag == 2 * 950 + 2850 and g[1] == gain and g[#g] == none, "ranking by captured value kept; unpriced units last")
+	check(Report.ItemFlow(R, 60, 160) == g and #R.flows == before and #s.events == events, "memoized; reading changes no fact")
+	local R2 = Report.Build(s, env({ [LEATHER] = 1, [77060] = 1 }, nil, { now = 300 }))
+	local g2 = Report.ItemFlow(R2, 60, 160)
+	check(g2[1].v == gain.v and g2[#g2].v == nil, "a later quote never reprices captured facts")
+	-- Known zero, fractional estimates and all-unknown removals, synthetic.
+	local syn = {
+		flows = {
+			{ t = 1, id = ORE, q = 2, v = 0 },
+			{ t = 2, id = GEM, q = 1, v = 10.4 },
+			{ t = 3, id = GEM, q = 2, v = 20.3 },
+			{ t = 4, id = GEM, q = -1, v = -0.4 },
+			{ t = 5, id = CLOTH, q = -3 },
+			{ t = 6, id = CLOTH, q = -1, v = -50 },
+			{ t = 6, id = CLOTH, q = 2 },
+			{ t = 11, id = GEM, q = 9, v = 900 }, -- after the point
+		},
+		byID = {},
+	}
+	by = {}
+	for _, e in ipairs(Report.ItemFlow(syn, 10, 10)) do
+		by[e.id .. (e.q > 0 and "+" or "-")] = e
+	end
+	check(by[ORE .. "+"].v == 0 and by[ORE .. "+"].known == 2 and by[ORE .. "+"].unknown == 0, "a known zero is a value, not unknown")
+	near(by[GEM .. "+"].v, 30.7, "fractional estimates kept unrounded")
+	check(by[GEM .. "+"].q == 3 and by[GEM .. "-"].v == -0.4 and by[GEM .. "-"].known == 1, "opposite directions apart")
+	check(by[CLOTH .. "-"].q == -4 and by[CLOTH .. "-"].v == -50 and by[CLOTH .. "-"].known == 1 and by[CLOTH .. "-"].unknown == 3,
+		"partly priced removal: known subtotal only, missing units counted")
+	check(by[CLOTH .. "+"].v == nil and by[CLOTH .. "+"].unknown == 2, "all-unknown gain: no value")
+end)
+
 test("rolling graph: warm-up suffix, partial gaps, zero and one-sided flows", function()
 	local s = fresh({}, 0, 0)
 	s:Fold(90)

@@ -2963,7 +2963,174 @@ do
 			"pace: Mini graph shows the same timeline as the report")
 		local mtip, mlines = tipLines(MG.hits[#MG.hits])
 		local lastB = MG.shows.tl.buckets[#MG.shows.tl.buckets]
-		check(mlines[1][2] == "5m pace: " .. F.goldRate(lastB.rate, MG.shows.R) and noWarming(mtip), "pace: Mini graph hover gives the bucket's exact rate")
+		check(mlines[1][1] == "5m now" and mlines[1][2] == F.goldRate(lastB.rate, MG.shows.R) and noWarming(mtip), "pace: Mini graph hover gives the endpoint's exact rate")
+		-- Mini's hover: the hovered point's window, then signed item units and
+		-- their captured total.
+		do
+			local R3 = M.Build(s)
+			local tl3 = ns.Report.Timeline(R3, 300)
+			local T, W = tl3.to, 300
+			for _, b in ipairs(tl3.buckets) do
+				b.ratePartial = nil -- the unpriced pickup above; set below where tested
+			end
+			local realBuild, builds = M.Build, 0
+			M.Build = function()
+				builds = builds + 1
+				return R3
+			end
+			R3.byID[4304], R3.byID[3385], R3.byID[2589], R3.byID[5000] = { name = "Thick Leather" }, { name = "Mana Potion" }, { name = "Linen Cloth" }, { name = "Trash" }
+			R3.byID[888888] = { name = "An Extraordinarily Long Item Name of the Ages" }
+			local function set(flows)
+				R3.flows, R3.itemFlows = flows, nil
+				Panel.Refresh()
+			end
+			local hit = MG.hits[#MG.hits]
+			local function row(lines, text)
+				for _, l in ipairs(lines) do
+					if l[2] and l[1]:find(text, 1, true) then
+						return l
+					end
+				end
+			end
+			local plus = function(n)
+				return Money.Colorize("+" .. n, "gain")
+			end
+			local minus = function(n)
+				return Money.Colorize("-" .. n, "loss")
+			end
+			local coins = function(v)
+				local r = Money.Round(v)
+				return Money.Colorize(Money.Format(v, { sign = true }), r > 0 and "gain" or r < 0 and "loss" or "neutral")
+			end
+			local star, unknown = Money.Colorize("*", "risk"), Money.Colorize("?", "unknown")
+			set({
+				{ t = T - W - 10, id = 4304, q = 50, v = 10 ^ 9, src = "loot" }, -- aged out: no row
+				{ t = T - W, id = 4304, q = 2, v = 1900, src = "skinning" }, -- lower bound
+				{ t = T - 250, id = 4304, q = 1, v = 950, src = "loot" }, -- before the bucket, in W
+				{ t = T - 200, id = 2589, q = 20, v = 20000, src = "ah-purchase" },
+				{ t = T - 200, cash = true, v = -20000, why = "ah-purchase" },
+				{ t = T - 100, id = 4304, q = -1, v = -950, why = "consumed" },
+				{ t = T - 50, id = 3385, q = -1, v = -300, why = "consumed" },
+				{ t = T - 40, id = 5000, q = -4, v = -600.4, why = "vendor-sale" }, -- an estimate, rounded on display
+				{ t = T - 40, cash = true, v = 600, why = "vendor-sale" },
+				{ t = T - 30, id = 777777, q = 1, src = "loot", uk = "777777:p" },
+				{ t = T - 20, id = 888888, q = 1, v = 100, src = "loot" },
+				{ t = T - 15, id = 888888, q = 2, src = "loot", uk = "888888:p" }, -- partly priced
+				{ t = T - 10, id = 2770, q = 3, v = 0, src = "loot" }, -- a known zero
+				{ t = T, id = 3385, q = 0, v = 0, why = "consumed" }, -- a zero correction
+			})
+			builds = 0
+			local tip, lines = tipLines(hit)
+			check(builds == 0, "Mini hover: no report build")
+			check(lines[1][1] == "5m now" and lines[1][2] == F.goldRate(tl3.buckets[#tl3.buckets].rate, R3), "Mini hover: endpoint and window, exact rate once")
+			local l = row(lines, "Thick Leather")
+			check(l and l[1] == "|Ticon:4304:14:14:0:0|t Thick Leather " .. plus(3) and l[2] == coins(2850)
+				and plain(l[2]) == "+28 |TInterface\\MoneyFrame\\UI-SilverIcon:12:12:0:0|t 50 |TInterface\\MoneyFrame\\UI-CopperIcon:12:12:0:0|t",
+				"Mini hover: icon, name and signed units, then the window's captured total in coins; aged pickups not counted")
+			l = row(lines, "Linen Cloth")
+			check(l[1]:sub(-#plus(20)) == plus(20) and l[2] == coins(20000) and plain(l[2]) == "+2 " .. Money.GOLD_ICON,
+				"Mini hover: a total, not a unit price")
+			local leather, signed = {}, true
+			for i, x in ipairs(lines) do
+				if x[2] and x[1]:find("Thick Leather", 1, true) then
+					leather[#leather + 1] = x
+				end
+				signed = signed and (i == 1 or x[1]:match("|c%x+[+-]%d+|r$") ~= nil and (x[2] == unknown or x[2]:find("|T", 1, true) ~= nil))
+			end
+			check(#leather == 2 and leather[1][1]:sub(-#plus(3)) == plus(3) and leather[2][1]:sub(-#minus(1)) == minus(1)
+				and leather[2][2] == coins(-950), "Mini hover: a removal kept apart from the gains, its value negative")
+			check(signed, "Mini hover: every row signs its units on the left and shows coins or ? on the right")
+			l = row(lines, "Mana Potion")
+			check(l[1]:sub(-#minus(1)) == minus(1) and l[2] == coins(-300) and l[2]:find("^|cffff5544%-"), "Mini hover: a used item leaves at a red, signed loss")
+			l = row(lines, "Trash")
+			check(l[1]:sub(-#minus(4)) == minus(4) and l[2] == coins(-600) and plain(l[2]) == "-6 " .. Money.SILVER_ICON,
+				"Mini hover: sold items leave; estimates rounded only on display")
+			l = row(lines, "item:777777")
+			check(l and l[1]:find("INV_Misc_QuestionMark", 1, true) and l[1]:sub(-#plus(1)) == plus(1) and l[2] == unknown,
+				"Mini hover: unpriced, no item data: units still shown, value ?, never zero")
+			l = row(lines, "...")
+			check(l and #(l[1]:match("|t (.-) |c") or "") <= 30, "Mini hover: long name shortened")
+			check(l[1]:sub(-#plus(3)) == plus(3) and l[2] == coins(100) .. star,
+				"Mini hover: partly priced: every unit counted, the known subtotal marked *")
+			l = row(lines, "item:2770")
+			check(l and l[2] == coins(0) and plain(l[2]) == "0 " .. Money.COPPER_ICON and l[2]:find("|cffdddddd", 1, true),
+				"Mini hover: a known zero shows a neutral zero, not ?")
+			check(#lines == 9 and not tip:find("Cash", 1, true) and not tip:find("Aged", 1, true) and not tip:find("Value in", 1, true)
+				and not tip:find("Loot", 1, true) and not tip:find("Used", 1, true) and not tip:find("Sold", 1, true) and not tip:find("more", 1, true),
+				"Mini hover: item rows only, no cash, aged, value or cue text: " .. tip)
+			-- A past point: its own window, later flows excluded.
+			local j = 6
+			local bj = tl3.buckets[j]
+			set({
+				{ t = bj.to - W - 1, id = 4304, q = 7, v = 7000, src = "loot" },
+				{ t = bj.to - W, id = 2589, q = 2, v = 200, src = "loot" },
+				{ t = bj.to, id = 3385, q = -1, v = -300, why = "consumed" },
+				{ t = bj.to + 1, id = 5000, q = 9, v = 900, src = "loot" },
+			})
+			tip, lines = tipLines(MG.hits[j])
+			check(lines[1][1] == "5m at -" .. ns.Duration(T - bj.to) and lines[1][2] == F.goldRate(bj.rate, R3) and #lines == 3
+				and row(lines, "Linen Cloth")[1]:sub(-#plus(2)) == plus(2) and row(lines, "Linen Cloth")[2] == coins(200)
+				and row(lines, "Mana Potion")[1]:sub(-#minus(1)) == minus(1) and row(lines, "Mana Potion")[2] == coins(-300),
+				"Mini hover: a past point's window, both bounds in, outside and future out: " .. tip)
+			-- Aged-only and cash-only windows.
+			set({ { t = T - W - 1, id = 4304, q = 500, v = 10 ^ 12, src = "loot" }, { t = T - 5, cash = true, v = 700, why = "loot" } })
+			tip, lines = tipLines(hit)
+			check(#lines == 2 and lines[2][1] == "No item flow" and lines[1][2] == F.goldRate(tl3.buckets[#tl3.buckets].rate, R3),
+				"Mini hover: a huge aged-out pickup and cash only: no item rows, rate kept")
+			-- More groups than rows: cash never takes a slot or the count.
+			local many = {}
+			for i = 1, 11 do
+				many[#many + 1] = { t = T - i, id = 60000 + i, q = i, v = i * 100, src = "loot" }
+				many[#many + 1] = { t = T - i, cash = true, v = 10 ^ 6, why = "loot" }
+			end
+			set(many)
+			tip, lines = tipLines(hit)
+			local rows = 0
+			for _, x in ipairs(lines) do
+				rows = rows + (x[2] and 1 or 0)
+			end
+			check(rows - 1 == 8 and lines[#lines][1] == "3 more" and row(lines, "item:60011") and not row(lines, "item:60001"),
+				"Mini hover: eight largest item groups and an exact remainder")
+			-- Partial rate: one short note.
+			tl3.buckets[#tl3.buckets].ratePartial = true
+			tip, lines = tipLines(hit)
+			check(lines[2][1] == "Partial: known value only" and lines[3][2] == coins(1100) and not tip:find("*", 1, true),
+				"Mini hover: partial note once; fully priced rows unmarked")
+			tl3.buckets[#tl3.buckets].ratePartial = nil
+			-- An open hover follows a changed window and leaves an unchanged one alone.
+			tipLines(hit)
+			local owners, realOwner = 0, GameTooltip.SetOwner
+			GameTooltip.SetOwner = function(...)
+				owners = owners + 1
+				return realOwner(...)
+			end
+			Panel.Refresh()
+			check(owners == 0 and GameTooltip:IsOwned(hit), "Mini hover: unchanged on a tick, not redrawn")
+			set({ { t = T - 1, id = 3385, q = -2, v = -600, why = "consumed" } })
+			check(owners == 1 and GameTooltip:IsOwned(hit) and GameTooltip._tipLines[2][1]:sub(-#minus(2)) == minus(2)
+				and GameTooltip._tipLines[2][2] == coins(-600) and #GameTooltip._tipLines == 2,
+				"Mini hover: an open hover follows new flow on the tick")
+			set({ { t = T - 1, id = 3385, q = -2, v = -900, why = "consumed" } })
+			check(owners == 2 and GameTooltip._tipLines[2][1]:sub(-#minus(2)) == minus(2) and GameTooltip._tipLines[2][2] == coins(-900),
+				"Mini hover: same units, new captured value: redrawn without re-entering")
+			set({ { t = T - 1, id = 3385, q = -2, why = "consumed" } })
+			check(owners == 3 and GameTooltip._tipLines[2][2] == unknown, "Mini hover: coverage lost: redrawn as ?")
+			set({ { t = T - 2, id = 3385, q = -1, v = -300, why = "consumed" }, { t = T - 1, id = 3385, q = -1, why = "consumed" } })
+			check(owners == 4 and GameTooltip._tipLines[2][2] == coins(-300) .. star, "Mini hover: partial coverage: redrawn with *")
+			Panel.Refresh()
+			check(owners == 4, "Mini hover: unchanged value, not redrawn")
+			GameTooltip.SetOwner = realOwner
+			-- Clearing the session with the hover open dismisses it.
+			local realCurrent = M.Current
+			M.Current = function()
+				return nil
+			end
+			Panel.Refresh()
+			check(not GameTooltip:IsOwned(hit) and not GameTooltip:IsShown(), "Mini hover: dismissed when its session is cleared")
+			M.Current = realCurrent
+			M.Build = realBuild
+			Panel.Refresh()
+		end
 		MG.hits[#MG.hits]._scripts.OnEnter(MG.hits[#MG.hits])
 		Panel.SetMode("standard")
 		check(not GameTooltip:IsShown() and panel.miniGraph == true and panel.graph and P._h == 352 and G:IsShown() and not MG:IsShown(),
@@ -2992,7 +3159,46 @@ do
 	local found
 	found = overviewValue("Pace trend (5m)")
 	check(found ~= nil, "pace: overview row for the selected window")
-	M.Stop()
+	-- Mini's open graph hover stands still while paused and once stopped.
+	do
+		UI.Hide()
+		Panel.SetMode("mini")
+		Panel.Show()
+		local hit = MG.hits[#MG.hits]
+		local function shown()
+			local out = {}
+			for i, l in ipairs(GameTooltip._tipLines) do
+				out[i] = l[1] .. "|" .. tostring(l[2])
+			end
+			return table.concat(out, "\n")
+		end
+		for _, st in ipairs({ "paused", "stopped" }) do
+			if st == "paused" then
+				M.Pause()
+			else
+				M.Stop()
+			end
+			Panel.Refresh()
+			hit._scripts.OnEnter(hit)
+			local before = shown()
+			local owners, realOwner = 0, GameTooltip.SetOwner
+			GameTooltip.SetOwner = function(...)
+				owners = owners + 1
+				return realOwner(...)
+			end
+			tick(5)
+			Panel.Refresh()
+			GameTooltip.SetOwner = realOwner
+			check(MG:IsShown() and GameTooltip:IsOwned(hit) and owners == 0 and shown() == before and before:find("|T", 1, true),
+				"pace: Mini graph hover frozen while " .. st .. ": " .. before)
+			if st == "paused" then
+				M.Resume()
+			end
+		end
+		hit._scripts.OnLeave(hit)
+		Panel.SetMode("standard")
+		UI.Show()
+	end
 	M.Clear()
 	UI.ViewHistory(1)
 	UI.Refresh()
