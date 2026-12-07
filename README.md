@@ -65,7 +65,7 @@ Drag the grip in the bottom-right corner of Mini, Normal or the report to
 resize it; the top-left corner stays put. Text keeps its size and the content
 uses the room: wider windows give names and figures more width, a taller
 Normal lists more items and a larger report shows more rows and
-columns before you need to scroll. Each view remembers its own size, saved when
+wider names and amounts before you need to scroll. Each view remembers its own size, saved when
 you let go; the defaults are also the smallest sizes. Right-click the grip to
 reset the shown view's size; its position, the run and the other views keep
 theirs. A saved size larger than the screen is fitted to it without being
@@ -168,7 +168,7 @@ the view or moves the panel.
   figures. It is greyed out when there is no run to stop.
 - **Clear** (circular arrows) saves the session to history and returns the
   panel to Idle, stopping a recording or paused run first. Nothing is deleted;
-  the run stays in **Sessions** with its final figures. It is greyed out with no
+  the run stays in the report's **History** with its final figures. It is greyed out with no
   session. Recording stays off until you press **Start** again, which begins a
   new session.
 
@@ -234,11 +234,11 @@ each second while recording and standing still while paused. A stopped run
 that never got that time shows **n/a**. Missing prices are never shown this
 way: they stay **Unpriced**, `?` or **Partial**.
 
-Completed sessions are kept per character until you delete them. **Sessions**
+Completed sessions are kept per character until you delete them. **History**
 in the report (or `/lph history`) lists every session, newest first, with
 its start time, name, active time, estimated total and gold per hour. Two
 sessions in the same place stay separate. Click one to open its report, or step
-through reports with **< Older**, **Newer >** and **Latest**. Looking at an old
+through reports with the older and newer arrows and **Latest**. Looking at an old
 report never sends new loot to it. The old `/lph areas` command opens the same
 list.
 
@@ -372,37 +372,68 @@ Transfers are shown but do not count as farming.
 
 ## Report
 
-The report shows the recording state, active time and the **estimated net
-value** with its rate per hour. Session controls and history buttons sit on one
-row; **-** in the header returns to the Normal panel. Below them, two rows
-of buttons choose the section. Hover a section button for its full name. Tables
-too wide for the window, such as **Items**, scroll sideways with the bar under
-the table. Hover a cut-off name to read it in full. The sections are:
+The report is the detailed view of one session: how it went, what came in and
+went out, and where the result came from. **-** in the header returns to the
+Normal panel.
 
-1. **Overview**: session name, date, net value, the last 10 minutes' rate,
-   the pace trend for the selected window with both windows' rates,
-   actual wallet change, the estimated inventory change, yields by source,
-   deaths, coverage notes, where the session started, and the rolling table (**Metric / + In / - Out / Net
-   change / Net per hour**).
-2. **Items**: every item with in, out and net; gained/hour; stacks/hour (from
-   the item's real stack size, or `unknown`); the route it was valued at
-   (Vendor, AH, DE or Mixed); AH and vendor unit prices; and its value
-   contribution. Hover a row for its sources and uses.
-3. **Materials**: yields grouped by Skinning, Mining, Herbalism,
-   Fishing, Disenchanting, Crafting, Ordinary loot and Unknown source.
-4. **Disenchanting**: each observed disenchant, with its input, actual outputs and
-   their values, and the modeled range next to them.
-5. **Consumables**: opening, gained, used and current amounts, use per hour and the
-   value used.
-6. **Gold**: actual cash in and out by category, cash earned and spent (transfers
-   left out), and the AH listings and uncollected purchases.
-7. **Intact vs DE**: selling the gear you found as it is, compared with
-   disenchanting all eligible gear and selling the materials.
-8. **Deaths**: deaths by cause, dead time and its share, notes, and net
-   per hour alongside net per alive hour.
+- **Header**: the status icon of the session shown (as on Mini and Normal), its
+  name and active time. Hover the name for its character, start time and
+  place. An older session says **History** and its start date and time first.
+- **Per hour** and **Net total** of that session, the same compact estimates
+  as Mini and Normal. Hover them for the exact amounts and the last 10 minutes.
+- The **Start/Pause/Resume**, **Stop** and **Clear** icons, as on Mini and
+  Normal. They always act on the latest session and then show it, even when an
+  older report is open; their hover says so. Clear saves the session to
+  history; nothing is deleted.
+- At the top right, the older and newer arrows and **Latest** step through
+  sessions, and **History** lists them all. History works with no current
+  session too, such as after Clear or a reload. An open older report stays on
+  the same session when a newer one is saved.
+- One strip of section buttons; hover one for its full name.
 
-The sections overlap on purpose. Leather you skinned appears in both the item table
-and the materials section. Do not add section totals together.
+Each section is a plain list: a name on the left, amounts at the right in
+gold, silver and copper coins. Losses are red with a minus sign, a `*` marks an
+amount with unpriced parts and `?` an unknown one; an amount too wide for its
+space is shortened. Hover a row for the details and exact amounts, and the
+full text of anything cut short. Long lists scroll with the mouse wheel or the
+bar at the right. The sections are:
+
+1. **Overview**: actual wallet change, cash earned and spent, the estimated
+   inventory change, active time, deaths, the last 10 minutes' rate, the pace
+   trend for the selected window (hover for both windows), the intact versus
+   disenchant comparison when you found gear, and **Coverage**: hover it for
+   anything missing or left out (unpriced items, stale quotes, unexplained
+   changes, AH listings, cash left out); click it to see the items with price
+   issues. Below, the session's name, character, start and places.
+2. **Items**: every item that moved this session, not only loot: what came in
+   and went out (`+5 -2`), and its net estimated value contribution at the
+   right. A small icon by the amount shows the route that value used (AH,
+   Vendor, Disenchant, or a note for Mixed). Bought materials you used up,
+   transfers and opening stock you used are listed too. Hover an item for its
+   sources and removals, opening and current stock, rates, AH listings and
+   sales, its gross acquired amount and value, and its AH and vendor prices
+   with the quote's age. Normal's acquired value is gross; this list's amount
+   is the item's net effect on the estimate.
+3. **Sources**: the same receipts grouped by Skinning, Mining, Herbalism,
+   Fishing, Disenchanting, Crafting, Ordinary loot and Unknown source, with the
+   value from each source. They overlap Items; they are not extra income.
+4. **Disenchant**: each observed disenchant: its input (found this run or
+   opening stock) and the materials you actually got, with their values. The
+   modeled range is shown greyed as **Reference**.
+5. **Used**: items you used, how many and the value used; hover for opening,
+   received and current amounts and the use rate.
+6. **Gold**: actual cash in and out by category, then the totals: wallet
+   change, transfers left out, cash earned and spent, AH listings and
+   undelivered purchases, the estimated inventory change and net total.
+7. **Compare**: selling the gear you found as it is, against disenchanting all
+   eligible gear and selling the materials, with both ends of each range; then
+   each gear item.
+8. **Deaths**: deaths by cause (hover), dead time and its share, alive time,
+   net per hour alongside net per alive hour, then each death and your notes.
+
+Items filtered to price issues (from **Coverage**) show why under each item,
+with **Show all** to return. The sections overlap on purpose. Leather you
+skinned appears in both Items and Sources. Do not add section totals together.
 
 ## Values
 

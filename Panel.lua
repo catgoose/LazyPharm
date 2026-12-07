@@ -191,13 +191,8 @@ end
 -- Saving a run to history shifts the older runs; keep an open history view on
 -- the run it showed.
 local function keepHistoryView(fn)
-	local before = #main().History()
 	fn()
-	local added = #main().History() - before
-	if ns.UI.viewIndex and added > 0 then
-		ns.UI.viewIndex = ns.UI.viewIndex + added
-		ns.UI.Refresh()
-	end
+	ns.UI.Reselect()
 end
 
 -- The one primary control of Normal and Mini: Start a run (archiving a stopped
@@ -297,11 +292,11 @@ local function graphOpen(mode)
 	return Panel.GraphOpen()
 end
 
--- One view's Start/Pause/Resume, Stop and Clear icons along the bottom, below
--- its body and clear of the header. Both views get the same set and handlers;
--- `size` is the only difference. Hover labels come from showControls().
-local function sessionIcons(view, size)
-	local function control(x, onClick)
+-- Start/Pause/Resume, Stop and Clear icons of `size` on view, with their
+-- handlers in on = { primary, stop, clear }; the caller places them. Hover
+-- labels and enabled states come from paintControls().
+local function controlIcons(view, size, on)
+	local function control(onClick)
 		local b = CreateFrame("Button", nil, view)
 		b:SetSize(size, size)
 		b:SetNormalTexture(SQUARE.up)
@@ -310,21 +305,30 @@ local function sessionIcons(view, size)
 		b:SetDisabledTexture(SQUARE.disabled)
 		b:SetScript("OnClick", onClick)
 		hover(b)
-		b:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 8 + x * (size + ICON_GAP), 8)
 		b:SetMotionScriptsWhileDisabled(true) -- disabled icons still explain themselves
 		return b
 	end
-	view.start = control(0, primary)
+	view.start = control(on.primary)
 	view.start.glyph = glyph(view.start, { { -3, 0, 3, 10 }, { 3, 0, 3, 10 } }) -- pause bars
-	view.stop = control(1, stop)
+	view.stop = control(on.stop)
 	view.stop.glyph = glyph(view.stop, { { 0, 0, 9, 9 } })
-	view.clear = control(2, clear)
+	view.clear = control(on.clear)
 	local reset = view.clear:CreateTexture(nil, "OVERLAY")
 	reset:SetTexture("Interface\\Buttons\\UI-RefreshButton")
 	reset:SetSize(size * 0.6, size * 0.6)
 	reset:SetPoint("CENTER", view.clear, "CENTER", 0, 0)
 	reset.color = WHITE
 	view.clear.glyph = { reset }
+end
+
+-- One view's session icons along the bottom, below its body and clear of the
+-- header. Both views get the same set and handlers; `size` is the only
+-- difference.
+local function sessionIcons(view, size)
+	controlIcons(view, size, { primary = primary, stop = stop, clear = clear })
+	for x, b in ipairs({ view.start, view.stop, view.clear }) do
+		b:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 8 + (x - 1) * (size + ICON_GAP), 8)
+	end
 end
 
 -- Bar-chart glyph for the graph button, drawn like the session icons' glyphs.
@@ -394,10 +398,9 @@ end
 -- recording, amber pause bars, a grey square when stopped, a hollow grey
 -- circle when idle. Its hover names the state; dragging it moves the panel.
 local DISC = "Interface\\CharacterFrame\\TempPortraitAlphaMask"
-local function createStatus(handle)
-	local st = CreateFrame("Frame", nil, frame)
+local function statusIcon(parent, handle)
+	local st = CreateFrame("Frame", nil, parent)
 	st:SetSize(16, 16)
-	st:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, -5)
 	st:SetFrameLevel(handle:GetFrameLevel() + 1)
 	local function part(w, h, x, rgb, tex)
 		local t = st:CreateTexture(nil, "ARTWORK")
@@ -423,7 +426,12 @@ local function createStatus(handle)
 	st:SetScript("OnDragStart", handle:GetScript("OnDragStart"))
 	st:SetScript("OnDragStop", handle:GetScript("OnDragStop"))
 	st:Show()
-	frame.status = st
+	return st
+end
+
+local function createStatus(handle)
+	frame.status = statusIcon(frame, handle)
+	frame.status:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, -5)
 end
 
 -- The hero's figures in b, Mini's body or Normal's hero: quiet Per hour and
@@ -1549,9 +1557,9 @@ local function showHero(R, mini)
 	renderHero(mini)
 end
 
--- The status icon: the run's state as a shape, and its name on hover.
-local function showStatus(state)
-	local st, k = frame.status, state or "idle"
+-- A status icon: the run's state as a shape, and its name on hover.
+local function setStatus(st, state)
+	local k = state or "idle"
 	for name, parts in pairs(st.parts) do
 		for _, t in ipairs(parts) do
 			t:SetShown(name == k)
@@ -1559,6 +1567,10 @@ local function showStatus(state)
 	end
 	st.tip = { STATUS_NAME[k] or k }
 	retip(st)
+end
+
+local function showStatus(state)
+	setStatus(frame.status, state)
 end
 
 local PRIMARY = {
@@ -1583,22 +1595,27 @@ local function actions(cur)
 	}
 end
 
+-- One view's session icons for action state a (see actions()).
+local function paintControls(view, a)
+	-- The primary: the play arrow for Start and Resume, pause bars while recording.
+	local art = a.pausing and SQUARE or PLAY
+	view.start:SetNormalTexture(art.up)
+	view.start:SetPushedTexture(art.down)
+	for _, t in ipairs(view.start.glyph) do
+		t:SetShown(a.pausing)
+	end
+	view.start.tip = a.primary
+	setIconEnabled(view.stop, a.stop)
+	view.stop.tip = a.stopTip
+	setIconEnabled(view.clear, a.clear)
+	view.clear.tip = a.clearTip
+end
+
 -- Normal's and Mini's session icons, both kept current whichever is shown.
 local function showControls(cur)
 	local a = actions(cur)
 	for _, view in ipairs({ frame.std, frame.mini }) do
-		-- The primary: the play arrow for Start and Resume, pause bars while recording.
-		local art = a.pausing and SQUARE or PLAY
-		view.start:SetNormalTexture(art.up)
-		view.start:SetPushedTexture(art.down)
-		for _, t in ipairs(view.start.glyph) do
-			t:SetShown(a.pausing)
-		end
-		view.start.tip = a.primary
-		setIconEnabled(view.stop, a.stop)
-		view.stop.tip = a.stopTip
-		setIconEnabled(view.clear, a.clear)
-		view.clear.tip = a.clearTip
+		paintControls(view, a)
 	end
 end
 
@@ -1723,6 +1740,28 @@ function Panel.Hide(quiet)
 		ns.Print("Panel hidden; still recording. /lph shows it again.")
 	end
 end
+
+-- The panel's look, shared with the report so its status icon, figures,
+-- amounts and session icons match Mini and Normal.
+Panel.Art = {
+	hover = hover,
+	retip = retip,
+	dropTip = dropTip,
+	fitText = fitText,
+	moneyTexts = moneyTexts,
+	heroAmounts = heroAmounts,
+	shortNumbers = shortNumbers,
+	icon = icon,
+	statusIcon = statusIcon,
+	setStatus = setStatus,
+	controlIcons = controlIcons,
+	paintControls = paintControls,
+	actions = actions,
+	recentPace = recentPace,
+	SOURCES = SOURCES,
+	MIXED_ICON = MIXED_ICON,
+	DISC = DISC,
+}
 
 function Panel.Init(database)
 	db = database

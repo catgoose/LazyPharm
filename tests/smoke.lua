@@ -745,6 +745,37 @@ local function hintText(b)
 	GameTooltip.AddLine = addLine
 	return lines[1]
 end
+-- A report list entry's visible texts, one line.
+function entryText(e)
+	local out = { e.text or "" }
+	for _, k in ipairs({ "qty", "value", "value2" }) do
+		local v = e[k]
+		out[#out + 1] = type(v) == "table" and v[1] or v
+	end
+	out[#out + 1] = e.sub
+	local parts = {}
+	for _, t in pairs(out) do
+		parts[#parts + 1] = tostring(t)
+	end
+	return table.concat(parts, "  ")
+end
+-- The state the report's status icon shows: the one part group shown.
+function reportStatus()
+	for name, parts in pairs(LazyPharmFrame.status.parts) do
+		if parts[1]:IsShown() then
+			return name
+		end
+	end
+end
+-- A hover's lines as GameTooltip shows them: "left\tright" or the line.
+function tipOf(owner)
+	owner._scripts.OnEnter(owner)
+	local out = {}
+	for i, l in ipairs(GameTooltip._tipLines or {}) do
+		out[i] = plain(l[2] and (l[1] .. "\t" .. l[2]) or l[1])
+	end
+	return table.concat(out, "\n")
+end
 -- Mini's body hover as GameTooltip shows it: rows of { left[, right] }.
 local function miniTip()
 	local b = P.mini.body
@@ -955,7 +986,9 @@ check(LazyPharmConfig:IsShown() and M.Current() == nil and LazyPharmConfig.fee:G
 LazyPharmConfig:Hide()
 check(M.Current() == nil and P:IsShown(), "closing settings records nothing")
 UI.Show()
-check(LazyPharmFrame.lines[1]:GetText():find("No session"), "recording starts off")
+check(plain(LazyPharmFrame.metaText:GetText()) == "No session" and plain(LazyPharmFrame.figures.rate:GetText()) == "No session"
+	and not LazyPharmFrame.figures.rateLabel:IsShown() and reportStatus() == "idle", "recording starts off: idle header, no start instruction")
+check(LazyPharmFrame.start:IsEnabled() and not LazyPharmFrame.stop:IsEnabled() and not LazyPharmFrame.clear:IsEnabled(), "report: Start only without a run")
 check(visibleView() == "report" and LazyPharmDB.ui.panel.shown == false, "the report replaces the panel")
 LazyPharmFrame:Hide()
 check(visibleView() == nil, "report X hides it without opening another view")
@@ -984,21 +1017,18 @@ do
 	local texts = {}
 	for _, sec in ipairs(ns.Report.SECTIONS) do
 		for _, l in ipairs(UI.Sections[sec.key](R0).lines) do
-			for _, c in ipairs(l) do
-				texts[#texts + 1] = tostring(c)
-			end
+			texts[#texts + 1] = entryText(l)
 		end
 	end
 	UI.OpenReport()
-	for i = 1, 4 do
-		texts[#texts + 1] = LazyPharmFrame.lines[i]:GetText()
-	end
+	texts[#texts + 1] = LazyPharmFrame.metaText:GetText()
+	texts[#texts + 1] = LazyPharmFrame.figures.rate:GetText()
 	local all = table.concat(texts, "\n")
-	check(noWarming(all) and plain(LazyPharmFrame.lines[2]:GetText()):find("   %.%.%.$"), "report: pending net/h dots, no warming wording in any section")
+	check(noWarming(all) and plain(LazyPharmFrame.figures.rate:GetText()) == "...", "report: pending net/h dots, no warming wording in any section")
 	local trendRow
 	for _, l in ipairs(UI.Sections.overview(R0).lines) do
-		if l[1] == "Pace trend (5m)" then
-			trendRow = l[2]
+		if l.text == "Pace trend (5m)" then
+			trendRow = l.value[1]
 		end
 	end
 	check(trendRow and plain(trendRow) == "...", "report: pending pace trend shows the dots alone")
@@ -1869,15 +1899,9 @@ check(clicked and LazyPharmDB.dispositions[4304] == nil, "row click does not ove
 check(clicked and clicked.data.pin == nil and not clicked.cells[1]:GetText():find("|T", 1, true) and LazyPharmDB.chars["Tester-Forever"].pins == nil,
 	"item row clicks are inert: no pin state or star")
 do
-	local tipped = {}
-	local addLine = GameTooltip.AddLine
-	GameTooltip.AddLine = function(_, t)
-		tipped[#tipped + 1] = t
-	end
-	clicked._scripts.OnEnter(clicked)
-	GameTooltip.AddLine = addLine
-	local all = table.concat(tipped, "\n")
-	check(all:find("Sources: ", 1, true) and not all:lower():find("pin"), "item hover keeps sources, no pin hint")
+	local all = tipOf(clicked)
+	check(all:find("\nIn\t+", 1, true) and all:find("\n  Skinning\t", 1, true) and all:find("\nNet contribution\t", 1, true)
+		and all:find("\nGained/h\t", 1, true) and not all:lower():find("pin"), "item hover keeps sources, flows and rates, no pin hint: " .. all)
 end
 slash("vendor 4304")
 check(LazyPharmDB.dispositions[4304] == nil and printed[#printed]:find("automatically"), "retired override command explains automatic valuation")
@@ -1885,37 +1909,64 @@ LazyPharmFrame._point = { "TOPLEFT", nil, "TOPLEFT", 100, -50 }
 LazyPharmFrame._scripts.OnDragStop(LazyPharmFrame)
 check(LazyPharmDB.ui.point and LazyPharmDB.ui.point[3] == 100, "position persisted")
 
--- Full report layout: two rows of tabs, content below them, values that fit.
+-- Full report layout: a compact header, one strip of section buttons and the
+-- list below them, at the default size; values that fit their columns.
+-- A widget's box { x, y (top, downward from the frame's top), w, h } in a
+-- frame W wide, from its TOPLEFT or TOPRIGHT anchor on the frame or a child.
+function boxOf(w, W)
+	local p = w._point
+	local x, y = p[4], -p[5]
+	if p[1] == "TOPRIGHT" then
+		x = W + p[4] - w._w
+	end
+	if p[2] ~= LazyPharmFrame then
+		local parent = boxOf(p[2], W)
+		x, y = x + parent.x, y + parent.y
+	end
+	return { x = x, y = y, w = w._w or 0, h = w._h or 0 }
+end
+local function overlaps(a, b)
+	return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+end
 local function layoutChecks(label)
 	local L = UI.LAYOUT
 	local F = LazyPharmFrame
 	F:Show()
-	local tabYs, lowest = {}, 0
+	UI.Refresh()
+	local W = F._w
+	-- One strip of section buttons inside the window, labels fitting.
+	local tabs, prev = {}, nil
 	for _, sec in ipairs(ns.Report.SECTIONS) do
 		local b = F.tabs[sec.key]
-		local x, y = b._point[4], b._point[5]
-		tabYs[y] = true
-		lowest = math.min(lowest, y - b._h)
-		check(x >= 8 and x + b._w <= L.width - 8, label .. "tab inside window: " .. sec.key)
-		check(measure(b:GetText(), "GameFontNormal") <= b._w - 12, label .. "tab label fits: " .. b:GetText())
+		local bx = boxOf(b, W)
+		tabs[#tabs + 1] = bx
+		check(bx.y == tabs[1].y, label .. "sections on one strip: " .. sec.key)
+		check(bx.x >= 8 and bx.x + bx.w <= L.width - 8 and (not prev or prev.x + prev.w < bx.x), label .. "section button inside the window, apart: " .. sec.key)
+		check(measure(b:GetText(), "GameFontNormal") <= b._w - 12, label .. "section label fits: " .. b:GetText())
+		prev = bx
 	end
-	local nrows = 0
-	for _ in pairs(tabYs) do
-		nrows = nrows + 1
-	end
-	check(nrows == 2, label .. "tabs in two rows")
-	check(F.primary._point[5] - F.primary._h >= -128 + 0 and F.primary._point[5] - F.primary._h > lowest + 2 * 22, label .. "session controls above the tabs")
-	check(F.scroll._points.TOPLEFT[5] < lowest, label .. "report content starts below the tabs")
-	local controls = { F.primary, F.stop, F.older, F.live, F.newer, F.sessionsButton }
-	local x = F.primary._point[4]
-	for i, b in ipairs(controls) do
-		if i > 1 then
-			x = x + b._point[4]
+	local stripBottom = tabs[1].y + tabs[1].h
+	-- Header parts: no overlap, all above the strip.
+	local parts = { status = F.status, meta = F.meta, figures = F.figures, start = F.start, stop = F.stop, clear = F.clear,
+		older = F.older, live = F.live, newer = F.newer, history = F.sessionsButton }
+	local boxes = {}
+	for k, w in pairs(parts) do
+		local bx = boxOf(w, W)
+		check(bx.x >= 8 and bx.x + bx.w <= W - 8 and bx.y >= 22 and bx.y + bx.h <= tabs[1].y, label .. "header part inside, above the sections: " .. k)
+		for k2, b2 in pairs(boxes) do
+			check(not overlaps(bx, b2), label .. "header parts apart: " .. k .. " / " .. k2)
 		end
-		check(measure(b:GetText(), "GameFontNormal") <= b._w - 12, label .. "control label fits: " .. b:GetText())
-		x = x + b._w
+		boxes[k] = bx
 	end
-	check(x <= L.width - 12, label .. "controls fit one row")
+	for _, k in ipairs({ "live", "history" }) do
+		local b = parts[k]
+		check(measure(b:GetText(), "GameFontNormal") <= b._w - 12, label .. "navigation label fits: " .. b:GetText())
+	end
+	check(boxes.older.x < boxes.live.x and boxes.live.x < boxes.newer.x and boxes.newer.x + boxes.newer.w + 6 <= boxes.history.x,
+		label .. "older, latest, newer, then history apart")
+	local list = boxOf(F.list, W)
+	check(list.y > stripBottom and list.y <= 140 and F.list._h >= 400 and list.y + F.list._h <= F._h - 15, label .. "list below the strip, starting by 140, more room, clear of the grip")
+	check(rawget(F, "hscroll") == nil and rawget(F, "footer") == nil and rawget(F, "lines") == nil, label .. "no sideways scroll, footer or prose header")
 	local st, co = F.settings, F.collapse
 	check(st._point[1] == "TOPRIGHT" and co._point[1] == "TOPRIGHT" and co._point[4] <= st._point[4] - st._w and st._point[4] <= -24
 		and st._point[5] > -24 and co._point[5] == st._point[5], label .. "- and gear in the header, left of the close button")
@@ -1923,49 +1974,52 @@ local function layoutChecks(label)
 	for _, sec in ipairs(ns.Report.SECTIONS) do
 		LazyPharmDB.ui.section = sec.key
 		UI.Refresh()
-		check(F.tabs[sec.key]._locked, label .. "active tab highlighted: " .. sec.key)
-		local width = F.content._w
-		local wide = sec.key == "items"
-		check(wide == F.hscroll:IsShown() and (wide and width > L.view or width == L.view), label .. "overflow only for the wide item table: " .. sec.key)
-		if wide then
-			check(select(2, F.hscroll:GetMinMaxValues()) == width - L.view, label .. "sideways scroll reaches the last column")
-		end
+		check(F.tabs[sec.key]._locked, label .. "active section highlighted: " .. sec.key)
+		local n = 0
 		for _, r in ipairs(rows_of(F)) do
-			local prevEnd = 0
-			for _, fs in ipairs(r.cells) do
-				if fs:IsShown() then
-					local cx = fs._point[4]
-					check(cx >= prevEnd and cx + fs._w <= width, label .. "cells stay in their columns: " .. sec.key)
-					prevEnd = cx + fs._w
-					if r.data.header and not r.data.span then
-						check(not fs:IsTruncated(), label .. "column title fits: " .. tostring(fs:GetText()))
-					elseif r.data.row and fs ~= r.cells[1] then
-						-- Quantities and prices must be readable; names may cut with hover.
-						check(not fs:IsTruncated(), label .. "value fits: " .. sec.key .. " " .. tostring(fs:GetText()))
+			n = n + 1
+			check(r._point[4] == 0 and r._w <= F.list._w, label .. "row inside the list: " .. sec.key)
+			local spans = {}
+			for j, fs in ipairs(r.cells) do
+				local t = fs:GetText()
+				if j < 5 and t and t ~= "" then
+					local x = fs._point[4]
+					local tw = fs._justify == "RIGHT" and math.min(fs._w, fs:GetStringWidth()) or fs._w
+					local left = fs._justify == "RIGHT" and x + fs._w - tw or x
+					check(x >= 0 and x + fs._w <= r._w, label .. "cell inside its row: " .. sec.key .. " " .. plain(t))
+					for _, sp in ipairs(spans) do
+						check(left >= sp[2] or left + tw <= sp[1], label .. "cells apart: " .. sec.key .. " " .. plain(t))
+					end
+					spans[#spans + 1] = { left, left + tw }
+					if j > 1 then
+						check(not fs:IsTruncated(), label .. "amount fits: " .. sec.key .. " " .. plain(t))
+					elseif fs:IsTruncated() then
+						check(r.tip ~= nil, label .. "cut name has a hover: " .. plain(t))
 					end
 				end
 			end
 		end
+		check(n > 0, label .. "section lists something: " .. sec.key)
 	end
 	LazyPharmDB.ui.section = "overview"
 	UI.Refresh()
-	local want = { ["Estimated net value"] = true, ["  Actual wallet change"] = true, ["Skinning"] = true, ["Active time"] = true }
+	local want = { ["Wallet change (actual)"] = true, ["Inventory change (est.)"] = true, ["Active time"] = true, ["Coverage"] = true, ["Pace trend (5m)"] = true }
 	local seen = 0
 	for _, r in ipairs(rows_of(F)) do
-		if want[r.data[1]] then
+		if want[r.data.text] then
 			seen = seen + 1
-			check(r.cells[2]._point[4] == 220 and r.cells[2]._w >= 400 and not r.cells[2]:IsTruncated(), label .. "overview value fits: " .. r.data[1])
+			check(r.value:GetText() ~= "" and not r.value:IsTruncated() and r.tip ~= nil, label .. "overview fact with its hover: " .. r.data.text)
 		end
 	end
-	check(seen == 4, label .. "overview values present")
+	check(seen == 5, label .. "overview facts present")
 	UI.ShowSessions(true)
-	check(F.content._w == L.view and not F.hscroll:IsShown(), label .. "sessions table fits the window")
+	check(F.sessionsButton._locked and not F.tabs.overview._locked and #rows_of(F) > 0, label .. "history list shown, no section active")
 	UI.ShowSessions(false)
 end
 function rows_of(F)
 	local out = {}
 	for _, w in ipairs(frames) do
-		if w._parent == F.content and w._shown and rawget(w, "data") then
+		if w._parent == F.list and w._shown and rawget(w, "data") then
 			out[#out + 1] = w
 		end
 	end
@@ -1975,15 +2029,6 @@ layoutChecks("")
 UIParent:SetScale(0.75)
 layoutChecks("scale 0.75: ")
 UIParent:SetScale(1)
-LazyPharmDB.ui.section = "items"
-UI.Refresh()
-LazyPharmFrame.hscroll:SetValue(50)
-check(LazyPharmFrame.scroll._hscroll == 50, "sideways scroll moves the table")
-UI.Refresh()
-check(LazyPharmFrame.hscroll:GetValue() == 50, "refresh keeps the sideways position")
-LazyPharmDB.ui.section = "overview"
-UI.Refresh()
-check(LazyPharmFrame.scroll._hscroll == 0, "other sections reset sideways scroll")
 
 -- Report -: back to Normal, recording continues, no close note.
 do
@@ -2186,7 +2231,8 @@ slash("")
 local events0 = #s2.events
 P.expand._scripts.OnClick(P.expand)
 check(LazyPharmFrame:IsShown() and LazyPharmFrame._w == 760 and LazyPharmFrame._h == 560, "Normal + opens the full-size report")
-check(UI.viewIndex == nil and not UI.sessions and LazyPharmFrame.lines[1]:GetText():find("RECORDING"), "Normal + shows the current run")
+check(UI.viewIndex == nil and not UI.sessions and reportStatus() == "recording" and not plain(LazyPharmFrame.metaText:GetText()):find("History", 1, true),
+	"Normal + shows the current run")
 check(M.Current() == s2 and s2.state == "recording" and #s2.events == events0 and visibleView() == "report", "Normal + changes no recording state")
 -- Reached from Mini directly, Report - still goes to Normal; X then /lph recovers Mini.
 Panel.SetMode("mini")
@@ -2211,11 +2257,12 @@ check(UI.sessions == true and LazyPharmFrame.title:GetText():find("Sessions"), "
 do
 	local listed = {}
 	for _, r in ipairs(rows_of(LazyPharmFrame)) do
-		if r.data.open then
+		if r.data.session then
 			listed[#listed + 1] = r.data
 		end
 	end
-	check(#listed == 2 and listed[1].open == 0 and listed[2].open == 1 and listed[2][2] == "Ogre Camp", "one row per session, current first")
+	check(#listed == 2 and listed[1].current and listed[1].session == M.Current() and listed[2].session == M.History()[1]
+		and plain(listed[2].text):find("  Ogre Camp$") and listed[2].dot == "stopped" and listed[1].dot == "recording", "one row per session, current first, state dots")
 	for _, r in ipairs(rows_of(LazyPharmFrame)) do
 		for _, fs in ipairs(r.cells) do
 			check(not (fs:IsShown() and tostring(fs:GetText()):find("Camp Mojache")), "no Zone/Area grouping in the list")
@@ -2228,14 +2275,19 @@ check(UI.sessions == true, "old /lph areas opens the session list")
 local opened
 for _, w in ipairs(frames) do
 	local d = rawget(w, "data")
-	if d and d.open == 1 and w._shown then
+	if d and d.session == M.History()[1] and w._shown then
 		w._scripts.OnClick(w)
 		opened = true
 		break
 	end
 end
 check(opened and UI.viewIndex == 1 and not UI.sessions, "session row opens that run")
-check(LazyPharmFrame.lines[1]:GetText():find("Ogre Camp") and not LazyPharmFrame.lines[1]:GetText():find("Camp Mojache"), "report heading names the session, not the area")
+check(plain(LazyPharmFrame.metaText:GetText()):find("^History  %d%d%-%d%d %d%d:%d%d  Ogre Camp  ") and not LazyPharmFrame.metaText:GetText():find("Camp Mojache")
+	and reportStatus() == "stopped", "report heading says History, names the session, not the area")
+check(tipOf(LazyPharmFrame.meta):find("Started in\tFeralas / Camp Mojache", 1, true) and tipOf(LazyPharmFrame.meta):find("History\t1 of 1", 1, true),
+	"session details on the heading's hover")
+check(tipOf(LazyPharmFrame.start):find("Acts on the latest session", 1, true) and LazyPharmFrame.start.tip[1] == "Pause"
+	and LazyPharmFrame.stop:IsEnabled() and LazyPharmFrame.clear:IsEnabled(), "history report: icons follow the latest session and say so")
 LazyPharmFrame.sessionsButton._scripts.OnClick()
 check(UI.sessions == true, "sessions button")
 LazyPharmFrame.live._scripts.OnClick()
@@ -2255,8 +2307,8 @@ do
 		tipLines[#tipLines + 1] = t
 	end
 	for _, r in ipairs(rows_of(LazyPharmFrame)) do
-		if r.data[2] == long then
-			check(r.cells[2]:IsTruncated(), "long session name is cut in its column")
+		if r.data.session == s2 then
+			check(r.name:IsTruncated(), "long session name is cut in its column")
 			r._scripts.OnEnter(r)
 			hovered = true
 		end
@@ -2425,13 +2477,7 @@ UI.Refresh()
 do
 	-- Report rows of the window created at the latest login.
 	local function shownRows()
-		local out = {}
-		for _, w in ipairs(frames) do
-			if w._shown and rawget(w, "data") and w._kind == "Button" and w.cells then
-				out[#out + 1] = w
-			end
-		end
-		return out
+		return rows_of(LazyPharmFrame)
 	end
 	local cov = R3.coverage
 	check(#cov.issues >= 2, "price issues: distinct items counted")
@@ -2440,18 +2486,17 @@ do
 	UI.OpenPriceIssues()
 	check(visibleView() == "report" and UI.viewIndex == nil and UI.filter == "prices" and LazyPharmDB.ui.section == "items", "price issues open the current Items report filtered")
 	local listed, showAll, whyPotion, whyShard = {}, nil, nil, nil
-	local prev
 	for _, r in ipairs(shownRows()) do
 		if r.data.row then
 			listed[#listed + 1] = r.data.itemID
+			if r.data.itemID == 3385 then
+				whyPotion = r.sub:GetText()
+			elseif r.data.itemID == 14344 then
+				whyShard = r.sub:GetText()
+			end
 		elseif r.data.showAll then
 			showAll = r
-		elseif prev and prev.data.itemID == 3385 then
-			whyPotion = r.cells[1]:GetText()
-		elseif prev and prev.data.itemID == 14344 then
-			whyShard = r.cells[1]:GetText()
 		end
-		prev = r
 	end
 	check(#listed == #cov.issues and showAll, "only price issues listed, with Show all")
 	check(whyPotion and whyPotion:find("Valued at Vendor") and whyPotion:find("vendor value available; AH price missing"), "fallback explained: " .. tostring(whyPotion))
@@ -2478,6 +2523,22 @@ do
 	end
 	check(UI.filter == nil and all == #M.Build(again).rows and all > #listed, "Show all returns to every item")
 	check(M.Current() == again and #again.events == events0, "filtering changes no recording state")
+	-- Overview's coverage fact: its notes on hover, a click to the price issues.
+	LazyPharmDB.ui.section = "overview"
+	UI.Refresh()
+	local covRow
+	for _, r in ipairs(shownRows()) do
+		if r.data.text == "Coverage" then
+			covRow = r
+		end
+	end
+	check(covRow and covRow.data.issues and plain(covRow.value:GetText()):find("notes?$") and tipOf(covRow):find("Unpriced items", 1, true),
+		"overview coverage: notes on hover")
+	covRow._scripts.OnLeave(covRow)
+	covRow._scripts.OnClick(covRow)
+	check(UI.filter == "prices" and LazyPharmDB.ui.section == "items" and UI.viewIndex == nil and #shownRows() == #M.Build(again).coverage.issues + 1,
+		"overview coverage opens the price issues")
+	UI.filter = nil
 	-- Old sessions without timed facts show recent pace as unavailable.
 	slash("")
 	local saved = again.recent
@@ -2826,11 +2887,11 @@ do
 	end
 	-- Report rows still shown (the fake reload leaves the row pool on the
 	-- first window's content).
+	-- The shown Overview row labelled `label`.
 	local function overviewValue(label)
-		for _, w in ipairs(frames) do
-			local d = rawget(w, "data")
-			if w._shown and d and d[1] == label then
-				return d[2]
+		for _, w in ipairs(rows_of(LazyPharmFrame)) do
+			if w.data.text == label then
+				return w
 			end
 		end
 	end
@@ -3363,7 +3424,7 @@ do
 	UI.Refresh()
 	found = nil
 	found = overviewValue("Pace trend (5m)")
-	check(found and found:find("unavailable"), "pace: a short stopped run shows unavailable in history")
+	check(found and plain(found.value:GetText()) == "n/a" and tipOf(found):find("History unavailable", 1, true), "pace: a short stopped run shows unavailable in history")
 	UI.viewIndex = nil
 	slash("")
 	-- Reload keeps the choices; closing the drawer restores Normal's size.
@@ -3914,34 +3975,31 @@ do
 	UIParent:SetSize(1920, 1080)
 	P._scripts.OnEvent(P, "DISPLAY_SIZE_CHANGED")
 
-	-- Report: wider viewport, overflow follows, size saved; no rebuild per step.
+	-- Report: a wider and taller window refits the cached list; size saved; no
+	-- rebuild per step.
 	UI.Show()
 	local F = LazyPharmFrame
 	check(F._w == 760 and F._h == 560 and F.grip._parent == F and F._bounds[1] == 760 and F._bounds[2] == 560, "resize: report at its default and minimum")
-	check(F.footer._points.RIGHT[4] <= -F.grip._w - 3, "resize: report footer clear of the grip")
+	local grip = boxOf(F.grip, F._w)
+	local list = boxOf(F.list, F._w)
+	check(list.y + F.list._h <= F._h - (F._h - grip.y) - 0 or list.y + F.list._h <= F._h - 15, "resize: list clear of the grip")
 	LazyPharmDB.ui.section = "items"
 	UI.Refresh()
-	check(F.hscroll:IsShown() and select(2, F.hscroll:GetMinMaxValues()) == F.content._w - UI.LAYOUT.view, "resize: items overflow at the default width")
-	F.hscroll:SetValue(100)
+	local rows0, nameW0 = #rows_of(F), rows_of(F)[1].name._w
 	b0 = builds
 	down(F.grip)
 	F:SetSize(1000, 700)
-	check(builds == b0 and UI.ViewWidth() == 1000 - 46 and not F.hscroll:IsShown() and F.scroll._hscroll == 0, "resize: wide report needs no sideways scroll")
+	local rows1 = #rows_of(F)
+	check(builds == b0 and UI.ViewWidth() == 1000 - 28 and F.list._w == 972 and rows_of(F)[1].name._w > nameW0 and rows1 >= rows0,
+		"resize: a larger report refits names and shows as many rows or more without a build")
 	F:SetSize(860, 700)
-	local over = select(2, F.hscroll:GetMinMaxValues())
-	check(builds == b0 and F.hscroll:IsShown() and over == F.content._w - (860 - 46) and F.hscroll:GetValue() <= over, "resize: overflow returns, offset clamped")
+	check(builds == b0 and F.list._w == 860 - 28, "resize: shrinking refits without a build")
 	up(F.grip)
 	check(LazyPharmDB.ui.size.w == 860 and LazyPharmDB.ui.size.h == 700 and LazyPharmDB.ui.point[1] == "TOPLEFT" and panel.standard.w == 310, "resize: report size saved alone")
 	LazyPharmDB.ui.section = "overview"
 	UI.Refresh()
-	check(F.content._w == 860 - 46 and not F.hscroll:IsShown(), "resize: overview fills the wider viewport")
-	for _, w in ipairs(frames) do
-		local d = rawget(w, "data")
-		if w._shown and d and d.kv and w.cells then
-			check(w.cells[2]._w == 860 - 46 - 220, "resize: key/value rows use the width")
-			break
-		end
-	end
+	local r1 = rows_of(F)[1]
+	check(r1._w == 860 - 28 - (F.bar:IsShown() and 10 or 0) and r1.value._point[4] + r1.value._w == r1._w, "resize: overview rows use the width")
 	F:Hide()
 	check(not UI.IsSizing(F), "resize: closing the report is clean")
 	UI.Show()
@@ -3988,18 +4046,20 @@ do
 	LazyPharmDB.ui.section = "items"
 	UI.OpenReport()
 	local row
-	for _, f in ipairs(frames) do
-		local d = rawget(f, "data")
-		if f._shown and d and d.row and d.row.itemID == 4304 then
+	for _, f in ipairs(rows_of(LazyPharmFrame)) do
+		if f.data.row and f.data.row.itemID == 4304 then
 			row = f
 		end
 	end
+	-- The hover's three rates, as one line.
 	local function rateLine()
+		local v = {}
 		for _, l in ipairs(GameTooltip._tipLines or {}) do
-			if l[1]:find("Gained/h", 1, true) then
-				return l[1]
+			if l[1] == "Gained/h" or l[1] == "Used/h" or l[1] == "Net/h" then
+				v[#v + 1] = l[2]
 			end
 		end
+		return #v == 3 and ("Gained/h %s, used/h %s, net/h %s"):format(v[1], v[2], v[3]) or nil
 	end
 	check(row ~= nil, "report hover: item row shown")
 	row._scripts.OnEnter(row)
@@ -4167,6 +4227,332 @@ do
 			and not m.source:IsShown() and rawget(m, "tip") == nil, "all loot: cleared row " .. i)
 	end
 	_G.Auctionator = auc
+end
+
+-- The report's own session icons and history navigation: they act on the
+-- latest session, keep a history view on its run by identity, and History
+-- stays reachable with no current run.
+do
+	local F = LazyPharmFrame
+	local function click(b)
+		b._scripts.OnClick(b)
+	end
+	local function sessionRows()
+		local out = {}
+		for _, r in ipairs(rows_of(F)) do
+			if r.data.session then
+				out[#out + 1] = r
+			end
+		end
+		return out
+	end
+	if M.Current() then
+		M.Stop()
+		M.Clear()
+	end
+	UI.filter = nil
+	LazyPharmDB.ui.section = "overview"
+	UI.OpenReport()
+	local nhist = #M.History()
+	check(M.Current() == nil and nhist >= 3 and reportStatus() == "idle" and plain(F.metaText:GetText()) == "No session", "report idle: no session, history kept")
+	check(F.start:IsEnabled() and F.start.tip[1] == "Start" and not F.stop:IsEnabled() and not F.clear:IsEnabled(), "report idle: Start only")
+	click(F.sessionsButton)
+	check(UI.sessions and #sessionRows() == nhist and F.sessionsButton._locked, "report idle: History lists every saved session")
+	click(F.live)
+	check(not UI.sessions and UI.viewIndex == nil, "report idle: Latest leaves History")
+	-- Step through history: older and newer are bounded.
+	click(F.older)
+	check(UI.viewIndex == 1 and F.newer:IsEnabled() and plain(F.metaText:GetText()):find("^History") and reportStatus() == "stopped", "report: Older opens the newest saved run")
+	UI.ViewHistory(nhist)
+	check(UI.viewIndex == nhist and not F.older:IsEnabled() and F.older.tip[2] == "No older session", "report: Older disabled at the oldest run")
+	click(F.older)
+	check(UI.viewIndex == nhist, "report: disabled Older stays put")
+	click(F.newer)
+	check(UI.viewIndex == nhist - 1, "report: Newer steps toward the latest")
+	UI.ViewHistory(1)
+	click(F.newer)
+	check(UI.viewIndex == nil and not F.newer:IsEnabled(), "report: Newer from the newest saved run returns to the latest")
+
+	-- Start, Pause, Resume, Stop and Clear from the report act on the latest run.
+	local builds0 = 0
+	UI.ViewHistory(2)
+	local viewed = M.History()[2]
+	click(F.start)
+	local cur = M.Current()
+	check(cur and cur.state == "recording" and #M.History() == nhist and UI.viewIndex == nil and reportStatus() == "recording"
+		and F.start.tip[1] == "Pause" and F.stop:IsEnabled() and F.clear:IsEnabled(), "report Start records a new latest session and shows it")
+	click(F.start)
+	check(cur.state == "paused" and reportStatus() == "paused" and F.start.tip[1] == "Resume", "report Pause")
+	click(F.start)
+	check(cur.state == "recording" and M.Current() == cur, "report Resume")
+	-- A history view keeps its run while the latest one is saved to history.
+	UI.ViewHistory(2)
+	check(M.History()[UI.viewIndex] == viewed and tipOf(F.clear):find("Acts on the latest session", 1, true), "report: history view, icons name the latest")
+	M.Stop()
+	M.Clear()
+	UI.Refresh()
+	check(UI.viewIndex == 3 and M.History()[UI.viewIndex] == viewed and #M.History() == nhist + 1, "report: history view stays on its run when a run is saved")
+	M.Start("Report icons")
+	cur = M.Current()
+	UI.Refresh()
+	check(M.History()[UI.viewIndex] == viewed and reportStatus() == "stopped" and F.start.tip[1] == "Pause", "report: a new latest run leaves the history view; icons follow the latest")
+	click(F.stop)
+	check(cur.state == "stopped" and UI.viewIndex == nil and M.Current() == cur and reportStatus() == "stopped" and F.start.tip[1] == "Start"
+		and not F.stop:IsEnabled() and F.clear:IsEnabled(), "report Stop freezes the latest run and shows it")
+	local net = M.Build(cur).net
+	click(F.clear)
+	check(M.Current() == nil and M.History()[1] == cur and #M.History() == nhist + 2 and cur.summary and M.Build(cur).net == net
+		and UI.viewIndex == nil and reportStatus() == "idle", "report Clear saves the run to history and returns to idle")
+	click(F.sessionsButton)
+	local rows = sessionRows()
+	check(#rows == nhist + 2 and rows[1].data.session == cur, "report: History after Clear lists the cleared run first")
+	click(rows[1])
+	check(UI.viewIndex == 1 and not UI.sessions and plain(F.metaText:GetText()):find("Report icons", 1, true), "report: a History row opens that exact run")
+
+	-- Items lists every flow, not only acquisitions: purchases used up,
+	-- transfers and opening stock used.
+	UI.Select(nil)
+	M.Start("Flows")
+	cur = M.Current()
+	cur:In(2589, 4, "ah-purchase", { at = clock })
+	cur:Out(2589, 4, "craft-input", { at = clock })
+	cur:In(4304, 2, "bank", { at = clock })
+	cur:Out(3385, 1, "consumed", { at = clock })
+	LazyPharmDB.ui.section = "items"
+	UI.Refresh()
+	local byID = {}
+	for _, e in ipairs(UI.Sections.items(M.Build(cur)).lines) do
+		if e.itemID then
+			byID[e.itemID] = e
+		end
+	end
+	local acquired = {}
+	for _, e in ipairs(ns.Report.Acquired(M.Build(cur))) do
+		acquired[e.itemID] = true
+	end
+	check(byID[2589] and byID[2589].qty[1] == "+4 -4" and byID[4304] and byID[4304].qty[1] == "+2" and byID[3385] and byID[3385].qty[1] == "-1"
+		and not acquired[2589] and not acquired[4304] and not acquired[3385], "report Items: bought-and-used, transfer and opening-stock flows listed")
+	local tip = {}
+	for i, l in ipairs(byID[2589].tip()) do
+		tip[i] = plain(type(l) == "table" and (l[1] .. "\t" .. tostring(l[2])) or l)
+	end
+	tip = table.concat(tip, "\n")
+	check(tip:find("  AH purchase\t4", 1, true) and tip:find("  Crafting input\t4", 1, true) and not tip:find("Acquired", 1, true),
+		"report Items: purchase hover names its flows, no acquired value")
+	M.Stop()
+	M.Clear()
+end
+
+-- A long list: a small pool of rows reaches the last of over 400 entries by
+-- bar and wheel; scrolling and resizing build nothing; reused rows carry
+-- their own entry; an open hover follows, freezes and closes cleanly.
+do
+	local F = LazyPharmFrame
+	UI.OpenReport()
+	M.Start("Long list")
+	local cur = M.Current()
+	for i = 1, 450 do
+		cur:In(900000 + i, 1, "loot", { at = clock })
+	end
+	cur:In(4304, 3, "loot", { at = clock })
+	LazyPharmDB.ui.section = "items"
+	UI.Refresh()
+	local realBuild, builds = M.Build, 0
+	M.Build = function(...)
+		builds = builds + 1
+		return realBuild(...)
+	end
+	local lines = UI.Sections.items(realBuild(cur)).lines
+	local rows = rows_of(F)
+	local pool = #rows
+	check(#lines == 451 and pool >= 20 and pool <= math.ceil(F.list._h / 16) + 1 and F.bar:IsShown(), "long list: a pool of rows for 451 entries: " .. pool)
+	local _, max = F.bar:GetMinMaxValues()
+	F.bar:SetValue(max)
+	rows = rows_of(F)
+	local last = rows[#rows]
+	check(builds == 0 and last.data.key == lines[#lines].key and #rows == pool, "long list: the bar reaches the last entry, no build")
+	check(tipOf(last):find(lines[#lines].text, 1, true) and last.name:GetText() == lines[#lines].text and not last.src:IsShown(),
+		"long list: a reused row carries its own entry, hover and no stale source icon")
+	last._scripts.OnLeave(last)
+	rows[1]._scripts.OnMouseWheel(rows[1], 1)
+	check(builds == 0 and rows_of(F)[1].data.key == lines[max - 2].key, "long list: the wheel scrolls back")
+	F.bar:SetValue(100)
+	local key = rows_of(F)[1].data.key
+	cur:In(900300, 5, "loot", { at = clock })
+	M.Build = realBuild
+	UI.Refresh()
+	check(rows_of(F)[1].data.key == key, "long list: a live rerank keeps the first entry shown")
+	M.Build = function(...)
+		builds = builds + 1
+		return realBuild(...)
+	end
+	builds = 0
+	F.grip._scripts.OnMouseDown(F.grip, "LeftButton")
+	F:SetSize(900, 760)
+	check(builds == 0 and #rows_of(F) > pool and rows_of(F)[1].data.key == key, "long list: a taller window shows more entries, no build")
+	F.grip._scripts.OnMouseUp(F.grip, "LeftButton")
+	F.grip._scripts.OnMouseUp(F.grip, "RightButton")
+	LazyPharmDB.ui.section = "overview"
+	M.Build = realBuild
+	UI.Refresh()
+	check(rows_of(F)[1].data.key == "wallet" and not F.bar:IsShown() or F.bar:GetValue() == 0, "long list: another section starts at the top")
+	-- Hover lifecycle: follows live values, freezes while paused or stopped,
+	-- closes with its row, never closes another owner's tooltip.
+	LazyPharmDB.ui.section = "items"
+	UI.Refresh()
+	local row = rows_of(F)[1]
+	row._scripts.OnEnter(row)
+	local before = tipOf(row)
+	M.Pause()
+	UI.Refresh()
+	local paused = tipOf(row)
+	tick(3)
+	UI.Refresh()
+	check(GameTooltip:IsOwned(row) and tipOf(row) == paused, "long list: an open hover stands still while paused")
+	M.Resume()
+	M.Stop()
+	UI.Refresh()
+	local stopped = tipOf(row)
+	tick(3)
+	UI.Refresh()
+	check(GameTooltip:IsOwned(row) and tipOf(row) == stopped and before ~= nil, "long list: an open hover stands still once stopped")
+	M.Clear()
+	UI.Refresh()
+	check(not GameTooltip:IsOwned(row) and row.data.kind == "note" and #rows_of(F) == 1, "long list: Clear closes the hover with its row")
+	local other = UIParent
+	GameTooltip:SetOwner(other)
+	GameTooltip:Show()
+	UI.Refresh()
+	F:Hide()
+	check(GameTooltip:IsOwned(other), "report: another owner's tooltip is left alone")
+	GameTooltip:Hide()
+	-- Hidden, the report does no work.
+	M.Start("Quiet")
+	Panel.Hide(true)
+	M.Build = function(...)
+		builds = builds + 1
+		return realBuild(...)
+	end
+	builds = 0
+	tick(5)
+	check(builds == 0 and not Panel.IsShown() and not F:IsShown(), "report: hidden report builds nothing")
+	M.Build = realBuild
+	M.Stop()
+	M.Clear()
+	-- History after a reload with no current run.
+	fire("PLAYER_LOGOUT")
+	fire("ADDON_LOADED", "LazyPharm")
+	fire("PLAYER_LOGIN")
+	UI.Show()
+	UI.ShowSessions(true)
+	local n = 0
+	for _, r in ipairs(rows_of(LazyPharmFrame)) do
+		n = n + (r.data.session and 1 or 0)
+	end
+	check(M.Current() == nil and n == #M.History() and n > 0, "report: History after reload with no current run")
+	LazyPharmFrame:Hide()
+end
+
+-- Session icons pressed while History is listed return to the latest report.
+-- Shortened amounts keep their exact text on hover, beside a row's own hover
+-- lines or as the whole hover, and follow a resize.
+do
+	local F = LazyPharmFrame
+	local function click(b)
+		b._scripts.OnClick(b)
+	end
+	if M.Current() then
+		M.Stop()
+		M.Clear()
+	end
+	UI.filter = nil
+	LazyPharmDB.ui.section = "overview"
+	UI.OpenReport()
+	local nhist = #M.History()
+	local steps = {
+		{ "Start", "recording" }, { "Pause", "paused" }, { "Resume", "recording" }, { "Stop", "stopped" }, { "Clear", nil },
+	}
+	for _, st in ipairs(steps) do
+		UI.ShowSessions(true)
+		local b = (st[1] == "Stop" and F.stop) or (st[1] == "Clear" and F.clear) or F.start
+		click(b)
+		local cur = M.Current()
+		check(not UI.sessions and not F.sessionsButton._locked and not F.title:GetText():find("Sessions", 1, true) and UI.viewIndex == nil
+			and (cur and cur.state) == st[2] and reportStatus() == (st[2] or "idle"), "History " .. st[1] .. " returns to the latest report")
+	end
+	check(#M.History() == nhist + 1, "History actions saved the run once")
+
+	-- A huge vendor sale among many cash categories: shortened beside the bar.
+	M.Start("Exact amounts")
+	local cur = M.Current()
+	local v = 1234567890123456
+	cur:Money(v, "vendor-sale", time())
+	for i = 1, 30 do
+		cur:Money(1, "smoke-" .. i, time())
+	end
+	cur:Money(v, "loot", time())
+	LazyPharmDB.ui.section = "gold"
+	UI.Refresh()
+	local _, last = F.bar:GetMinMaxValues()
+	F.bar:SetValue(last)
+	local function rowOf(key)
+		for _, r in ipairs(rows_of(F)) do
+			if r.data.key == key then
+				return r
+			end
+		end
+	end
+	local exact = plain(ns.Money.Format(v, { sign = true }))
+	local sale = rowOf("Cash invendor-sale")
+	local hover = sale and tipOf(sale) or ""
+	check(sale and plain(sale.value:GetText()) ~= exact and hover:find("Actual cash", 1, true) and hover:find("\nVendor sales\t" .. exact, 1, true),
+		"shortened amount: exact value after the row's own hover: " .. hover)
+	_, last = F.bar:GetMinMaxValues()
+	F.bar:SetValue(0)
+	local coins = rowOf("Cash inloot")
+	hover = coins and tipOf(coins) or ""
+	check(coins and plain(coins.value:GetText()) ~= exact and hover == "Coins looted\nCoins looted\t" .. exact, "shortened amount: exact value as the whole hover: " .. hover)
+	-- A wider window shows the exact amount; the open hover drops the extra line.
+	sale = rowOf("Cash invendor-sale") or coins
+	sale._scripts.OnEnter(sale)
+	F.grip._scripts.OnMouseDown(F.grip, "LeftButton")
+	F:SetSize(1600, 560)
+	F.grip._scripts.OnMouseUp(F.grip, "LeftButton")
+	local function lines()
+		local out = {}
+		for i, l in ipairs(GameTooltip._tipLines or {}) do
+			out[i] = plain(l[2] and (l[1] .. "\t" .. l[2]) or l[1])
+		end
+		return table.concat(out, "\n")
+	end
+	check(plain(sale.value:GetText()) == exact and (not GameTooltip:IsOwned(sale) or not lines():find(exact, 1, true)),
+		"shortened amount: an open hover follows the resize: " .. lines())
+	F.grip._scripts.OnMouseUp(F.grip, "RightButton")
+	GameTooltip:Hide()
+
+	-- A range keeps both endpoints on hover; quantities and per-hour amounts are named.
+	local gold = UI.Sections.gold
+	UI.Sections.gold = function()
+		return {
+			cols = { qty = 20, value = 60, value2 = 60 },
+			names = { qty = "Farmed", value2 = "Per hour" },
+			lines = {
+				{ kind = "item", key = "r", itemID = 4304, text = "Range", qty = { "123456", "123k" }, value = { "1111111 low – 9999999 high", "1M – 10M" },
+					value2 = { "+5555555555555/h", "+5.6T/h" } },
+			},
+		}
+	end
+	UI.Refresh()
+	local r = rows_of(F)[1]
+	hover = tipOf(r)
+	check(plain(r.value:GetText()) == "1M – 10M" and hover:find("\nAmount\t1111111 low – 9999999 high", 1, true) and hover:find("\nFarmed\t123456", 1, true)
+		and hover:find("\nPer hour\t+5555555555555/h", 1, true), "shortened range, quantity and rate: exact on hover: " .. hover)
+	r._scripts.OnLeave(r)
+	UI.Sections.gold = gold
+	LazyPharmDB.ui.section = "overview"
+	M.Stop()
+	M.Clear()
+	F:Hide()
 end
 
 -- A newer saved schema disables recording without touching data.
