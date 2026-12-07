@@ -1404,6 +1404,117 @@ test("expected DE value of rare gear; old lots keep their recorded basis", funct
 	near(R.byID[RING].contribution, Money.Net(3000, 500) + Money.Net(500, 500), "old lot not re-optimized")
 end)
 
+-- The AH cut is retired: new pickups capture an explicit zero and use full
+-- quotes. Lots recorded with a cut keep it.
+local FULL = { feeBps = 0, feeSource = "none" } -- Main.Env's pricing policy
+
+test("retired AH cut: full AH and DE quotes, still checked for data problems", function()
+	local B = ns.Valuation.Best
+	local function q(unit, age)
+		return { unit = unit, ageDays = age or 0 }
+	end
+	local b = B({ info = INFO[LEATHER], vend = 9800, ah = q(10000), feeBps = 0, maxAgeDays = 3 })
+	eq(b.route .. "/" .. b.unit .. "/" .. b.st, "AH/10000/ok", "1g quote beats 98s vendor at full value")
+	b = B({ info = INFO[LEATHER], vend = 9800, ah = q(10000), feeBps = 500, maxAgeDays = 3 })
+	eq(b.route .. "/" .. b.unit, "Vendor/9800", "an old 5% lot would have chosen Vendor")
+	b = B({ info = INFO[LEATHER], vend = 9800, ah = q(10000, 5), feeBps = 0, maxAgeDays = 3 })
+	eq(b.route .. "/" .. b.st, "AH/stale", "a stale quote is still marked stale")
+	b = B({ info = INFO[LEATHER], feeBps = 0, maxAgeDays = 3 })
+	eq(b.route .. "/" .. b.gap, "Vendor/AH", "a missing quote is still a gap")
+	-- Disenchant model: known zero is not an assumed or unknown cut.
+	local rule = Rules.ForItem({ itemID = RING, quality = INFO[RING].quality, itemLevel = INFO[RING].itemLevel, classID = INFO[RING].classID,
+		subclassID = INFO[RING].subclassID, equipLoc = INFO[RING].equipLoc, bindType = INFO[RING].bindType })
+	local d = ns.Valuation.Disenchant(rule, { [M.LARGE_RADIANT] = q(3000) }, { feeBps = 0, feeSource = "none", maxAgeDays = 3 })
+	check(d.status == "ok" and d.netExp == 3000 and d.netMin == 3000 and d.netExp == d.grossExp, "DE materials at full quote, status ok")
+	local quotes = { [LEATHER] = 1000, [RING] = 500, [SWORD] = 3000, [M.LARGE_RADIANT] = 3000, [M.ILLUSION_DUST] = 4000, [M.GREATER_ETERNAL] = 8000, [M.LARGE_BRILLIANT] = 10000 }
+	local e = env(quotes, nil, FULL)
+	local v = Report.PickupValue(RING, INFO[RING], e.quote(RING), e, true)
+	check(v.route == "DE" and v.deBasis == "expected" and v.unit == 3000 and v.deExp == 3000 and v.st == "ok" and v.deSt == "ok",
+		"expected DE value: one Large Radiant Shard at 3000")
+	check(v.feeBps == 0 and v.feeSource == "none", "the zero is captured with the pickup")
+	v = Report.PickupValue(SWORD, INFO[SWORD], e.quote(SWORD), e, true)
+	check(v.route == "DE" and v.deBasis == "range" and v.unit == 4000 and v.deMin == 4000 and v.deSt == "ok" and v.why == "DE range low end",
+		"unknown odds: the low end, one Illusion Dust at 4000")
+	v = Report.PickupValue(LEATHER, INFO[LEATHER], e.quote(LEATHER), e, false)
+	check(v.route == "AH" and v.unit == 1000 and v.st == "ok" and v.why == nil, "intact AH at the full quote")
+end)
+
+test("retired AH cut: mixed old and new lots keep their own values", function()
+	local quotes = { [LEATHER] = 1000 }
+	local s, o = fresh()
+	local policy = {}
+	o.valuer = function(id)
+		local e = env(quotes, nil, policy)
+		return Report.PickupValue(id, INFO[id], e.quote(id), e, false)
+	end
+	loot(o, s, LEATHER, 1, "old", 1) -- recorded with the old 5% cut
+	-- An old pickup whose item data had not loaded: its route is decided later.
+	local old = env(quotes, nil, {})
+	s:In(LEATHER, 1, "loot", { at = 2, val = Report.PickupValue(LEATHER, nil, old.quote(LEATHER), old, false) })
+	policy = FULL
+	loot(o, s, LEATHER, 1, "new", 3)
+	local fresh_ = env(quotes, nil, FULL)
+	s:In(LEATHER, 1, "loot", { at = 4, val = Report.PickupValue(LEATHER, nil, fresh_.quote(LEATHER), fresh_, false) })
+	local lots = s.items[LEATHER].lots
+	check(lots[1].val.feeBps == 500 and lots[1].val.unit == 950 and lots[2].val.feeBps == 500 and lots[2].val.route == nil
+		and lots[3].val.feeBps == 0 and lots[3].val.unit == 1000 and lots[4].val.feeBps == 0 and lots[4].val.route == nil, "each lot keeps its basis")
+	local function acquired(e)
+		local R = Report.Build(s, e)
+		return R.byID[LEATHER].contribution, Report.Acquired(R)[1].value
+	end
+	local c, a = acquired(env(quotes, nil, FULL))
+	check(c == 950 + 950 + 1000 + 1000 and a == c, "pending lots decided by their own pickup cut: 1g90s + 2g")
+	quotes[LEATHER] = 1
+	local c2, a2 = acquired(env(quotes, nil, { feeBps = 2000 }))
+	check(c2 == c and a2 == a, "later quotes and env fees reprice nothing")
+	-- Uses take the oldest copies first, at their own values.
+	s:Out(LEATHER, 1, "consumed", { at = 5 })
+	local R = Report.Build(s, env(quotes, nil, FULL))
+	check(R.byID[LEATHER].contribution == 950 + 1000 + 1000 and Report.Acquired(R)[1].value == c, "the old 95c copy is used first; acquired keeps all four")
+	-- Stop freezes the lookups; the snapshot records the policy it was taken under.
+	s:Stop(10)
+	s.snapshot = Report.Snapshot(s, env(quotes, nil, FULL))
+	local frozen = Report.SnapshotEnv(s.snapshot, 20)
+	check(frozen.feeBps == 0 and frozen.feeSource == "none", "snapshot keeps the zero")
+	eq(Report.Build(s, frozen).net, R.net, "stopped report unchanged")
+	local legacy = Report.SnapshotEnv({ items = {}, quotes = {}, linkQuotes = {}, feeBps = 500, feeSource = "assumed", maxAgeDays = 3 }, 20)
+	check(legacy.feeBps == 500 and legacy.feeSource == "assumed", "an older snapshot keeps its recorded cut")
+	checkReplay(s, "mixed fee lots")
+end)
+
+test("retired AH cut: a saved legacy run without a fee setting keeps the old 5% default on reload", function()
+	local s = fresh()
+	s.valuation = nil -- recorded before best-route valuation
+	s:In(LEATHER, 1, "loot", { at = 1, val = { ah = 1000, ahAge = 0, vend = 150 } })
+	-- The old build filled a missing saved fee with its 5% default.
+	eq(Report.Build(s, env({ [LEATHER] = 1000 }, nil, { feeBps = 500 })).byID[LEATHER].contribution, 950, "the old build: 5% off")
+	local saved = { schema = 2, settings = { maxAgeDays = 3 }, chars = { k = { current = s, history = {} } } }
+	for load = 1, 2 do
+		local db = Store.Normalize(saved)
+		local cur = Store.Char(db, "k").current
+		local e = env({ [LEATHER] = 1000 }, nil, { feeBps = 0, feeSource = "none", legacyFeeBps = db.settings.legacyFeeBps })
+		eq(Report.Build(cur, e).byID[LEATHER].contribution, 950, "reload " .. load .. ": the recorded 950 is kept")
+		eq(Report.PickupValue(LEATHER, INFO[LEATHER], e.quote(LEATHER), e, false).unit, 1000, "reload " .. load .. ": a new pickup is unreduced")
+		saved = db
+	end
+end)
+
+test("retired AH cut: lots that never captured a fee keep the old setting", function()
+	local s = fresh()
+	s.valuation = nil -- recorded before best-route valuation
+	s:In(LEATHER, 1, "loot", { at = 1, val = { ah = 1000, ahAge = 0, vend = 150 } })
+	local old = env({ [LEATHER] = 1000 }, nil, { feeBps = 1000 })
+	local now = env({ [LEATHER] = 1000 }, nil, { feeBps = 0, feeSource = "none", legacyFeeBps = 1000 })
+	eq(Report.Build(s, old).byID[LEATHER].contribution, 900, "the old build: 10% off")
+	eq(Report.Build(s, now).byID[LEATHER].contribution, 900, "retiring the setting keeps it for this lot")
+	s:Stop(5)
+	s.snapshot = Report.Snapshot(s, now)
+	eq(Report.Build(s, Report.SnapshotEnv(s.snapshot, 9)).byID[LEATHER].contribution, 900, "and Stop freezes it")
+	local older = { items = { [LEATHER] = { info = INFO[LEATHER] } }, quotes = {}, linkQuotes = {}, feeBps = 700, feeSource = "user", maxAgeDays = 3 }
+	eq(Report.SnapshotEnv(older, 9).legacyFeeBps, nil, "an older snapshot has only its feeBps, used as before")
+	eq(Report.Build(s, Report.SnapshotEnv(older, 9)).byID[LEATHER].contribution, 930, "an older snapshot's cut still applies")
+end)
+
 test("mining and herbalism session: per-item rates and one combined net per hour", function()
 	local quotes = { [ORE] = 600, [HERB] = 300, [GEM] = 2000 }
 	local s, o = fresh({ [POTION] = 2 }, 10000)
@@ -2212,40 +2323,49 @@ end)
 
 -- 16. Settings: validated price edits and panel view preference
 test("price edits", function()
-	local saved = { feeBps = 500, feeSource = "assumed", maxAgeDays = 3 }
+	local saved = { maxAgeDays = 3 }
 	local function propose(draft)
-		local before = { saved.feeBps, saved.feeSource, saved.maxAgeDays }
 		local p, errs = Store.ProposePrices(saved, draft)
-		check(saved.feeBps == before[1] and saved.feeSource == before[2] and saved.maxAgeDays == before[3], "proposing never mutates")
+		eq(saved.maxAgeDays, 3, "proposing never mutates")
 		return p, errs
 	end
-	local p = propose({})
-	check(p.feeBps == 500 and p.feeSource == "assumed" and p.maxAgeDays == 3, "unchanged form keeps everything, including the assumed source")
-	p = propose({ fee = "5", age = "3" })
-	eq(p.feeSource, "assumed", "same fee typed again keeps the assumed source")
-	p = propose({ fee = "7.25" })
-	check(p.feeBps == 725 and p.feeSource == "user" and p.maxAgeDays == 3, "changed fee is user-set; age untouched")
-	eq(propose({ fee = " 7.255 " }).feeBps, 726, "rounded to basis points")
-	eq(propose({ fee = "0" }).feeBps, 0, "zero fee allowed")
-	eq(propose({ fee = "50%" }).feeBps, 5000, "50% allowed, trailing % accepted")
-	eq(propose({ fee = "5", feeSource = "user" }).feeSource, "user", "explicit source (slash /lph fee) confirms an unchanged fee")
-	eq(propose({ fee = "5", feeSource = "assumed" }).feeSource, "assumed", "defaults restore the assumed source")
-	p = propose({ age = "0" })
-	check(p.maxAgeDays == 0 and p.feeSource == "assumed", "zero days allowed; unrelated change keeps the fee source")
+	eq(propose({}).maxAgeDays, 3, "unchanged form keeps the age")
+	eq(propose({ age = "0" }).maxAgeDays, 0, "zero days allowed")
 	eq(propose({ age = "1.5" }).maxAgeDays, 1.5, "fractional days kept")
-	for _, bad in ipairs({ "", " ", "abc", "-0.01", "50.01", "nan", "inf", "-inf", "1e999", "5 5" }) do
-		local q, errs = propose({ fee = bad, age = "2" })
-		check(q == nil and errs.fee and not errs.age, "invalid fee rejected, nothing proposed: " .. bad)
-	end
 	for _, bad in ipairs({ "", "x", "-1", "nan", "inf", "1e999" }) do
-		local q, errs = propose({ fee = "7", age = bad })
-		check(q == nil and errs.age and not errs.fee, "invalid age rejected, valid fee not proposed alone: " .. bad)
+		local q, errs = propose({ age = bad })
+		check(q == nil and errs.age, "invalid age rejected, nothing proposed: " .. bad)
 	end
-	local q, errs = propose({ fee = "x", age = "y" })
-	check(q == nil and errs.fee and errs.age, "both errors reported")
-	local s2 = { feeBps = 900, feeSource = "user", maxAgeDays = 6 }
-	Store.ApplyPrices(s2, Store.ProposePrices(s2, { age = "2" }))
-	check(s2.feeBps == 900 and s2.feeSource == "user" and s2.maxAgeDays == 2, "applying keeps untouched fields")
+	-- A retired fee draft cannot bring the cut back.
+	local p = propose({ fee = "7", feeSource = "user", age = "2" })
+	check(p.maxAgeDays == 2 and p.feeBps == nil and p.feeSource == nil, "a fee draft is ignored")
+	local s2 = { maxAgeDays = 6 }
+	Store.ApplyPrices(s2, propose({ fee = "9" }))
+	check(s2.maxAgeDays == 3 and s2.feeBps == nil and s2.feeSource == nil, "applying writes only the age")
+end)
+
+test("retired AH cut: saved settings normalize to one policy", function()
+	for _, case in ipairs({
+		{ name = "fresh install", legacy = 500, legacySource = "assumed" },
+		{ name = "old default", settings = { feeBps = 500, feeSource = "assumed", maxAgeDays = 3 }, legacy = 500, legacySource = "assumed" },
+		{ name = "custom 10%", settings = { feeBps = 1000, feeSource = "user", maxAgeDays = 2 }, legacy = 1000, legacySource = "user" },
+		{ name = "malformed", settings = { feeBps = "x", feeSource = 7, maxAgeDays = 2 }, legacy = 500, legacySource = "assumed" },
+		{ name = "fee missing", settings = { maxAgeDays = 2 }, legacy = 500, legacySource = "assumed" },
+		{ name = "migrated 10%", settings = { maxAgeDays = 2, legacyFeeBps = 1000, legacyFeeSource = "user" }, legacy = 1000, legacySource = "user" },
+		{ name = "migrated, corrupt", settings = { maxAgeDays = 2, legacyFeeBps = -1, legacyFeeSource = "user" }, legacy = 500, legacySource = "assumed" },
+	}) do
+		local db = Store.Normalize({ settings = case.settings })
+		local st = db.settings
+		check(st.feeBps == nil and st.feeSource == nil, case.name .. ": no saved cut")
+		check(st.legacyFeeBps == case.legacy and st.legacyFeeSource == case.legacySource, case.name .. ": legacy basis " .. tostring(st.legacyFeeBps))
+		eq(st.maxAgeDays, case.settings and case.settings.maxAgeDays or 3, case.name .. ": age kept")
+		local again = Store.Normalize(db).settings
+		check(again.feeBps == nil and again.maxAgeDays == st.maxAgeDays and again.legacyFeeBps == case.legacy, case.name .. ": reload is stable")
+	end
+	check(Store.DEFAULT_SETTINGS.feeBps == nil and Store.DEFAULT_SETTINGS.feeSource == nil, "defaults hold no cut")
+	local future = { schema = 99, settings = { feeBps = 1000, feeSource = "user" } }
+	local db, ro = Store.Normalize(future)
+	check(ro and db.settings.feeBps == 1000 and db.settings.feeSource == "user", "a newer schema keeps its settings untouched")
 end)
 
 test("panel view preference", function()

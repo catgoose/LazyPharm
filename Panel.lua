@@ -26,20 +26,23 @@ local MINI_ICON, NORMAL_ICON = 20, 24 -- session icons: the same set, smaller on
 local ICON_GAP = 4
 local FOOTER_H = 32 -- the control row and its margins; Normal's body or the graph ends above it
 -- Items: one unlabelled line per item: the icon, name and acquired count,
--- then the source icon beside the quieter unit amount and its "ea", a dot and
--- the total at the right. The parts fit the narrowest Normal beside the scroll
--- bar: 300 - 20 - 10 = ROW_MIN. Wider rows give the name NAME_GROW more, then
--- the amounts up to MONEY_GROW each, then the name the rest. Row height never
--- changes.
+-- then the item's acquired value per hour at the right.
+-- The parts fit the narrowest Normal beside the scroll bar: 300 - 20 - 10 =
+-- ROW_MIN. Wider rows give the name NAME_GROW more, then the rate up to
+-- MONEY_GROW, then the name the rest. Row height never changes.
 local ITEM_STEP = 17
-local ICON_W, NAME_MIN, NAME_GAP = 18, 106, 4 -- the icon and its gap; the name and count
-local EACH_W, TOTAL_W = 46, 58 -- the unit and total amounts
-local EA_W, SEP_W = 16, 8 -- "ea" after the unit amount, with its gap; the dot
+local ICON_W, NAME_MIN, NAME_GAP = 18, 184, 4 -- the icon and its gap; the name and count
+local RATE_W = 64 -- the rate; its shortest form fits (">999T" with coin, "/h" and "*")
 local COUNT_GAP, COUNT_MAX = 4, 44 -- the count after the name; longer counts shorten
-local SRC_SIZE, SRC_W = 12, 14 -- the source icon and its gap, left of the unit amount
-local ROW_MIN = ICON_W + NAME_MIN + NAME_GAP + SRC_W + EACH_W + EA_W + SEP_W + TOTAL_W
+local ROW_MIN = ICON_W + NAME_MIN + NAME_GAP + RATE_W
 local NAME_GROW, MONEY_GROW = 100, 60
-local UNIT_RGB = { 0.75, 0.75, 0.75 } -- the unit amount, quieter than the total
+-- Each row's share bar: its length is the item's share of the list's known
+-- acquired value; its hue runs from yellow (the baseline, never bad) to green
+-- by barSignal(). Slightly lighter to the right but never fading out, so its
+-- end stays visible; the opacity never depends on the hue.
+local SHARE_YELLOW, SHARE_GREEN = { 0.95, 0.78, 0.20 }, { 0.25, 0.85, 0.35 }
+local SHARE_ALPHA, SHARE_FADE, SHARE_SOLID = 0.32, 0.20, 0.26 -- left, right; without a gradient
+local STANDOUT = 4 -- a unit value this many times the session's average is fully green
 local MORE_H = 14 -- the list's range line, shown when not every item fits
 local SCROLL_W = 10 -- the list's scroll bar and its gap
 local HERO_Y, HERO_H = -28, 34 -- Normal's hero: labels over amounts, below the header
@@ -882,24 +885,23 @@ end
 -- Texts of a captured amount for a list cell, exact first, then shorter ones:
 -- rounded to silver, then one coin with a short number. Compact amounts are
 -- assumed rounded; the hover has the exact amount. A known zero shows zero, a tiny
--- estimate "<1c", an unpriced amount "?". `partial` marks a known subtotal or
--- its average. The last text is short enough for the narrowest cell.
-local function moneyTexts(v, partial)
+-- estimate "<1c", an unpriced amount "?". The last text is short enough for
+-- the narrowest cell.
+local function moneyTexts(v)
 	if v == nil or v ~= v then
 		return { Money.Colorize("?", "unknown") }
 	end
-	local mark = partial and Money.Colorize("*", "risk") or ""
 	if v > 0 and v < 0.5 then
-		return { "<" .. Money.Format(1) .. mark }
+		return { "<" .. Money.Format(1) }
 	end
 	local exact = Money.Round(v)
-	local out = { Money.Format(v) .. mark }
+	local out = { Money.Format(v) }
 	if exact == 0 then
 		return out
 	end
 	if v >= 10000 then
 		local r = Money.Round(v / 100) * 100
-		out[#out + 1] = Money.Format(r) .. mark
+		out[#out + 1] = Money.Format(r)
 	end
 	local sign, a = v < 0 and "-" or "", math.abs(exact)
 	local unit, coin = 1, Money.COPPER_ICON
@@ -909,7 +911,24 @@ local function moneyTexts(v, partial)
 		unit, coin = 100, Money.SILVER_ICON
 	end
 	for _, n in ipairs(shortNumbers(a / unit)) do
-		out[#out + 1] = sign .. n[1] .. coin .. mark
+		out[#out + 1] = sign .. n[1] .. coin
+	end
+	return out
+end
+
+-- An item's captured acquired value per hour for its list cell, as
+-- moneyTexts() with "/h": "?" unpriced, pending for R's run before it has
+-- active time.
+local function valueRateTexts(e, R)
+	if e.value == nil then
+		return { Money.Colorize("?", "unknown") }
+	elseif e.valuePerHour == nil then
+		return { F.pending(R) }
+	end
+	local mark = e.unknown > 0 and Money.Colorize("*", "risk") or ""
+	local out = moneyTexts(e.valuePerHour)
+	for i, t in ipairs(out) do
+		out[i] = t .. "/h" .. mark
 	end
 	return out
 end
@@ -948,12 +967,13 @@ local function itemSources(e)
 	return out
 end
 
--- An item row's hover: its full name and exact figures. Each is the average
+-- An item row's hover: its full name and exact figures, plus share, its
+-- shareLine(), when given. Each is the average
 -- over priced copies when their captured values differ; a partly priced item
 -- says how many copies are counted. The source names the valuation of the
 -- priced copies, with each source's copies when there are several. Pricing
 -- details are in the Items report.
-local function itemTip(e, R)
+local function itemTip(e, R, share)
 	local tip = { e.name, { "Acquired", tostring(e.qty) }, { "Items/h", rateText(e.perHour, R) } }
 	if e.value == nil then
 		local none = Money.Colorize("Unpriced", "unknown")
@@ -966,6 +986,9 @@ local function itemTip(e, R)
 	tip[#tip + 1] = { e.row.acquiredVaried and "Avg each" or "Each", Money.Format(e.unit) }
 	tip[#tip + 1] = { "Total", Money.Format(e.value) .. mark }
 	tip[#tip + 1] = { "Value/h", F.goldRate(e.valuePerHour, R) .. mark }
+	if share then
+		tip[#tip + 1] = share
+	end
 	local sources = itemSources(e)
 	if #sources == 1 then
 		tip[#tip + 1] = { "Source", sources[1][1].name }
@@ -985,6 +1008,76 @@ local items = {} -- the acquired-item list Normal shows
 local itemsLive = false -- whether a session is shown (an empty list then says so)
 local itemsOf -- the session the list shows
 local itemsR -- the report it came from
+local itemsKnown = 0 -- the list's known acquired value: the shares' denominator
+local itemsPartial = false -- whether any listed copy is unpriced
+local itemsTint = {} -- [entry] = its bar's color, from showItems()
+
+-- A share bar: a texture behind row m's icons and text, hidden until
+-- paintBar() colors it.
+local function shareBar(m)
+	local t = m:CreateTexture(nil, "BACKGROUND")
+	t:SetPoint("TOPLEFT", m, "TOPLEFT", 0, 0)
+	t:SetHeight(ITEM_STEP - 1)
+	t:Hide()
+	return t
+end
+
+-- Colors share bar t rgb: a gradient where the client draws gradients, else a
+-- solid fill of similar strength. The base is reset to white first so an
+-- earlier row's tint never carries over; an unchanged color is left alone.
+local function paintBar(t, rgb)
+	local r, g, b = rgb[1], rgb[2], rgb[3]
+	local was = t.shareRGB
+	if type(was) == "table" and was[1] == r and was[2] == g and was[3] == b then
+		return
+	end
+	t.shareRGB = rgb
+	t:SetColorTexture(1, 1, 1, 1)
+	local ok = false
+	if t.SetGradientAlpha then
+		ok = pcall(t.SetGradientAlpha, t, "HORIZONTAL", r, g, b, SHARE_ALPHA, r, g, b, SHARE_FADE)
+	elseif t.SetGradient and type(CreateColor) == "function" then
+		ok = pcall(t.SetGradient, t, "HORIZONTAL", CreateColor(r, g, b, SHARE_ALPHA), CreateColor(r, g, b, SHARE_FADE))
+	end
+	if not ok then
+		t:SetColorTexture(r, g, b, SHARE_SOLID)
+	end
+end
+
+-- How strongly item e's bar leans green, 0 to 1: the larger of its share of
+-- the known acquired value V and how far its unit value exceeds avg, the
+-- quantity-weighted unit value of every priced copy (full strength at
+-- STANDOUT times avg). Neither lowers the other, so a bulk material that
+-- makes most of the value stays green. A session-relative hint only.
+local function barSignal(e, V, avg)
+	local c = math.max(0, math.min(1, e.value / V))
+	local b = 0
+	if e.unit and e.unit > avg then
+		b = math.min(1, math.log(e.unit / avg) / math.log(STANDOUT))
+	end
+	return math.max(c, b)
+end
+
+local function tint(s)
+	local y, g = SHARE_YELLOW, SHARE_GREEN
+	return { y[1] + (g[1] - y[1]) * s, y[2] + (g[2] - y[2]) * s, y[3] + (g[3] - y[3]) * s }
+end
+
+-- Item e's share of the list's known acquired value, 0 to 1; nil when
+-- unpriced or nothing listed has a known value.
+local function shareOf(e)
+	if e.value and itemsKnown > 0 then
+		return math.max(0, math.min(1, e.value / itemsKnown))
+	end
+end
+
+-- The hover's share line: a percent to one decimal, <0.1% for a positive
+-- share that would round to 0.
+local function shareLine(share)
+	local pct = share * 100
+	local txt = pct > 0 and pct < 0.05 and "<0.1" or (("%.1f"):format(pct):gsub("%.0$", ""))
+	return { itemsPartial and "Share of known loot value" or "Loot value share", txt .. "%" }
+end
 
 -- Row i of the list's viewport, created the first time it is needed; placed
 -- by renderItems().
@@ -999,14 +1092,8 @@ local function itemRow(i)
 	m.icon:SetPoint("TOPLEFT", m, "TOPLEFT", 0, -1)
 	m.name = text(m, "GameFontHighlightSmall", ICON_W, -3, 0)
 	m.count = text(m, "GameFontHighlightSmall", 0, -3, 0)
-	m.source = m:CreateTexture(nil, "ARTWORK")
-	m.source:SetSize(SRC_SIZE, SRC_SIZE)
-	m.source:Hide()
-	m.each = text(m, "GameFontHighlightSmall", 0, -3, 0, "RIGHT")
-	m.each:SetTextColor(unpack(UNIT_RGB))
-	m.ea = text(m, "GameFontDisableSmall", 0, -3, EA_W - 2)
-	m.sep = text(m, "GameFontDisableSmall", 0, -3, SEP_W, "CENTER")
-	m.total = text(m, "GameFontHighlightSmall", 0, -3, 0, "RIGHT")
+	m.amount = text(m, "GameFontHighlightSmall", 0, -3, 0, "RIGHT")
+	m.share = shareBar(m)
 	hover(m)
 	m:SetScript("OnHide", dropTip)
 	m:EnableMouseWheel(true)
@@ -1017,18 +1104,11 @@ local function itemRow(i)
 end
 
 -- The x and width of a row's parts in a row w wide (see ROW_MIN), right to
--- left: the total, the dot, "ea" and the unit amount, the source icon left of
--- it, then itemW for the name and count together.
+-- left: the rate, then itemW for the name and count together.
 local function columns(w)
-	local grow = math.max(0, math.min(2 * MONEY_GROW, w - ROW_MIN - NAME_GROW))
-	local ew = EACH_W + math.floor(grow / 2)
-	local tw = TOTAL_W + grow - math.floor(grow / 2)
-	local c = { totalW = tw, eachW = ew }
-	c.total = w - tw
-	c.sep = c.total - SEP_W
-	c.ea = c.sep - EA_W
-	c.each = c.ea - ew
-	c.itemW = c.each - SRC_W - NAME_GAP - ICON_W
+	local rw = RATE_W + math.max(0, math.min(MONEY_GROW, w - ROW_MIN - NAME_GROW))
+	local c = { rateW = rw, rate = w - rw }
+	c.itemW = c.rate - NAME_GAP - ICON_W
 	return c
 end
 
@@ -1059,23 +1139,9 @@ end
 local function clearRow(m)
 	m.name:SetText("")
 	m.count:SetText("")
-	m.each:SetText("")
-	m.ea:SetText("")
-	m.sep:SetText("")
-	m.total:SetText("")
-	m.source:Hide()
+	m.amount:SetText("")
+	m.share:Hide()
 	m.tip = nil
-end
-
--- The source icon of row m's item: its one source, or Mixed; none unknown.
--- It sits just left of the unit amount shown in the cell from x, ew wide.
-local function showSource(m, e, x, ew)
-	local sources = itemSources(e)
-	local tex = #sources == 1 and sources[1][1].icon or #sources > 1 and MIXED_ICON or nil
-	m.source:SetTexture(tex)
-	m.source:SetShown(tex ~= nil)
-	local sw = math.min(ew, math.ceil(m.each:GetStringWidth()))
-	at(m.source, m, x + ew - sw - SRC_W, -(ITEM_STEP - 1 - SRC_SIZE) / 2)
 end
 
 -- The rows of the cached list from `offset` that fit listRoom. When not all
@@ -1098,22 +1164,21 @@ function renderItems()
 		local e = i <= rows and items[offset + i]
 		at(m, frame.list, 0, -(i - 1) * ITEM_STEP)
 		m:SetSize(w, ITEM_STEP - 1)
-		at(m.each, m, c.each, -3, c.eachW)
-		at(m.ea, m, c.ea + 2, -3)
-		at(m.sep, m, c.sep, -3)
-		at(m.total, m, c.total, -3, c.totalW)
+		at(m.amount, m, c.rate, -3, c.rateW)
 		if e then
 			local tex = icon(e.itemID)
 			m.icon:SetTexture(tex)
 			m.icon:SetShown(tex ~= nil)
 			placeItem(m, e, c.itemW)
-			local partial = e.unknown > 0
-			fitText(m.each, moneyTexts(e.unit, partial))
-			fitText(m.total, moneyTexts(e.value, partial))
-			showSource(m, e, c.each, c.eachW)
-			m.ea:SetText("ea")
-			m.sep:SetText("\194\183") -- a middle dot
-			m.tip = itemTip(e, itemsR)
+			fitText(m.amount, valueRateTexts(e, itemsR))
+			local share = shareOf(e)
+			local fill = share and w * share or 0
+			m.share:SetWidth(fill)
+			if fill > 0 then
+				paintBar(m.share, itemsTint[e])
+			end
+			m.share:SetShown(fill > 0)
+			m.tip = itemTip(e, itemsR, share and shareLine(share))
 			m:Show()
 			retip(m) -- the hover follows the row's new item or pending rate
 		elseif i == 1 and itemsLive and n == 0 then
@@ -1164,6 +1229,25 @@ local function showItems(R)
 		end
 	end
 	items, itemsLive, itemsOf, itemsR = list, R ~= nil, of, R
+	itemsKnown, itemsPartial, itemsTint = 0, false, {}
+	local copies = 0 -- priced copies, known zeros included: the average's denominator
+	for _, e in ipairs(list) do
+		if e.value then
+			copies = copies + e.known
+			if e.value > 0 then
+				itemsKnown = itemsKnown + e.value
+			end
+		end
+		itemsPartial = itemsPartial or e.unknown > 0
+	end
+	if itemsKnown > 0 and copies > 0 then
+		local avg = itemsKnown / copies
+		for _, e in ipairs(list) do
+			if e.value and e.value > 0 then
+				itemsTint[e] = tint(barSignal(e, itemsKnown, avg))
+			end
+		end
+	end
 	renderItems()
 end
 

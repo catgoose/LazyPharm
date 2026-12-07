@@ -91,8 +91,12 @@ function Main.Env(session)
 		info = Main.ItemInfo,
 		quote = Prices.Quote,
 		disposition = Main.Disposition,
-		feeBps = s.feeBps,
-		feeSource = s.feeSource,
+		-- Estimates use Auctionator's full quote: no AH sale cut is assumed. The
+		-- explicit zero is captured with each pickup, so lots recorded with an
+		-- older cut keep theirs.
+		feeBps = 0,
+		feeSource = "none",
+		legacyFeeBps = s.legacyFeeBps,
 		maxAgeDays = s.maxAgeDays,
 	}
 end
@@ -1066,12 +1070,11 @@ end
 
 local HELP = {
 	"/lph - show the session panel in its saved Mini or Normal view; + and - in a window's header step through Mini, Normal and Report (closing any never stops recording)",
-	"/lph config (or /lph settings) - price assumptions, panel view and position; also the gear in each window's header",
+	"/lph config (or /lph settings) - price age limit, panel view and position; also the gear in each window's header",
 	"/lph start [name] | pause | resume | stop - one session from Start to Stop, wherever you go",
 	"/lph name <name> - name the current session",
 	"Click Prices on the panel to list items with price issues",
 	"/lph note <text>, /lph gank <text> - add an incident note",
-	"/lph fee <percent> - AH cut used for future pickups (default 5%, assumed); recorded pickups keep their values",
 	"/lph age <days> - Auctionator quotes older than this are stale (no AH scan is made)",
 	"/lph history - list of sessions, newest first",
 	"/lph status - state, estimate and saved-data size",
@@ -1115,8 +1118,7 @@ SlashCmdList.LAZYPHARM = function(msg)
 	elseif cmd == "vendor" or cmd == "ah" then
 		Print("Items are valued automatically at their best vendor or AH return (and disenchanting, if this character knows Disenchant); per-item overrides are retired.")
 	elseif cmd == "fee" then
-		local ok, r = Main.SetPrices({ fee = rest, feeSource = "user" })
-		Print(ok and ("AH cut set to %.2f%%."):format(r.feeBps / 100) or r.data or "Usage: /lph fee <percent> (0 to 50)")
+		Print("The AH cut setting is retired: estimates use full Auctionator quotes; recorded pickups keep their values.")
 	elseif cmd == "age" then
 		local ok, r = Main.SetPrices({ age = rest })
 		Print(ok and ("Quotes older than %g days are stale."):format(r.maxAgeDays) or r.data or "Usage: /lph age <days>")

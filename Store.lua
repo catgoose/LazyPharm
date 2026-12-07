@@ -1,7 +1,8 @@
 local _, ns = ...
 
 -- Saved data: one account-wide LazyPharmDB.
---   settings      AH cut and price age limit
+--   settings      price age limit; legacyFeeBps/legacyFeeSource keep the
+--                 retired AH cut setting for lots that never captured a fee
 --   dispositions  [itemID] = "AH" | "Vendor": retired overrides, kept for runs
 --                 recorded before best-route valuation
 --   ui            report position, size = { w, h } and open section;
@@ -25,8 +26,6 @@ ns.Store = Store
 Store.SCHEMA = 2
 
 Store.DEFAULT_SETTINGS = {
-	feeBps = 500, -- 5% AH cut: an explicit, unverified assumption
-	feeSource = "assumed",
 	maxAgeDays = 3, -- quotes older than this are stale
 }
 
@@ -37,16 +36,23 @@ local function normalizeSettings(s)
 			s[k] = v
 		end
 	end
-	if type(s.feeBps) ~= "number" or s.feeBps < 0 or s.feeBps > 5000 then
-		s.feeBps, s.feeSource = Store.DEFAULT_SETTINGS.feeBps, "assumed"
-	end
-	if s.feeSource ~= "assumed" and s.feeSource ~= "user" then
-		s.feeSource = "assumed"
-	end
 	if type(s.maxAgeDays) ~= "number" or s.maxAgeDays < 0 then
 		s.maxAgeDays = Store.DEFAULT_SETTINGS.maxAgeDays
 	end
 	s.disenchant = nil -- retired checkbox; DE eligibility follows the character's spells
+	-- Retired AH cut setting: estimates use full Auctionator quotes (see
+	-- Main.Env). Lots from runs recorded before best-route valuation never
+	-- captured a fee and were valued with this setting, so it is kept for them
+	-- alone, normalized as the old build did: missing or invalid is 5% assumed.
+	local fee, src = s.legacyFeeBps, s.legacyFeeSource
+	if s.feeBps ~= nil then
+		fee, src = s.feeBps, s.feeSource
+	end
+	if type(fee) ~= "number" or fee < 0 or fee > 5000 then
+		fee, src = 500, "assumed"
+	end
+	s.legacyFeeBps, s.legacyFeeSource = fee, src == "user" and "user" or "assumed"
+	s.feeBps, s.feeSource = nil, nil
 	return s
 end
 
@@ -179,38 +185,22 @@ local function number(text)
 end
 
 -- Validates a proposed price edit against the saved settings without
--- changing anything. draft = { fee = text, age = text, feeSource = source };
--- an absent field keeps its saved value. A changed fee becomes user-set
--- unless draft.feeSource says otherwise. Returns the complete new settings,
--- or nil and { fee = message, age = message } for the invalid fields.
+-- changing anything. draft = { age = text }; an absent field keeps its saved
+-- value. Returns the complete new settings, or nil and { age = message }.
 function Store.ProposePrices(settings, draft)
-	local out = { feeBps = settings.feeBps, feeSource = settings.feeSource, maxAgeDays = settings.maxAgeDays }
-	local errs, bad = {}, false
-	if draft.fee ~= nil then
-		local pct = number(draft.fee)
-		if not pct or pct < 0 or pct > 50 then
-			errs.fee, bad = "Enter a percent from 0 to 50.", true
-		else
-			out.feeBps = math.floor(pct * 100 + 0.5)
-			out.feeSource = draft.feeSource or (out.feeBps ~= settings.feeBps and "user" or settings.feeSource)
-		end
-	end
+	local out = { maxAgeDays = settings.maxAgeDays }
 	if draft.age ~= nil then
 		local days = number(draft.age)
 		if not days or days < 0 then
-			errs.age, bad = "Enter 0 or more days.", true
-		else
-			out.maxAgeDays = days
+			return nil, { age = "Enter 0 or more days." }
 		end
-	end
-	if bad then
-		return nil, errs
+		out.maxAgeDays = days
 	end
 	return out
 end
 
 function Store.ApplyPrices(settings, p)
-	settings.feeBps, settings.feeSource, settings.maxAgeDays = p.feeBps, p.feeSource, p.maxAgeDays
+	settings.maxAgeDays = p.maxAgeDays
 end
 
 -- Moves the stopped current run into history, newest first.

@@ -1,7 +1,7 @@
 local _, ns = ...
 
--- The settings window: price assumptions (a draft applied together with
--- Apply prices), immediate panel actions, and read-only status. It
+-- The settings window: the price age limit (a draft applied with Apply
+-- prices), immediate panel actions, and read-only status. It
 -- never starts, pauses or stops a run and never reprices recorded pickups.
 local Config = {}
 ns.Config = Config
@@ -9,13 +9,13 @@ ns.Config = Config
 local Money = ns.Money
 
 local frame
--- The price draft: text last shown from saved settings, boxes filled by
--- Pricing defaults, and the fee source those defaults restore.
-local shown, pending, draftSource = {}, {}, nil
-local WIDTH, HEIGHT = 400, 448
+-- The price draft: text last shown from saved settings, and boxes filled by
+-- Pricing defaults.
+local shown, pending = {}, {}
+local WIDTH, HEIGHT = 400, 408
 local PAD = 16
 local INNER = WIDTH - 2 * PAD
-local FIELD_X = 196 -- numeric inputs, their errors and the fee source
+local FIELD_X = 196 -- numeric inputs and their errors
 local LINE = 12 -- small font line height, for wrapped text blocks
 Config.LAYOUT = { width = WIDTH, height = HEIGHT, inner = INNER, line = LINE }
 
@@ -69,10 +69,6 @@ end
 -- Pricing draft
 ------------------------------------------------------------------------------
 
-local function feeText(bps)
-	return ("%g"):format(bps / 100)
-end
-
 local function ageText(days)
 	return ("%g"):format(days)
 end
@@ -86,34 +82,24 @@ end
 -- Shows saved values in boxes the player has not edited and is not typing in.
 local function syncBoxes(force)
 	local s = main().Settings()
-	for _, pair in ipairs({ { frame.fee, feeText(s.feeBps) }, { frame.age, ageText(s.maxAgeDays) } }) do
-		local box, value = pair[1], pair[2]
-		if force or not (edited(box) or box:HasFocus()) then
-			box:SetText(value)
-			shown[box], pending[box] = value, nil
-			box.error:SetText("")
-		end
+	local box, value = frame.age, ageText(s.maxAgeDays)
+	if force or not (edited(box) or box:HasFocus()) then
+		box:SetText(value)
+		shown[box], pending[box] = value, nil
+		box.error:SetText("")
 	end
 	if force then
-		draftSource = nil
 		frame.priceStatus:SetText("")
 	end
 end
 
 local function applyPrices()
-	local draft = {
-		fee = edited(frame.fee) and frame.fee:GetText() or nil,
-		age = edited(frame.age) and frame.age:GetText() or nil,
-		feeSource = draftSource,
-	}
-	local ok, r = main().SetPrices(draft)
-	frame.fee.error:SetText(not ok and r.fee and err(r.fee) or "")
+	local ok, r = main().SetPrices({ age = edited(frame.age) and frame.age:GetText() or nil })
 	frame.age.error:SetText(not ok and r.age and err(r.age) or "")
 	if not ok then
 		frame.priceStatus:SetText(err(r.data or "Not applied: nothing changed."))
 		return
 	end
-	frame.fee:ClearFocus()
 	frame.age:ClearFocus()
 	syncBoxes(true)
 	frame.priceStatus:SetText(Money.Colorize("Prices applied.", "gain"))
@@ -121,12 +107,9 @@ end
 
 local function priceDefaults()
 	local d = ns.Store.DEFAULT_SETTINGS
-	frame.fee:SetText(feeText(d.feeBps))
 	frame.age:SetText(ageText(d.maxAgeDays))
-	pending[frame.fee], pending[frame.age] = true, true
-	frame.fee.error:SetText("")
+	pending[frame.age] = true
 	frame.age.error:SetText("")
-	draftSource = d.feeSource
 	frame.priceStatus:SetText(Money.Colorize("Defaults filled; Apply prices to save.", "risk"))
 end
 
@@ -159,7 +142,7 @@ local function chooseView(mode)
 	end
 end
 
-local PRICE_HELP = "Changes apply to future pickups only; recorded pickup values and stopped reports keep theirs. A quote older than the day limit is marked stale; LazyPharm never scans the AH."
+local PRICE_HELP = "AH values use Auctionator's full quote; no sale cut is deducted. Changes apply to future pickups only; recorded values keep theirs. LazyPharm never scans the AH."
 
 local function create()
 	frame = CreateFrame("Frame", "LazyPharmConfig", UIParent, "BasicFrameTemplateWithInset")
@@ -190,54 +173,45 @@ local function create()
 	-- Pricing: a draft, saved only by Apply prices.
 	frame.pricing = label("GameFontNormal", PAD, -32, INNER)
 	frame.pricing:SetText("Pricing")
-	frame.feeLabel = label("GameFontHighlight", PAD, -56, FIELD_X - PAD)
-	frame.feeLabel:SetText("AH cut (%)")
-	frame.fee = numberBox(-52, "LazyPharmConfigFee")
-	frame.fee:SetScript("OnTextChanged", function(_, userInput)
-		if userInput then
-			draftSource = nil -- a typed fee is the player's own
-		end
-	end)
-	frame.feeStatus = label("GameFontHighlightSmall", FIELD_X + 74, -57, WIDTH - PAD - FIELD_X - 74)
-	frame.ageLabel = label("GameFontHighlight", PAD, -96, FIELD_X - PAD)
+	frame.ageLabel = label("GameFontHighlight", PAD, -56, FIELD_X - PAD)
 	frame.ageLabel:SetText("Stale price after (days)")
-	frame.age = numberBox(-92, "LazyPharmConfigAge")
-	frame.priceHelp = label("GameFontHighlightSmall", PAD, -134, INNER, 3)
+	frame.age = numberBox(-52, "LazyPharmConfigAge")
+	frame.priceHelp = label("GameFontHighlightSmall", PAD, -94, INNER, 3)
 	frame.priceHelp:SetText(PRICE_HELP)
-	frame.apply = button("Apply prices", PAD, -174, 110, applyPrices, "Validate and save both price fields together")
-	frame.defaults = button("Pricing defaults", PAD + 114, -174, 128, priceDefaults, "Fill in 5% (assumed) and 3 days; Apply prices saves them")
-	frame.priceStatus = label("GameFontHighlightSmall", PAD, -200, INNER)
+	frame.apply = button("Apply prices", PAD, -134, 110, applyPrices, "Validate and save the stale-price limit")
+	frame.defaults = button("Pricing defaults", PAD + 114, -134, 128, priceDefaults, "Fill in 3 days; Apply prices saves it")
+	frame.priceStatus = label("GameFontHighlightSmall", PAD, -160, INNER)
 
 	-- Panel: each button acts at once.
-	frame.panelHeader = label("GameFontNormal", PAD, -222, INNER)
+	frame.panelHeader = label("GameFontNormal", PAD, -182, INNER)
 	frame.panelHeader:SetText("Panel (applies immediately)")
-	frame.viewLabel = label("GameFontHighlight", PAD, -246, 100)
+	frame.viewLabel = label("GameFontHighlight", PAD, -206, 100)
 	frame.viewLabel:SetText("Panel view")
-	frame.mini = button("Mini", 120, -242, 80, function()
+	frame.mini = button("Mini", 120, -202, 80, function()
 		chooseView("mini")
 	end, "Net per hour, total, time and state; the rest on hover")
-	frame.standard = button("Normal", 204, -242, 90, function()
+	frame.standard = button("Normal", 204, -202, 90, function()
 		chooseView("standard")
 	end, "Items, price coverage and session buttons")
-	frame.showPanel = button("Show panel", PAD, -270, 100, function()
+	frame.showPanel = button("Show panel", PAD, -230, 100, function()
 		ns.Panel.Show()
 	end)
-	frame.hidePanel = button("Hide panel", PAD + 104, -270, 100, function()
+	frame.hidePanel = button("Hide panel", PAD + 104, -230, 100, function()
 		ns.Panel.Hide()
 	end, "Recording continues; /lph shows it again")
-	frame.resetPanel = button("Reset panel position", PAD, -296, 160, function()
+	frame.resetPanel = button("Reset panel position", PAD, -256, 160, function()
 		ns.Panel.ResetPosition()
 	end)
-	frame.resetReport = button("Reset report position", PAD + 164, -296, 164, function()
+	frame.resetReport = button("Reset report position", PAD + 164, -256, 164, function()
 		ns.UI.ResetPosition()
 	end)
 
 	-- Read-only status.
-	frame.statusHeader = label("GameFontNormal", PAD, -326, INNER)
+	frame.statusHeader = label("GameFontNormal", PAD, -286, INNER)
 	frame.statusHeader:SetText("Status")
-	frame.auctionator = label("GameFontHighlightSmall", PAD, -344, INNER, 2)
-	frame.disenchant = label("GameFontHighlightSmall", PAD, -370, INNER, 2)
-	frame.scope = label("GameFontDisableSmall", PAD, -396, INNER)
+	frame.auctionator = label("GameFontHighlightSmall", PAD, -304, INNER, 2)
+	frame.disenchant = label("GameFontHighlightSmall", PAD, -330, INNER, 2)
+	frame.scope = label("GameFontDisableSmall", PAD, -356, INNER)
 	frame.scope:SetText("Prices and panel layout: account-wide. Runs: this character.")
 
 	frame.closeButton = button("Close", WIDTH - PAD - 80, -(HEIGHT - 34), 80, function()
@@ -252,8 +226,6 @@ function Config.Refresh()
 	if not frame or not frame:IsShown() then
 		return
 	end
-	local s = main().Settings()
-	frame.feeStatus:SetText(s.feeSource == "user" and "set by you" or Money.Colorize("assumed default", "risk"))
 	syncBoxes(false)
 	local mini = ns.Panel.Mode() == "mini"
 	if mini then

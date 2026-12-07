@@ -11,6 +11,8 @@ local _, ns = ...
 --   disposition(itemID, info) -> "AH" | "Vendor", explicit  (runs recorded
 --                                 before best-route valuation only),
 --   feeBps, feeSource, maxAgeDays,
+--   legacyFeeBps: the retired AH cut setting, for runs recorded before
+--                 best-route valuation (feeBps when absent),
 -- }
 --
 -- Estimated net value = recorded wallet change - net cash transfers + the
@@ -119,7 +121,7 @@ end
 --   lot) a best-route run takes the best vendor/AH value from env's current or
 --   frozen quote. Disenchanting is never assumed for stock that was not picked up.
 -- * Runs recorded before best-route valuation keep their AH/Vendor basis `disp`.
--- Returns value (copper, may be fractional after the cut), status, reason,
+-- Returns value (copper, may be fractional), status, reason,
 -- route, gap (routes that could not be evaluated).
 function Report.LotValue(id, link, lot, info, disp, env, best)
 	local val = lot and lot.val
@@ -143,13 +145,14 @@ function Report.LotValue(id, link, lot, info, disp, env, best)
 		return nil, "incomplete", "bound: not auctionable", disp
 	end
 	local q, fee
+	local legacyFee = env.legacyFeeBps or env.feeBps
 	if val then
 		if not val.ah then
 			return nil, "incomplete", "no AH quote at pickup", disp
 		end
-		q, fee = { unit = val.ah, ageDays = val.ahAge }, val.feeBps or env.feeBps
+		q, fee = { unit = val.ah, ageDays = val.ahAge }, val.feeBps or legacyFee
 	else
-		q, fee = env.quote(id, link), env.feeBps
+		q, fee = env.quote(id, link), legacyFee
 	end
 	local st = quoteStatus(q, env)
 	if st == "incomplete" then
@@ -541,7 +544,8 @@ end
 
 -- The valuation facts of one acquisition and the best route chosen from them
 -- (see Session valuation lots and Valuation.Best). info and quote are what the
--- client knew at pickup; env supplies the fee, age limit and material quotes.
+-- client knew at pickup; env supplies the AH cut (0 since it was retired),
+-- age limit and material quotes.
 -- deOn: whether disenchanting may be the chosen route for this pickup.
 function Report.PickupValue(id, info, quote, env, deOn)
 	local v = { ah = quote and quote.unit, ahAge = quote and quote.ageDays, vend = info and info.sellPrice, feeBps = env.feeBps, feeSource = env.feeSource,
@@ -1220,7 +1224,8 @@ end
 
 -- Captures every lookup the report uses so history is never silently repriced.
 function Report.Snapshot(s, env)
-	local snap = { items = {}, quotes = {}, linkQuotes = {}, feeBps = env.feeBps, feeSource = env.feeSource, maxAgeDays = env.maxAgeDays, at = env.now }
+	local snap = { items = {}, quotes = {}, linkQuotes = {}, feeBps = env.feeBps, feeSource = env.feeSource, maxAgeDays = env.maxAgeDays, at = env.now,
+		legacyFeeBps = env.legacyFeeBps }
 	local function keepQuote(id, link)
 		if link then
 			snap.linkQuotes[link] = ns.Copy(env.quote(id, link))
@@ -1268,6 +1273,7 @@ function Report.SnapshotEnv(snap, now)
 		frozen = true,
 		feeBps = snap.feeBps,
 		feeSource = snap.feeSource,
+		legacyFeeBps = snap.legacyFeeBps, -- older snapshots: their feeBps was that setting
 		maxAgeDays = snap.maxAgeDays,
 		info = function(id)
 			local e = snap.items[id]

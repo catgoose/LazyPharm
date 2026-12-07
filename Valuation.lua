@@ -172,10 +172,11 @@ local function dataStatus(st)
 	return (st == "stale" or st == "unknown-age") and st or "ok"
 end
 
--- The best supported net return for one unit: selling to a vendor, selling
--- intact on the AH after the cut or, only when `deOn`, disenchanting and selling
--- the materials after the cut. Routes are alternatives, never summed; a route
--- whose data is missing is unavailable, never zero.
+-- The best supported value of one unit: selling to a vendor, selling intact
+-- on the AH or, only when `deOn`, disenchanting and selling the materials. AH
+-- values are net of `feeBps`: 0 for current pickups, an older lot's recorded
+-- cut. Routes are alternatives, never summed; a route whose data is missing is
+-- unavailable, never zero.
 -- c = { info, vend, ah = { unit, ageDays } | nil, feeBps, maxAgeDays,
 --       deOn, deModel (a DE rule applies), de = { netMin, netMax, netExp, status } | nil }
 -- Returns { route = "Vendor" | "AH" | "DE" | nil, unit, st, why, gap, deBasis }.

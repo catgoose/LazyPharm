@@ -93,6 +93,16 @@ local function noWarming(text)
 	return not plain(text):lower():find("warm", 1, true)
 end
 
+-- The client's texture gradient: "color" (SetGradient with color objects,
+-- as current clients have), "alpha" (an older client's SetGradientAlpha) or
+-- "none". Textures get exactly that method, never the permissive default.
+local gradientAPI = "color"
+_G.CreateColor = function(r, g, b, a)
+	return { GetRGBA = function()
+		return r, g, b, a
+	end }
+end
+
 local function widget(name)
 	local w = { _scripts = {}, _shown = false, _name = name, _text = "" }
 	setmetatable(w, {
@@ -265,6 +275,19 @@ local function widget(name)
 	function w:CreateTexture(n, layer)
 		local t = widget(n)
 		t._parent, t._layer = self, layer
+		t.SetGradient, t.SetGradientAlpha = false, false
+		if gradientAPI == "color" then
+			function t:SetGradient(o, a, b)
+				assert(type(a) == "table" and type(b) == "table", "SetGradient takes color objects")
+				self._gradient = { o, { a.GetRGBA() }, { b.GetRGBA() } }
+			end
+		elseif gradientAPI == "alpha" then
+			function t:SetGradientAlpha(o, ...)
+				local c = { ... }
+				assert(#c == 8, "SetGradientAlpha takes two RGBA colors")
+				self._gradient = { o, { c[1], c[2], c[3], c[4] }, { c[5], c[6], c[7], c[8] } }
+			end
+		end
 		self._textures = rawget(self, "_textures") or {}
 		self._textures[#self._textures + 1] = t
 		return t
@@ -852,9 +875,9 @@ local function textSpan(fs)
 	end
 	return x, x + tw
 end
--- Item row m: icon, name and count, then the source icon beside the quieter
--- unit amount, "ea", a dot and the total, on one line in order with gaps,
--- inside the row, none cut. Returns nil or what failed.
+-- Item row m: icon, name and count, then the one amount, its value per
+-- hour, at the right edge, on one line in order with
+-- gaps, inside the row, none cut. Returns nil or what failed.
 local function rowFit(m)
 	local y = m.name._point[5]
 	if m._h ~= 16 or m.name._point[4] ~= 18 or m.icon._w ~= 14 then
@@ -864,36 +887,34 @@ local function rowFit(m)
 		return "count not after the name: " .. tostring(m.count:GetText())
 	end
 	local x = m.count._point[4] + m.count._w + 4
-	local ux0 = textSpan(m.each)
-	if m.source:IsShown() then
-		if m.source._w ~= 12 or m.source._point[4] < x or m.source._point[4] + 14 > ux0 or m.source._point[5] - 12 < -16 then
-			return "source icon not beside its amount"
+	local fs = m.amount
+	local a, b = textSpan(fs)
+	if fs:IsTruncated() or fs._point[5] ~= y or fs._w <= 0 or fs._point[4] < x or a < x then
+		return "amount cut, off the line or overlapping: " .. plain(fs:GetText())
+	end
+	if b > m._w or fs._point[4] + fs._w ~= m._w then
+		return "amount not at the row's right edge"
+	end
+	local t = plain(fs:GetText())
+	if fs._font ~= "GameFontHighlightSmall" or rawget(fs, "_rgb") or not (t == "?" or t:find("/h%*?$") or not t:find("%w")) then
+		return "not one bright per-hour amount: " .. t
+	end
+	for _, k in ipairs({ "each", "ea", "sep", "total", "source" }) do
+		if rawget(m, k) ~= nil then
+			return "retired " .. k .. " widget"
 		end
 	end
-	x = x + 14
-	for _, k in ipairs({ "each", "ea", "sep", "total" }) do
-		local fs = m[k]
-		local a, b = textSpan(fs)
-		if fs:IsTruncated() or fs._point[5] ~= y or fs._w <= 0 or fs._point[4] < x or a < x then
-			return k .. " cut, off the line or overlapping: " .. plain(fs:GetText())
-		end
-		x = fs._point[4] + fs._w
-		if k == "each" then
-			x = x + 2
-		end
-		if b > x then
-			return k .. " outside its part"
+end
+-- Whether an item row's amount is one of value v's per-hour list forms (the
+-- exact amount or a shortened one), marked when partial.
+local function isRate(text, v, partial)
+	local mark = partial and ns.Money.Colorize("*", "risk") or ""
+	for _, t in ipairs(ns.Panel.Art.moneyTexts(v)) do
+		if text == t .. "/h" .. mark then
+			return true
 		end
 	end
-	if x ~= m._w then
-		return "total not at the row's right edge"
-	end
-	if m.ea:GetText() ~= "ea" or m.sep:GetText() ~= "\194\183" or m.ea._font ~= "GameFontDisableSmall" or m.sep._font ~= "GameFontDisableSmall" then
-		return "no quiet ea and dot"
-	end
-	if m.total._font ~= "GameFontHighlightSmall" or m.each._font ~= m.total._font or rawget(m.total, "_rgb") or not (m.each._rgb[1] < 1) then
-		return "unit not quieter than the total"
-	end
+	return false
 end
 -- A hover's text, color codes removed.
 local function rowsText(rows)
@@ -982,7 +1003,7 @@ slash("show")
 slash("")
 check(P:IsShown() and M.Current() == nil and LazyPharmDB.ui.panel.shown == true, "repeated /lph is safe and records nothing")
 slash("config")
-check(LazyPharmConfig:IsShown() and M.Current() == nil and LazyPharmConfig.fee:GetText() == "5", "settings open without a session")
+check(LazyPharmConfig:IsShown() and M.Current() == nil and LazyPharmConfig.age:GetText() == "3", "settings open without a session")
 LazyPharmConfig:Hide()
 check(M.Current() == nil and P:IsShown(), "closing settings records nothing")
 UI.Show()
@@ -1070,8 +1091,8 @@ do
 end
 do
 	local m = P.items[1]
-	check(m:IsShown() and m.name:GetText():find("No items yet") and m.count:GetText() == "" and m.each:GetText() == "" and m.ea:GetText() == ""
-		and m.sep:GetText() == "" and m.total:GetText() == "" and not m.source:IsShown() and rawget(m, "tip") == nil, "no items yet, with no amounts or punctuation")
+	check(m:IsShown() and m.name:GetText():find("No items yet") and m.count:GetText() == "" and m.amount:GetText() == ""
+		and rawget(m, "source") == nil and not m.share:IsShown() and rawget(m, "tip") == nil, "no items yet, with no amount or fill")
 end
 
 -- Skinning: cast, loot window from a creature, receipt line.
@@ -1195,8 +1216,9 @@ do
 	-- Normal shows all three on one unlabelled line each.
 	check(P.items[1].name:GetText() == "Large Brilliant Shard" and P.items[2].name:GetText() == "Green Sword" and P.items[3].name:GetText() == "Thick Leather"
 		and not P.more:IsShown() and shownItems() == 3, "looted gear and DE material ranked by value acquired; opening potions and sold trash are not gains")
-	check(rawget(P, "cols") == nil and rawget(P, "listLabel") == nil and not P.items[1].each:GetText():find("Each", 1, true)
-		and not P.items[1].total:GetText():find("Total", 1, true), "no list title or column headings; rows unlabelled")
+	check(rawget(P, "cols") == nil and rawget(P, "listLabel") == nil and not P.items[1].amount:GetText():find("Each", 1, true)
+		and not P.items[1].amount:GetText():find("Total", 1, true) and not plain(P.items[1].amount:GetText()):find("ea", 1, true),
+		"no list title or column headings; rows unlabelled, no ea")
 	for i = 1, 3 do
 		local bad = rowFit(P.items[i])
 		check(not bad, "Normal row " .. i .. ": " .. tostring(bad))
@@ -1204,26 +1226,52 @@ do
 	local leather = ns.Report.Acquired(R)[3]
 	check(P.items[3].count:GetText() == "x 5" and leather.qty == 5 and P.items[3].count._point[4] == 18 + P.items[3].name._w + 4
 		and rawget(P.items[3], "rate") == nil, "panel leather: acquired count after its name, no rate")
-	check(leather.value == leather.unit * 5 and P.items[3].each:GetText() ~= "" and P.items[3].total:GetText() ~= "", "leather Each and Total are its captured pickup values")
+	check(leather.value == leather.unit * 5 and leather.valuePerHour and isRate(P.items[3].amount:GetText(), leather.valuePerHour),
+		"leather shows its captured acquired value per hour: " .. plain(P.items[3].amount:GetText()))
 	local tip = P.items[3].tip
-	check(tip and #tip == 7 and tip[1] == "Thick Leather" and tip[2][1] == "Acquired" and tip[2][2] == "5" and tip[3][1] == "Items/h"
+	check(tip and #tip == 8 and tip[1] == "Thick Leather" and tip[2][1] == "Acquired" and tip[2][2] == "5" and tip[3][1] == "Items/h"
 		and tip[3][2] == F.rate(R.byID[4304].gainedPerHour) .. "/h" and tip[4][1] == "Each" and tip[4][2] == ns.Money.Format(leather.unit)
 		and tip[5][1] == "Total" and tip[5][2] == ns.Money.Format(leather.value) and tip[6][1] == "Value/h" and tip[6][2] == F.goldRate(leather.valuePerHour, R)
-		and tip[7][1] == "Source" and tip[7][2] == "AH",
+		and tip[7][1] == "Loot value share" and tip[7][2]:find("^%d+%.?%d?%%$") and tip[8][1] == "Source" and tip[8][2] == "AH",
 		"item hover: aligned facts with exact Each, Total, Value/h and source: " .. rowsText(tip))
-	check(P.items[3].source:IsShown() and P.items[3].source._tex:find("Auctioneer", 1, true) and P.items[3].source._point[4] + 14 == textSpan(P.items[3].each),
-		"leather row: AH source icon just left of its unit amount")
-	check(P.items[1].name:IsTruncated() and P.items[1].tip[1] == "Large Brilliant Shard", "a long name is cut in its row, whole on hover")
+	check(rawget(P.items[3], "source") == nil and rowsText(P.items[3].tip):find("Source\tAH", 1, true),
+		"leather row: no source icon; AH stays on hover")
+	check(not P.items[1].name:IsTruncated() and P.items[1].tip[1] == "Large Brilliant Shard", "the name has the room the unit amount left; whole on hover")
 	check(rawget(P, "recent") == nil and rawget(P, "head") == nil and rawget(P, "headValue") == nil, "no standalone Last 10m row or old headline")
 	check(H.tip[3][1] == "Last 10m" and H.tip[3][2] == F.goldRate(R.recent.perHour) and R.recent.warming, "partial-span recent pace in the hero hover at once")
 	check(R.recent.span == R.active and R.recent.from == 0, "short window covers the tracked time so far")
 	check(noWarming(H.sub:GetText()) and noWarming(herotip), "Normal: no warming wording")
 	check(rawget(P, "badge") == nil and #H.tip == 3, "no price badge; the hero hover has its three figures only")
-	for _, fs in ipairs({ P.state, H.rateLabel, H.totalLabel, H.value, H.sub, P.items[1].count, P.items[1].each, P.items[1].total, P.items[2].name,
-		P.items[2].count, P.items[2].each, P.items[2].total }) do
+	for _, fs in ipairs({ P.state, H.rateLabel, H.totalLabel, H.value, H.sub, P.items[1].count, P.items[1].amount, P.items[2].name,
+		P.items[2].count, P.items[2].amount }) do
 		check(not fs:IsTruncated(), "panel text fits: " .. tostring(fs:GetText()))
 	end
 	check(rawget(P, "popout") == nil and rawget(P, "title") == nil, "no Full report button")
+	-- Shares come from pickup values: a later quote leaves them as they were.
+	do
+		local function shares()
+			local out = {}
+			for i = 1, 3 do
+				local m = P.items[i]
+				local pct
+				for _, l in ipairs(m.tip) do
+					pct = type(l) == "table" and l[1]:lower():find("share", 1, true) and l[2] or pct
+				end
+				out[i] = m.name:GetText() .. "=" .. tostring(m.share:IsShown() and m.share._w) .. "/" .. tostring(pct)
+			end
+			return table.concat(out, ",")
+		end
+		local before = shares()
+		local quote = Auctionator.API.v1.GetAuctionPriceByItemID
+		Auctionator.API.v1.GetAuctionPriceByItemID = function()
+			return 99999999
+		end
+		Panel.Refresh()
+		local after = shares()
+		Auctionator.API.v1.GetAuctionPriceByItemID = quote
+		Panel.Refresh()
+		check(before == after and not before:find("nil", 1, true) and P.items[1].share:IsShown() and P.items[3].share:IsShown(), "share: a later quote keeps captured shares: " .. before .. " | " .. after)
+	end
 	-- Normal's session icons: Mini's set, larger, untemplated, no text, in a row.
 	local nb = { P.start, P.stop, P.clear }
 	for i, btn in ipairs(nb) do
@@ -1293,13 +1341,24 @@ do
 	local Mo = ns.Money
 	local function cells(i)
 		local m = P.items[i]
-		return m.name:GetText(), m.each:GetText(), m.total:GetText(), m.count:GetText()
+		return m.name:GetText(), m.amount:GetText(), m.count:GetText()
 	end
-	-- Minimum Normal: five one-line rows above the range line. Golf 1 x 4g, Fang 9 copies 2700c.
-	local n1, e1, t1, r1 = cells(1)
-	check(n1 == "Golf" and r1 == "x 1" and e1 == Mo.Format(40000) and t1 == Mo.Format(40000), "valuable herb outranks plentiful loot")
-	local _, e2, t2 = cells(2)
-	check(e2 == Mo.Format(300) and t2 == Mo.Format(2700) and list[2].value == 2700 and list[2].unit == 300, "Each is the total over the copies")
+	local star = Mo.Colorize("*", "risk")
+	-- Minimum Normal: five one-line rows above the range line. Golf 1 x 4g, Fang 9 copies 2700c, over one active hour.
+	local n1, a1, r1 = cells(1)
+	check(n1 == "Golf" and r1 == "x 1" and a1 == Mo.Format(40000) .. "/h", "valuable herb outranks plentiful loot")
+	local _, a2 = cells(2)
+	check(a2 == Mo.Format(2700) .. "/h" and list[2].value == 2700 and list[2].unit == 300, "the row shows total value per hour, not Each")
+	-- Over two active hours the row halves: the captured total over active
+	-- time, not the unit or the total; the hover keeps all three exactly.
+	R.active = 7200
+	Panel.Refresh()
+	local gtip = rowsText(P.items[1].tip)
+	check(select(2, cells(1)) == Mo.Format(20000) .. "/h" and isRate(select(2, cells(2)), 1350) and select(3, cells(2)) == "x 9"
+		and gtip:find("Each\t" .. plain(Mo.Format(40000)) .. "\nTotal\t" .. plain(Mo.Format(40000)) .. "\nValue/h\t" .. plain(ns.UI.Format.goldRate(20000, R)), 1, true),
+		"two hours: 4g acquired shows 2g/h; Each, Total and Value/h exact on hover: " .. gtip)
+	R.active = 3600
+	Panel.Refresh()
 	check(P._w == 300 and P._h == 202 and P.more:IsShown() and P.more.text:GetText() == "1-5 of 8" and P.itemBar:IsShown() and shownItems() == 5,
 		"minimum Normal: five rows and the range line, with the bar")
 	local moreBottom = P.more._point[5] - P.more._h
@@ -1318,18 +1377,17 @@ do
 	check(P.items[1].name:GetText() == "Fang" and P.more.text:GetText() == "2-6 of 8" and P.itemBar._value == 1, "wheel scrolls one row")
 	check(GameTooltip:IsOwned(P.items[1]) and GameTooltip._tipLines[1][1] == "Fang", "hover rebound to the scrolled row's item")
 	-- Hotel: 3 crafted, 1 priced at 600c. Each over the priced copy, the known subtotal, both marked.
-	local n3, e3, t3, r3 = cells(2)
-	check(n3 == "Hotel" and e3 == Mo.Format(600) .. Mo.Colorize("*", "risk") and t3 == Mo.Format(600) .. Mo.Colorize("*", "risk")
-		and r3 == "x 3", "partly priced item marked on its values, not its acquired count")
+	local n3, a3, r3 = cells(2)
+	check(n3 == "Hotel" and a3 == Mo.Format(600) .. "/h" .. star and r3 == "x 3", "partly priced item marked on its rate, not its acquired count")
 	local htip = rowsText(P.items[2].tip)
 	check(htip:find("Each\t" .. plain(Mo.Format(600)) .. "\n", 1, true) and htip:find("Total\t" .. plain(Mo.Format(600)) .. "*", 1, true)
-		and htip:find("\n1 of 3 priced$") and #P.items[2].tip <= 7, "partial hover: exact known values marked, a known-copy count: " .. htip)
+		and htip:find("\n1 of 3 priced$") and #P.items[2].tip <= 8, "partial hover: exact known values marked, a known-copy count: " .. htip)
 	P.itemBar:SetValue(3)
-	local n6, e6, t6 = cells(3)
-	check(n6 == "Juliet" and e6 == Mo.Format(0) and t6 == Mo.Format(0), "a known zero shows zero")
+	local n6, a6 = cells(3)
+	check(n6 == "Juliet" and a6 == Mo.Format(0) .. "/h" and not P.items[3].share:IsShown(), "a known zero shows zero, no fill")
 	check(rowsText(P.items[3].tip):find("Total\t" .. plain(Mo.Format(0)), 1, true), "a known zero is zero on hover")
-	local n7, e7, t7 = cells(4)
-	check(n7 == "India" and e7 == Mo.Colorize("?", "unknown") and t7 == e7, "unpriced is ?, not zero")
+	local n7, a7 = cells(4)
+	check(n7 == "India" and a7 == Mo.Colorize("?", "unknown") and not P.items[4].share:IsShown(), "unpriced is ?, not zero, no fill")
 	local utip = rowsText(P.items[4].tip)
 	check(utip:find("Each\tUnpriced", 1, true) and utip:find("Total\tUnpriced", 1, true), "unpriced, not zero, on hover: " .. utip)
 	for i = 1, 5 do
@@ -1397,92 +1455,88 @@ do
 	slash("")
 	check(visibleView() == "standard", "/lph closes the report and shows the panel")
 
-	-- Pricing draft: validated together, applied only by Apply prices.
+	-- Pricing draft: the age limit, applied only by Apply prices. The AH cut is
+	-- retired: no field, no status, no saved value.
 	slash("config")
-	check(C.fee:GetText() == "5" and C.age:GetText() == "3" and C.feeStatus:GetText():find("assumed"), "form shows saved prices and the assumed fee")
+	check(rawget(C, "fee") == nil and rawget(C, "feeLabel") == nil and rawget(C, "feeStatus") == nil and _G.LazyPharmConfigFee == nil,
+		"no AH cut field or source")
+	check(C.age:GetText() == "3" and S.feeBps == nil and S.feeSource == nil, "form shows the saved age; no cut saved")
+	check(C.priceHelp:GetText():find("full quote") and C.priceHelp:GetText():find("no sale cut"), "help states the full-quote policy")
 	C.apply._scripts.OnClick(C.apply)
-	check(S.feeBps == 500 and S.feeSource == "assumed" and S.maxAgeDays == 3, "applying an unchanged form keeps the assumed fee")
-	local function try(fee, age)
-		C.fee:SetText(fee)
+	check(S.maxAgeDays == 3 and S.feeBps == nil, "applying an unchanged form keeps the age")
+	local function try(age)
 		C.age:SetText(age)
 		C.apply._scripts.OnClick(C.apply)
 	end
-	for _, bad in ipairs({ "", "abc", "-1", "51", "nan", "inf", "1e999" }) do
-		try(bad, "2")
-		check(S.feeBps == 500 and S.maxAgeDays == 3 and C.fee.error:GetText() ~= "" and C.age.error:GetText() == "", "invalid fee: nothing applied: " .. bad)
-	end
 	for _, bad in ipairs({ "", "x", "-0.5", "nan", "-inf" }) do
-		try("7", bad)
-		check(S.feeBps == 500 and S.maxAgeDays == 3 and C.age.error:GetText() ~= "" and C.fee.error:GetText() == "", "invalid age: nothing applied: " .. bad)
+		try(bad)
+		check(S.maxAgeDays == 3 and C.age.error:GetText() ~= "", "invalid age: nothing applied: " .. bad)
 	end
-	check(C.fee:GetText() == "7" and C.priceStatus:GetText():find("Not applied"), "invalid draft kept for correction")
-	try("7.25", "2.5")
-	check(S.feeBps == 725 and S.feeSource == "user" and S.maxAgeDays == 2.5, "valid edit applied together")
-	check(C.fee.error:GetText() == "" and C.age.error:GetText() == "" and C.feeStatus:GetText() == "set by you" and C.priceStatus:GetText():find("applied"), "errors cleared, source shown")
-	try("0", "0")
-	check(S.feeBps == 0 and S.maxAgeDays == 0, "zero boundaries")
-	try("50", "0")
-	check(S.feeBps == 5000, "50% boundary")
+	check(C.age:GetText() == "-inf" and C.priceStatus:GetText():find("Not applied"), "invalid draft kept for correction")
+	try("2.5")
+	check(S.maxAgeDays == 2.5 and C.age.error:GetText() == "" and C.priceStatus:GetText():find("applied"), "valid edit applied, error cleared")
+	try("0")
+	check(S.maxAgeDays == 0, "zero boundary")
 
-	-- Typing survives background updates; untouched fields follow /lph.
-	C.fee:SetText("9")
+	-- Untouched fields follow /lph; a focused box is not replaced.
 	slash("age 4")
 	tick(2)
-	check(C.fee:GetText() == "9" and C.age:GetText() == "4", "typed fee kept; untouched age follows /lph age")
+	check(C.age:GetText() == "4", "untouched age follows /lph age")
 	C.age.HasFocus = function()
 		return true
 	end
 	slash("age 6")
 	check(C.age:GetText() == "4", "a focused box is not replaced")
-	C.apply._scripts.OnClick(C.apply)
 	C.age.HasFocus = nil
-	check(S.feeBps == 900 and S.feeSource == "user" and S.maxAgeDays == 6, "untouched field does not overwrite a newer /lph age")
-	check(C.age:GetText() == "6", "applied form shows saved values")
+	C.age:SetText("5")
+	slash("age 6")
+	tick(2)
+	check(C.age:GetText() == "5", "a typed age survives background updates")
+	C.age:SetText("6")
+	C.apply._scripts.OnClick(C.apply)
+	check(S.maxAgeDays == 6 and C.age:GetText() == "6", "applied form shows saved values")
 
 	-- Close discards; defaults are a draft until applied.
-	C.fee:SetText("12")
+	C.age:SetText("12")
 	C.defaults._scripts.OnClick(C.defaults)
-	check(C.fee:GetText() == "5" and C.age:GetText() == "3" and S.feeBps == 900, "defaults fill the draft only")
+	check(C.age:GetText() == "3" and S.maxAgeDays == 6, "defaults fill the draft only")
 	C.closeButton._scripts.OnClick(C.closeButton)
-	check(not C:IsShown() and S.feeBps == 900 and S.maxAgeDays == 6, "Close discards un-applied edits")
+	check(not C:IsShown() and S.maxAgeDays == 6, "Close discards un-applied edits")
 	slash("config")
-	for _, box in ipairs({ C.fee, C.age }) do
-		box:SetText("42")
-		box._scripts.OnEscapePressed(box)
-		check(not C:IsShown() and S.feeBps == 900 and S.maxAgeDays == 6, "Escape in a price field closes and discards")
-		slash("config")
-		check(C.fee:GetText() == "9" and C.age:GetText() == "6", "reopening after Escape shows saved values")
-	end
-	C:Hide()
+	C.age:SetText("42")
+	C.age._scripts.OnEscapePressed(C.age)
+	check(not C:IsShown() and S.maxAgeDays == 6, "Escape in the price field closes and discards")
 	slash("config")
-	check(C.fee:GetText() == "9" and C.age:GetText() == "6" and C.priceStatus:GetText() == "", "reopening reads saved settings")
+	check(C.age:GetText() == "6" and C.priceStatus:GetText() == "", "reopening reads saved settings")
 	C.defaults._scripts.OnClick(C.defaults)
 	C.apply._scripts.OnClick(C.apply)
-	check(S.feeBps == 500 and S.feeSource == "assumed" and S.maxAgeDays == 3, "defaults applied: 5% assumed, 3 days")
-	check(C.feeStatus:GetText():find("assumed"), "assumed source shown")
-	slash("fee 5")
-	check(S.feeBps == 500 and S.feeSource == "user" and printed[#printed]:find("5.00%%"), "/lph fee confirms an unchanged percentage")
-	check(C.feeStatus:GetText() == "set by you" and C.fee:GetText() == "5", "settings window follows /lph fee")
-	for _, cmd in ipairs({ "fee abc", "fee 60", "fee nan", "age -1", "age inf" }) do
+	check(S.maxAgeDays == 3 and S.feeBps == nil and S.feeSource == nil, "defaults applied: 3 days, no cut")
+	for _, cmd in ipairs({ "age -1", "age inf" }) do
 		slash(cmd)
-		check(S.feeBps == 500 and S.maxAgeDays == 3 and printed[#printed]:find("Usage"), "slash shares validation: " .. cmd)
+		check(S.maxAgeDays == 3 and printed[#printed]:find("Usage"), "slash shares validation: " .. cmd)
 	end
-	S.feeSource = "assumed"
 
-	-- Later pickups use the new assumptions; recorded ones keep theirs.
+	-- The retired /lph fee changes nothing and is not advertised.
 	local function picked()
 		local R = M.Build(s)
 		return R.byID[4304].contribution, R.byID[15000].contribution, R.byID[14344].contribution
 	end
 	local before, early = { picked() }, M.AcquisitionValue(4304, link(4304))
-	try("10", "1")
+	for _, cmd in ipairs({ "fee 10", "fee 0", "fee abc" }) do
+		slash(cmd)
+		check(printed[#printed]:find("retired") and S.feeBps == nil and S.feeSource == nil, "/lph fee is retired: " .. cmd)
+	end
+	slash("help")
+	local helpText = table.concat(printed, "\n", #printed - 9)
+	check(not helpText:find("/lph fee", 1, true) and not helpText:find("AH cut", 1, true) and helpText:find("/lph age", 1, true), "help lists no AH cut")
+	try("1")
 	local after, later = { picked() }, M.AcquisitionValue(4304, link(4304))
-	check(S.feeBps == 1000 and after[1] == before[1] and after[2] == before[2] and after[3] == before[3],
-		"applying prices does not reprice recorded pickups")
-	check(early.feeBps == 500 and later.feeBps == 1000 and later.unit < early.unit, "the next pickup is valued with the new AH cut")
+	check(after[1] == before[1] and after[2] == before[2] and after[3] == before[3], "applying prices does not reprice recorded pickups")
+	check(early.feeBps == 0 and early.feeSource == "none" and early.route == "AH" and early.unit == 1000 and later.unit == 1000,
+		"the next pickup is valued at the full 1000 quote")
 	C.defaults._scripts.OnClick(C.defaults)
 	C.apply._scripts.OnClick(C.apply)
-	check(S.feeBps == 500 and S.feeSource == "assumed" and S.maxAgeDays == 3, "restored defaults")
+	check(S.maxAgeDays == 3, "restored defaults")
 
 	-- Status: Auctionator and Disenchant are reported, not configured.
 	Config.Refresh()
@@ -1520,11 +1574,10 @@ do
 
 	-- Layout: everything inside the window, text fits or wraps into its room.
 	local L = Config.LAYOUT
-	C.fee.error:SetText("|cffff5555Enter a percent from 0 to 50.|r")
 	C.age.error:SetText("|cffff5555Enter 0 or more days.|r")
 	C.priceStatus:SetText("Defaults filled; Apply prices to save.")
 	Config.Refresh()
-	for _, fs in ipairs({ C.pricing, C.feeLabel, C.feeStatus, C.ageLabel, C.fee.error, C.age.error, C.priceStatus, C.panelHeader, C.viewLabel,
+	for _, fs in ipairs({ C.pricing, C.ageLabel, C.age.error, C.priceStatus, C.panelHeader, C.viewLabel,
 		C.statusHeader, C.scope, C.priceHelp, C.auctionator, C.disenchant }) do
 		local x = fs._point[4]
 		check(x >= 8 and x + fs._w <= L.width - 8, "settings text inside the window: " .. tostring(fs:GetText()))
@@ -1550,15 +1603,14 @@ do
 		local lines = rawget(w, "lines")
 		return w._point[5] - (lines and lines * L.line or w._h or 12)
 	end
-	local order = { C.age.error, C.priceHelp, C.apply, C.priceStatus, C.panelHeader, C.mini, C.showPanel, C.resetPanel, C.statusHeader,
+	local order = { C.pricing, C.ageLabel, C.age.error, C.priceHelp, C.apply, C.priceStatus, C.panelHeader, C.mini, C.showPanel, C.resetPanel, C.statusHeader,
 		C.auctionator, C.disenchant, C.scope, C.closeButton }
 	for i = 2, #order do
 		check(bottom(order[i - 1]) >= order[i]._point[5], "settings blocks do not overlap: " .. i)
 		check(bottom(order[i - 1]) - order[i]._point[5] <= 12, "no blank block in settings: " .. i)
 	end
 	check(L.height < 500, "settings window shrank with the pins section gone")
-	check(C.fee._point[4] > C.feeLabel._point[4] + measure(C.feeLabel:GetText(), C.feeLabel._font) and C.feeStatus._point[4] >= C.fee._point[4] + C.fee._w,
-		"fee label, input and source do not overlap")
+	check(C.age._point[4] > C.ageLabel._point[4] + measure(C.ageLabel:GetText(), C.ageLabel._font), "age label and input do not overlap")
 	C.closeButton._scripts.OnClick(C.closeButton)
 	unchanged(events0, s.active, "the settings window")
 end
@@ -2402,13 +2454,46 @@ end
 Panel.SetMode("mini")
 LazyPharmDB.ui.panel.miniLayout = "rows" -- an older build's Rows choice
 tick(10)
+-- A lot recorded by an older build under its 5% AH cut, and that build's
+-- custom 10% setting.
+check(s2.state == "recording", "recording before the reload")
+local oldVal = { ah = 1000, ahAge = 0, vend = 150, feeBps = 500, feeSource = "assumed", best = true, deOn = false, route = "AH", unit = 950, st = "ok" }
+s2:In(4304, 1, "loot", { at = clock, val = oldVal })
+-- An older raw-quote lot that never captured a fee: the old build valued it
+-- with its saved 10% setting.
+local rawVal = { ah = 1000, ahAge = 0, vend = 150 }
+s2:In(4304, 1, "loot", { at = clock, val = rawVal })
+local oldBuild = M.Env(s2)
+oldBuild.legacyFeeBps = 1000
+local rawBefore = ns.Report.LotValue(4304, link(4304), { val = rawVal }, M.ItemInfo(4304), "AH", oldBuild, true)
+check(rawBefore == 900, "the old build valued the raw lot at 10% off")
+local feeNetBefore = ns.Report.Build(s2, oldBuild).net
+local feeLeatherBefore = ns.Report.Build(s2, oldBuild).byID[4304].contribution
 fire("PLAYER_LOGOUT")
 local saved = LazyPharmDB
+LazyPharmDB.settings.feeBps, LazyPharmDB.settings.feeSource = 1000, "user"
 local activeBefore = s2.active
 clock = clock + 3600
 fire("ADDON_LOADED", "LazyPharm")
 fire("PLAYER_LOGIN")
 local again = M.Current()
+local S2 = LazyPharmDB.settings
+check(S2.feeBps == nil and S2.feeSource == nil and S2.maxAgeDays == 3 and S2.legacyFeeBps == 1000 and S2.legacyFeeSource == "user",
+	"reload: an old saved cut is retired, kept only for lots without their own")
+check(ns.Report.LotValue(4304, link(4304), { val = rawVal }, M.ItemInfo(4304), "AH", M.Env(again), true) == rawBefore, "reload: the raw lot keeps 900")
+local reloadQuote = Auctionator.API.v1.GetAuctionPriceByItemID
+Auctionator.API.v1.GetAuctionPriceByItemID = function(_, id)
+	return id == 4304 and 1000 or reloadQuote(_, id)
+end
+local nextPickup = M.AcquisitionValue(4304, link(4304))
+Auctionator.API.v1.GetAuctionPriceByItemID = reloadQuote
+check(nextPickup.feeBps == 0 and nextPickup.route == "AH" and nextPickup.unit == 1000, "reload: the next pickup uses the full 1000 quote, not 10% off")
+local oldLot
+for _, lot in ipairs(again.items[4304].lots) do
+	oldLot = lot.val and lot.val.feeBps == 500 and lot or oldLot
+end
+check(oldLot and oldLot.val.unit == 950 and oldLot.val.feeSource == "assumed", "reload: the old lot keeps its recorded cut")
+check(M.Build(again).net == feeNetBefore and M.Build(again).byID[4304].contribution == feeLeatherBefore, "reload: no automatic revaluation")
 check(again.state == "paused" and again.pauseReason == "reload", "reload pauses")
 check(again.active == activeBefore, "offline time excluded")
 check(again.summary and again.summary.live and again.savedAt, "logout keeps a live estimate")
@@ -2463,10 +2548,10 @@ do
 	end
 	local potion, pe = rowOf(3385)
 	local shard, se = rowOf(14344)
-	check(potion and potion:IsShown() and potion.source:IsShown() and potion.source._tex:find("Coin", 1, true) and rowsText(potion.tip):find("Source\tVendor", 1, true),
-		"vendor-valued item: coin source icon, Vendor on hover")
-	check(shard and shard:IsShown() and not shard.source:IsShown() and se.value == nil and not rowsText(shard.tip):find("Source", 1, true)
-		and plain(shard.each:GetText()) == "?", "unpriced item: no source icon or source guessed")
+	check(potion and potion:IsShown() and rawget(potion, "source") == nil and rowsText(potion.tip):find("Source\tVendor", 1, true),
+		"vendor-valued item: no source icon, Vendor on hover")
+	check(shard and shard:IsShown() and rawget(shard, "source") == nil and se.value == nil and not rowsText(shard.tip):find("Source", 1, true)
+		and plain(shard.amount:GetText()) == "?" and not shard.share:IsShown(), "unpriced item: no source icon, source guessed or fill")
 	check(pe.row.acquiredRoutes.Vendor == 1, "potion source from its recorded pickup route")
 end
 UI.Show()
@@ -3464,7 +3549,7 @@ do
 	local list, builds, timelines = {}, 0, 0
 	for i = 1, 20 do
 		list[i] = { itemID = 100000 + i, name = ("Item %d with a rather long descriptive name"):format(i), qty = i, perHour = 100 * i,
-			unknown = 0, value = 10, valuePerHour = 10, row = { inBy = {} } }
+			unknown = 0, known = i, value = 10, unit = 10 / i, valuePerHour = 10, row = { inBy = {} } }
 	end
 	Rpt.Acquired = function()
 		return list
@@ -3515,7 +3600,7 @@ do
 	local W, H = P._w, P._h
 	local m5 = P.items[5]
 	local fit5 = rowFit(m5)
-	check(-listBottom() <= H - 32 and m5._w == W - 30 and not fit5 and m5.count:GetText() == "x 5" and m5.name:IsTruncated() and m5._point[5] == -4 * 17
+	check(-listBottom() <= H - 32 and m5._w == W - 30 and not fit5 and m5.count:GetText() == "x 5" and not m5.name:IsTruncated() and m5._point[5] == -4 * 17
 		and P.itemBar._point[1] == "TOPRIGHT" and P.itemBar._point[2] == P.list and P.list._w == W - 20 and P.itemBar._h == P.list._h,
 		"resize: item rows use the width beside the bar and stay above the controls: " .. tostring(fit5))
 	check(P.hero._w == W - 20 and P.hero.sub._point[4] + P.hero.sub._w == W - 20, "resize: hero uses the width")
@@ -3738,7 +3823,7 @@ do
 			"list: sixteen items in a tall window all show, no range or bar")
 		local many = {}
 		for i = 1, 200 do
-			many[i] = { itemID = 200000 + i, name = ("Many %d"):format(i), qty = i, perHour = i, unknown = 0, value = 1, valuePerHour = 1, row = { inBy = {} } }
+			many[i] = { itemID = 200000 + i, name = ("Many %d"):format(i), qty = i, perHour = i, unknown = 0, known = i, value = 1, unit = 1 / i, valuePerHour = 1, row = { inBy = {} } }
 		end
 		cur = many
 		Panel.Refresh()
@@ -3829,7 +3914,7 @@ do
 		local function entry(i, name, qty, value, unknown, perHour, routes, varied)
 			local known = qty - unknown
 			return { itemID = 300000 + i, name = name, qty = qty, value = value, unknown = unknown, known = known,
-				unit = value and known > 0 and value / known or nil, perHour = perHour, valuePerHour = value,
+				unit = value and known > 0 and value / known or nil, perHour = perHour, valuePerHour = perHour and value,
 				row = { inBy = { loot = qty }, acquiredRoutes = routes, acquiredVaried = varied, acquiredNotes = {} } }
 		end
 		local cur = {
@@ -3843,6 +3928,8 @@ do
 			entry(8, "Partial Coins", 4, 3 * 123456, 1, 0.01, { Vendor = 1, AH = 2 }),
 			entry(9, "Hoard", 1, 1.234567891e19, 0, 5e15, {}), -- past every short form; no route recorded
 		}
+		cur[4].valuePerHour = 0.3 -- 0.3c an hour
+		local star = Mo.Colorize("*", "risk")
 		local realAcquired, calls = Rpt.Acquired, 0
 		Rpt.Acquired = function()
 			calls = calls + 1
@@ -3850,11 +3937,11 @@ do
 		end
 		local function row(i)
 			local m = P.items[i]
-			return m, m.each:GetText(), m.total:GetText(), m.count:GetText()
+			return m, m.amount:GetText(), m.count:GetText()
 		end
-		-- Every shown row: icon, name and count, then the source, unit amount,
-		-- "ea", dot and total on one unlabelled line, in order, inside the row;
-		-- values fit; a cut name keeps a useful width.
+		-- Every shown row: icon, name and count, then the source and the value
+		-- per hour on one unlabelled line, in order, inside the row; values
+		-- fit; a cut name keeps a useful width.
 		local function fits(label)
 			check(rawget(P, "cols") == nil and rawget(P, "listLabel") == nil and rawget(P, "badge") == nil, label .. ": no headings or price indicator")
 			for _, m in ipairs(P.items) do
@@ -3866,9 +3953,9 @@ do
 		end
 		drag(P, 407, 540)
 		check(P.items[2]._point[5] == -17 and P.list._point[5] == -66 and shownItems() == 9 and not P.itemBar:IsShown(), "values: 407 wide, one line per item")
-		local m1, e1, t1 = row(1)
+		local m1, a1 = row(1)
 		local name407 = m1.name._w
-		check(e1 == Mo.Format(20000) and t1 == Mo.Format(60000) and m1.name:IsTruncated(), "values: 2g each, 6g total; long name cut")
+		check(a1 == Mo.Format(60000) .. "/h" and m1.name:IsTruncated(), "values: 6g an hour, not 2g each; long name cut")
 		fits("values 407")
 		local b0 = calls
 		down(P.grip)
@@ -3878,52 +3965,47 @@ do
 		check(P.items[2]._point[5] == -17 and P.list._point[5] == -66 and m1.name._w >= name407 and rawget(m1, "rate") == nil,
 			"values: nothing changes at the old two-line threshold")
 		fits("values 408")
-		local m2, e2, t2, r2 = row(2)
-		check(e2 == "12.3k" .. Mo.GOLD_ICON and t2 == "24.7k" .. Mo.GOLD_ICON and r2 == "x 2", "values: large amounts compact without a rounding mark")
+		local m2, a2, r2 = row(2)
+		check(a2 == "24.7k" .. Mo.GOLD_ICON .. "/h" and r2 == "x 2", "values: large amounts compact without a rounding mark")
 		local tip2 = rowsText(m2.tip)
 		check(tip2:find(Mo.Format(123456789), 1, true) and tip2:find(Mo.Format(2 * 123456789), 1, true), "values: exact amounts on hover")
-		local m3, e3, t3 = row(3)
-		check(e3 == Mo.Format(1500) .. Mo.Colorize("*", "risk") and t3 == Mo.Format(4500) .. Mo.Colorize("*", "risk"), "values: partial average and subtotal")
-		check(rowsText(m3.tip):find("\nSource\tDisenchant\n3 of 8 priced$") and #m3.tip == 8 and m3.source:IsShown() and m3.source._tex:find("Disenchant", 1, true),
+		local m3, a3 = row(3)
+		check(a3 == Mo.Format(4500) .. "/h" .. star, "values: partial subtotal's rate marked")
+		check(rowsText(m3.tip):find("\nSource\tDisenchant\n3 of 8 priced$") and #m3.tip == 9 and rawget(m3, "source") == nil,
 			"values: partial hover counts priced copies; their Disenchant source shown")
-		local _, e4, t4 = row(4)
-		check(e4 == "<" .. Mo.Format(1) and t4 == Mo.Format(1), "values: a tiny estimate is not zero")
-		local m5, e5, t5 = row(5)
-		check(e5 == Mo.Colorize("?", "unknown") and t5 == e5 and rowsText(m5.tip):find("Each\tUnpriced\nTotal\tUnpriced$") and not m5.source:IsShown(),
+		local _, a4 = row(4)
+		check(a4 == "<" .. Mo.Format(1) .. "/h", "values: a tiny rate is not zero")
+		local m5, a5 = row(5)
+		check(a5 == Mo.Colorize("?", "unknown") and rowsText(m5.tip):find("Each\tUnpriced\nTotal\tUnpriced$") and rawget(m5, "source") == nil,
 			"values: unpriced, no source")
-		local m6, e6, t6, r6 = row(6)
-		check(e6 == Mo.Format(0) and t6 == Mo.Format(0) and r6 == "x 1" and m6.tip[2][2] == "1" and plain(m6.tip[3][2]) == "..."
-			and m6.tip[5][2] == Mo.Format(0) and noWarming(rowsText(m6.tip)), "values: known zero; rate pending, value shown")
-		check(m6.source:IsShown() and m6.source._tex:find("Auctioneer", 1, true) and rowsText(m6.tip):find("\nSource\tAH$"), "values: a known zero keeps its AH source")
-		local m7, e7, t7, r7 = row(7)
-		check(e7 == "12.3" .. Mo.GOLD_ICON and t7 == Mo.Format(123500) and r7 == "x 1" and rowsText(m7.tip):find(Mo.Format(123456), 1, true),
-			"values: compact amounts keep the coin detail that fits beside the source icon, exact on hover")
-		local _, e8, t8, r8 = row(8)
-		check(e8 == "12.3" .. Mo.GOLD_ICON .. Mo.Colorize("*", "risk") and t8 == Mo.Format(370400) .. Mo.Colorize("*", "risk") and r8 == "x 4",
-			"values: partial marks kept on short amounts; a slow rate is not zero")
-		local _, e9, t9, r9 = row(9)
-		check(e9 == ">999T" .. Mo.GOLD_ICON and t9 == e9 and r9 == "x 1", "values: the last short form for huge amounts")
+		local m6, a6, r6 = row(6)
+		check(plain(a6) == "..." and a6 == m6.tip[3][2] and r6 == "x 1" and m6.tip[2][2] == "1"
+			and m6.tip[5][2] == Mo.Format(0) and noWarming(rowsText(m6.tip)), "values: known zero; rate pending, total on hover")
+		check(rawget(m6, "source") == nil and rowsText(m6.tip):find("\nSource\tAH$"), "values: a known zero keeps its AH source")
+		local m7, a7, r7 = row(7)
+		check(a7 == Mo.Format(123500) .. "/h" and r7 == "x 1" and rowsText(m7.tip):find(Mo.Format(123456), 1, true),
+			"values: compact amounts keep the coin detail that fits, exact on hover")
+		local _, a8, r8 = row(8)
+		check(isRate(a8, 3 * 123456, true) and a8 ~= Mo.Format(3 * 123456) .. "/h" .. star and r8 == "x 4", "values: partial marks kept on short amounts")
+		local _, a9, r9 = row(9)
+		check(a9 == ">999T" .. Mo.GOLD_ICON .. "/h" and r9 == "x 1", "values: the last short form for huge amounts")
 		local tip1 = P.items[1].tip
-		check(tip1[1] == cur[1].name and tip1[4][1] == "Avg each" and tip1[4][2] == Mo.Format(20000) and #tip1 == 9, "values: hover names the full item and its average")
-		local mixedIcon = P.items[1].source._tex
-		check(P.items[1].source:IsShown() and rowsText(tip1):find("\nSource\tMixed\n  AH\t2\n  Disenchant\t1$") and not mixedIcon:find("Auctioneer", 1, true)
-			and not mixedIcon:find("Disenchant", 1, true) and not mixedIcon:find("Coin", 1, true), "values: two sources: Mixed icon, counts in a fixed order")
-		check(P.items[2].source._tex:find("Coin", 1, true) and rowsText(P.items[2].tip):find("\nSource\tVendor$")
-			and P.items[4].source._tex == P.items[2].source._tex and rowsText(P.items[4].tip):find("\nSource\tVendor$")
-			and P.items[7].source._tex:find("Auctioneer", 1, true) and P.items[2].source._tex ~= P.items[7].source._tex,
-			"values: Vendor and AH icons distinct; a zero-count route ignored")
-		check(P.items[8].source._tex == mixedIcon and rowsText(P.items[8].tip):find("\nSource\tMixed\n  AH\t2\n  Vendor\t1\n3 of 4 priced$")
-			and not P.items[9].source:IsShown() and not rowsText(P.items[9].tip):find("Source", 1, true),
-			"values: partial Mixed counts its priced copies; no route recorded, no icon")
-		for _, w in ipairs({ 300, 310, 600, 1920 }) do
+		check(tip1[1] == cur[1].name and tip1[4][1] == "Avg each" and tip1[4][2] == Mo.Format(20000) and #tip1 == 10, "values: hover names the full item and its average")
+		check(rawget(P.items[1], "source") == nil and rowsText(tip1):find("\nSource\tMixed\n  AH\t2\n  Disenchant\t1$"),
+			"values: Mixed and source counts stay on hover")
+		check(rowsText(P.items[2].tip):find("\nSource\tVendor$") and rowsText(P.items[4].tip):find("\nSource\tVendor$")
+			and rowsText(P.items[7].tip):find("\nSource\tAH$"), "values: Vendor and AH kept on hover; a zero-count route ignored")
+		check(rowsText(P.items[8].tip):find("\nSource\tMixed\n  AH\t2\n  Vendor\t1\n3 of 4 priced$")
+			and not rowsText(P.items[9].tip):find("Source", 1, true), "values: partial Mixed and unpriced source facts stay honest")
+		for _, w in ipairs({ 500, 700, 1000 }) do
 			drag(P, w, 540)
 			fits("values " .. w)
 		end
-		local _, e7w = row(7)
-		check(e7w == Mo.Format(123456), "values: a wide window shows the exact amount")
+		local _, a7w = row(7)
+		check(a7w == Mo.Format(123456) .. "/h", "values: a wide window shows the exact amount")
 		-- Minimum with the bar: five rows beside it, all on one line.
 		drag(P, 300, 202)
-		check(shownItems() == 5 and P.itemBar:IsShown() and P.items[1]._w == 300 - 30 and P.items[1].total._point[4] + P.items[1].total._w == 270
+		check(shownItems() == 5 and P.itemBar:IsShown() and P.items[1]._w == 300 - 30 and P.items[1].amount._point[4] + P.items[1].amount._w == 270
 			and P.itemBar._point[4] == 0, "values: minimum with the bar")
 		fits("values 300 with bar")
 		P.itemBar:SetValue(4)
@@ -3933,14 +4015,14 @@ do
 		drag(P, 408, 540)
 		cur = { cur[3], cur[1] }
 		Panel.Refresh()
-		_, e1 = row(1)
-		local _, eb = row(2)
-		check(P.items[1].name:GetText() == "Partial" and e1:find(Mo.Format(1500), 1, true) and eb == Mo.Format(20000), "values: re-rank rebinds values")
-		check(P.items[1].source._tex:find("Disenchant", 1, true) and P.items[2].source._tex == mixedIcon, "values: re-rank rebinds source icons")
+		_, a1 = row(1)
+		local _, ab = row(2)
+		check(P.items[1].name:GetText() == "Partial" and a1 == Mo.Format(4500) .. "/h" .. star and ab == Mo.Format(60000) .. "/h", "values: re-rank rebinds values")
+		check(rowsText(P.items[1].tip):find("Source\tDisenchant", 1, true) and rowsText(P.items[2].tip):find("Source\tMixed", 1, true), "values: re-rank rebinds source facts on hover")
 		for i = 3, #P.items do
 			local m = P.items[i]
-			check(not m:IsShown() and m.name:GetText() == "" and m.count:GetText() == "" and m.each:GetText() == "" and m.ea:GetText() == "" and m.sep:GetText() == ""
-				and m.total:GetText() == "" and not m.source:IsShown(),
+			check(not m:IsShown() and m.name:GetText() == "" and m.count:GetText() == "" and m.amount:GetText() == ""
+				and rawget(m, "source") == nil and not m.share:IsShown(),
 				"values: no stale values in hidden row " .. i)
 		end
 		-- Counts: a short name keeps its count beside it; large counts shorten
@@ -3956,11 +4038,281 @@ do
 			end
 			check(table.concat(counts, ",") == "x 1,x 1234,x 123k,x 98.8M", "counts " .. w .. ": " .. table.concat(counts, ","))
 			check(P.items[1].count._point[4] == 18 + P.items[1].name:GetStringWidth() + 4 and not P.items[1].name:IsTruncated(), "counts " .. w .. ": beside a short name")
-			check(P.items[3].name:IsTruncated() and P.items[3].count._point[4] + P.items[3].count._w + 4 <= P.items[3].each._point[4],
+			check(P.items[3].name:IsTruncated() and P.items[3].count._point[4] + P.items[3].count._w + 4 <= P.items[3].amount._point[4],
 				"counts " .. w .. ": a long name is cut before its count")
 			check(P.items[4].tip[2][1] == "Acquired" and P.items[4].tip[2][2] == "98765432", "counts " .. w .. ": exact count on hover")
 		end
 		Rpt.Acquired = realAcquired
+		drag(P, 310, 220)
+		Panel.Refresh()
+	end
+
+	-- Share bars: each row's fill is its item's share of the whole list's
+	-- known acquired value, behind its icons and text; the hover gives the
+	-- percent. Its hue runs from yellow to green by the larger of that share
+	-- and how far the item's unit value exceeds the session's average. Only a
+	-- new list renormalizes or recolors, never scrolling or resizing.
+	do
+		local function entry(i, name, value, unknown)
+			local qty = 4
+			unknown = unknown or (value == nil and qty or 0)
+			local known = qty - unknown
+			return { itemID = 310000 + i, name = name, qty = qty, value = value, unknown = unknown, known = known,
+				unit = value and known > 0 and value / known or nil, perHour = qty, valuePerHour = value,
+				row = { inBy = { loot = qty }, acquiredRoutes = { AH = known }, acquiredNotes = {} } }
+		end
+		local function shareTip(m)
+			for _, l in ipairs(m.tip or {}) do
+				if type(l) == "table" and (l[1] == "Loot value share" or l[1] == "Share of known loot value") then
+					return l[2], l[1]
+				end
+			end
+		end
+		local function filled(m)
+			return m.share:IsShown() and m.share._w or 0
+		end
+		local function near(a, b)
+			return math.abs(a - b) < 1e-9
+		end
+		-- Row m's bar hue: 0 yellow to 1 green, read from its left color (the
+		-- gradient's, or the solid fill's), and whether it is one consistent
+		-- yellow-to-green mix at the approved strength.
+		local Y, G = { 0.95, 0.78, 0.20 }, { 0.25, 0.85, 0.35 }
+		local function hue(m)
+			local t = m.share
+			local g = rawget(t, "_gradient")
+			local c = g and g[2] or t._colorTex
+			local h = (c[1] - Y[1]) / (G[1] - Y[1])
+			local ok = h >= -1e-9 and h <= 1 + 1e-9
+			for k = 1, 3 do
+				ok = ok and near(c[k], Y[k] + (G[k] - Y[k]) * h) and (not g or near(g[3][k], c[k]))
+			end
+			ok = ok and (g and near(c[4], 0.32) and near(g[3][4], 0.20) or not g and near(c[4], 0.26))
+			return h, ok
+		end
+		-- The hue the list should give entry e: max(share, unit standout).
+		local function expected(list, e)
+			local V, Q = 0, 0
+			for _, x in ipairs(list) do
+				if x.value then
+					Q = Q + x.known
+					V = V + math.max(0, x.value)
+				end
+			end
+			local b = e.unit > V / Q and math.min(1, math.log(e.unit / (V / Q)) / math.log(4)) or 0
+			return math.max(e.value / V, b)
+		end
+		-- Every shown filled row's hue matches the formula for its item.
+		local function huesMatch(list, label)
+			for _, m in ipairs(P.items) do
+				if m:IsShown() and m.share:IsShown() then
+					local e
+					for _, x in ipairs(list) do
+						e = x.name == m.name:GetText() and x or e
+					end
+					local h, ok = hue(m)
+					check(ok and near(h, expected(list, e)), label .. ": " .. e.name .. " hue " .. h)
+				end
+			end
+		end
+		-- Row i's fill as a fraction of its row's width.
+		local function frac(i)
+			return filled(P.items[i]) / P.items[i]._w
+		end
+		local function zeros(from, to)
+			local out = {}
+			for i = from, to do
+				out[#out + 1] = entry(i, "Zero " .. i, 0)
+			end
+			return out
+		end
+		local A, B, C = entry(1, "Alpha", 6000), entry(2, "Bravo", 3000), entry(3, "Charlie", 1000)
+		local cur = { A, B, C }
+		for _, z in ipairs(zeros(4, 7)) do
+			cur[#cur + 1] = z
+		end
+		local realAcquired, realBuild, lists, builds = Rpt.Acquired, M.Build, 0, 0
+		Rpt.Acquired = function()
+			lists = lists + 1
+			return cur
+		end
+		local session = {}
+		M.Build = function(...)
+			builds = builds + 1
+			local R = realBuild(...)
+			R.session = session
+			return R
+		end
+		drag(P, 300, 202)
+		Panel.Refresh()
+		local SH = P.items[1].share
+		check(SH._layer == "BACKGROUND" and SH._parent == P.items[1] and SH._point[1] == "TOPLEFT" and SH._point[4] == 0 and SH._point[5] == 0
+			and SH._h == 16 and P.items[1].icon._layer == "ARTWORK", "share: a background fill at the row's left, within its 16px line, under icon and text")
+		check(SH._colorTex[1] == 1 and SH._colorTex[4] == 1 and rawget(SH, "_gradient") and SH._gradient[1] == "HORIZONTAL" and near(SH._gradient[2][4], 0.32)
+			and near(SH._gradient[3][4], 0.20) and select(2, hue(P.items[1])), "share: one yellow-to-green hue on a white base, lighter to the right")
+		-- Alpha (unit 15s) is over four times the 3.57s average copy: fully
+		-- green; Bravo (7.5s) part way; Charlie (2.5s) below it, by its 10%.
+		check(near(hue(P.items[1]), 1) and near(hue(P.items[2]), math.log(750 / (10000 / 28)) / math.log(4)) and near(hue(P.items[3]), 0.1),
+			"share: standout or share, whichever is greater: " .. hue(P.items[1]) .. "," .. hue(P.items[2]) .. "," .. hue(P.items[3]))
+		huesMatch(cur, "share: hues")
+		check(SH._gradient[3][4] >= 0.15 and SH._gradient[3][4] < SH._gradient[2][4], "share: the right end stays visible, never transparent")
+		local w = P.items[1]._w
+		check(w == 270 and P.itemBar:IsShown(), "share: minimum with the bar")
+		check(near(filled(P.items[1]), w * 0.6) and near(filled(P.items[2]), w * 0.3) and near(filled(P.items[3]), w * 0.1)
+			and not P.items[4].share:IsShown() and not P.items[5].share:IsShown(), "share: 60/30/10 of the row; zeros unfilled; the top item is not full width")
+		check(shareTip(P.items[1]) == "60%" and shareTip(P.items[2]) == "30%" and shareTip(P.items[3]) == "10%" and shareTip(P.items[4]) == "0%"
+			and select(2, shareTip(P.items[1])) == "Loot value share", "share: hover percents of loot value")
+		check(P.items[1].name:GetText() == "Alpha" and P.items[3].name:GetText() == "Charlie", "share: value order unchanged")
+		-- Scrolling and resizing repaint cached shares: no list or report work.
+		local l0, b0 = lists, builds
+		down(P.grip)
+		P.itemBar:SetValue(2)
+		check(P.items[1].name:GetText() == "Charlie" and near(filled(P.items[1]), w * 0.1) and shareTip(P.items[1]) == "10%"
+			and not P.items[2].share:IsShown(), "share: an offscreen leader still counts; scrolling does not renormalize the page")
+		check(near(hue(P.items[1]), 0.1), "share: a rebound row takes its new item's hue, not the old one's")
+		P.itemBar:SetValue(0)
+		P:SetSize(408, 540)
+		local w2 = P.items[1]._w
+		check(w2 == 388 and not P.itemBar:IsShown() and near(filled(P.items[1]), w2 * 0.6) and near(filled(P.items[3]), w2 * 0.1)
+			and shareTip(P.items[1]) == "60%", "share: a wider, taller window without the bar: same percent, the row's width")
+		P:SetSize(300, 600)
+		check(near(frac(2), 0.3) and shareTip(P.items[2]) == "30%", "share: taller window")
+		P:SetSize(300, 202)
+		check(lists == l0 and builds == b0, "share: scroll and resize rebuild nothing")
+		check(near(hue(P.items[1]), 1) and near(hue(P.items[3]), 0.1), "share: scroll and resize keep each item's hue")
+		up(P.grip)
+		for i, m in ipairs(P.items) do
+			check(#m._textures == 2, "share: one fill per pooled row " .. i)
+		end
+		-- A new pickup renormalizes every row and the open hover.
+		P.items[2]._scripts.OnEnter(P.items[2])
+		local D = entry(8, "Delta", 10000)
+		cur = { D, A, B, C }
+		Panel.Refresh()
+		local function tipShare()
+			for _, l in ipairs(GameTooltip._tipLines) do
+				if l[1] == "Loot value share" then
+					return l[2]
+				end
+			end
+		end
+		check(P.items[1].name:GetText() == "Delta" and near(frac(1), 0.5) and near(frac(2), 0.3) and near(frac(3), 0.15) and near(frac(4), 0.05) and not P.items[5]:IsShown() and not P.items[5].share:IsShown(),
+			"share: a new pickup changes every share; a freed row keeps no fill")
+		check(GameTooltip:IsOwned(P.items[2]) and GameTooltip._tipLines[1][1] == "Alpha" and tipShare() == "30%", "share: the open hover follows")
+		GameTooltip:Hide()
+		-- Unknown copies: the known subtotal counts, the hover says so; unpriced and tiny.
+		cur = { entry(9, "Echo", 7999), entry(10, "Partial", 2000, 2), entry(11, "Tiny", 1), entry(12, "Unpriced", nil) }
+		Panel.Refresh()
+		local _, label = shareTip(P.items[1])
+		check(label == "Share of known loot value" and shareTip(P.items[1]) == "80%" and shareTip(P.items[2]) == "20%"
+			and near(frac(2), 0.2), "share: known subtotals over the known value, labelled honestly")
+		check(shareTip(P.items[3]) == "<0.1%" and P.items[3].share:IsShown() and near(frac(3), 1 / 10000),
+			"share: a tiny share is its true sliver, <0.1% on hover")
+		check(P.items[4].name:GetText() == "Unpriced" and not P.items[4].share:IsShown() and shareTip(P.items[4]) == nil
+			and P.items[4].amount:GetText() == ns.Money.Colorize("?", "unknown"), "share: unpriced keeps ?, no fill or share")
+		huesMatch(cur, "share: partial hues")
+		cur = { entry(13, "Third", 1000), entry(14, "Thirds", 2000) }
+		Panel.Refresh()
+		check(shareTip(P.items[1]) == "33.3%" and shareTip(P.items[2]) == "66.7%" and select(2, shareTip(P.items[1])) == "Loot value share", "share: one decimal")
+		-- Nothing known: no fills, no share, no division.
+		cur = { entry(15, "Nil", nil), entry(16, "Naught", 0) }
+		Panel.Refresh()
+		for i = 1, 2 do
+			check(not P.items[i].share:IsShown() and shareTip(P.items[i]) == nil, "share: no known value, no fill or share " .. i)
+		end
+		-- Another session, then an empty one: no stale fills.
+		cur = { A, B, C }
+		Panel.Refresh()
+		session = {}
+		cur = { entry(17, "Solo", 500) }
+		Panel.Refresh()
+		check(near(frac(1), 1) and shareTip(P.items[1]) == "100%" and not P.items[2].share:IsShown() and not P.items[3].share:IsShown(),
+			"share: another session's sole item is all of it; old fills gone")
+		check(near(hue(P.items[1]), 1), "share: a sole contributor is green")
+		-- Hue examples over one active hour; qty copies, value in copper.
+		local function lot(i, name, qty, value, unknown)
+			unknown = unknown or 0
+			local known = qty - unknown
+			return { itemID = 320000 + i, name = name, qty = qty, value = value, unknown = unknown, known = known,
+				unit = value and known > 0 and value / known or nil, perHour = qty, valuePerHour = value,
+				row = { inBy = { loot = qty }, acquiredRoutes = { AH = known }, acquiredNotes = {} } }
+		end
+		-- 100 cheap copies and two dear ones, 10g each: equal bars and rates;
+		-- the dear pair is greener, the bulk not punished below its half.
+		cur = { lot(1, "Bulk", 100, 100000), lot(2, "Gems", 2, 100000) }
+		Panel.Refresh()
+		check(near(frac(1), 0.5) and near(frac(2), 0.5) and P.items[1].amount:GetText() == ns.Money.Format(100000) .. "/h"
+			and P.items[2].amount:GetText() == P.items[1].amount:GetText(), "hue: equal shares, equal 10g/h")
+		check(hue(P.items[2]) > hue(P.items[1]) and near(hue(P.items[2]), 1) and hue(P.items[1]) >= 0.5, "hue: the dear pair is greener; bulk keeps its share: "
+			.. hue(P.items[1]) .. "," .. hue(P.items[2]))
+		huesMatch(cur, "hue: bulk and gems")
+		-- A bulk material making 80% of the value, each copy 0.05%: still strongly green.
+		cur = { lot(3, "Cloth", 2000, 800000), lot(4, "Ore", 5, 50000), lot(5, "Herb", 5, 50000), lot(6, "Leather", 10, 50000), lot(7, "Meat", 20, 50000) }
+		Panel.Refresh()
+		check(P.items[1].name:GetText() == "Cloth" and near(frac(1), 0.8) and near(hue(P.items[1]), 0.8), "hue: an 80% bulk contributor is strongly green: " .. hue(P.items[1]))
+		huesMatch(cur, "hue: bulk majority")
+		-- Equal unit values: hue follows share, monotonic, small ones yellow-side.
+		cur = { lot(8, "Six", 6, 600), lot(9, "Three", 3, 300), lot(10, "One", 1, 100) }
+		Panel.Refresh()
+		check(near(hue(P.items[1]), 0.6) and near(hue(P.items[2]), 0.3) and near(hue(P.items[3]), 0.1), "hue: equal unit values follow share, none green by tying")
+		-- Same share, rising unit value: never less green; full at four times the average.
+		cur = { lot(11, "Three", 400, 1200), lot(12, "Four", 300, 1200), lot(13, "Six", 200, 1200), lot(14, "Twelve", 100, 1200) }
+		Panel.Refresh()
+		local hs = {}
+		for i = 1, 4 do
+			hs[i] = hue(P.items[i])
+		end
+		local order = {}
+		for i = 1, 4 do
+			order[i] = P.items[i].name:GetText()
+		end
+		check(table.concat(order, ",") == "Three,Four,Six,Twelve" and near(hs[1], 0.25) and near(hs[2], 0.25) and near(hs[3], 0.25)
+			and near(hs[4], math.log(2.5) / math.log(4)) and hs[4] > hs[3], "hue: a higher unit value never lowers the hue: " .. table.concat(hs, ","))
+		-- Unknown copies dilute neither an item's unit value nor the average,
+		-- including an unpriced item scrolled out of view; a known zero's
+		-- copies count in the average but it gets no fill.
+		cur = { lot(15, "Half", 10, 2000, 8), lot(16, "Other", 2, 2000), lot(17, "Nought", 1, 0) }
+		for _, z in ipairs(zeros(18, 21)) do
+			z.value, z.unknown, z.known, z.unit = nil, 4, 0, nil
+			cur[#cur + 1] = z
+		end
+		cur[#cur + 1] = lot(22, "Hidden", 500, nil, 500)
+		Panel.Refresh()
+		check(P.more:IsShown() and near(hue(P.items[1]), 0.5) and near(hue(P.items[2]), 0.5) and not P.items[3].share:IsShown(),
+			"hue: unknown copies excluded; equal known units follow share: " .. hue(P.items[1]) .. "," .. hue(P.items[2]))
+		huesMatch(cur, "hue: unknown copies")
+		for _ = 1, 3 do
+			Panel.Refresh()
+		end
+		for i, m in ipairs(P.items) do
+			check(#m._textures == 2, "hue: recoloring adds no textures " .. i)
+		end
+		cur = {}
+		Panel.Refresh()
+		check(P.items[1]:IsShown() and plain(P.items[1].name:GetText()) == "No items yet" and not P.items[1].share:IsShown(), "share: the empty row has no fill")
+		-- Clients: the older gradient call, or a solid fill where none exists;
+		-- either way the same widths, and no errors.
+		cur = { A, B, C }
+		for _, api in ipairs({ "alpha", "none" }) do
+			gradientAPI = api
+			for i = #P.items, 1, -1 do
+				P.items[i]:Hide()
+				P.items[i] = nil
+			end
+			Panel.Refresh()
+			local m = P.items[1]
+			local t = m.share
+			check(near(frac(1), 0.6) and near(frac(2), 0.3) and shareTip(m) == "60%", api .. " client: same widths and percents")
+			if api == "alpha" then
+				check(rawget(t, "_gradient") and t._gradient[1] == "HORIZONTAL" and near(t._gradient[2][4], 0.32) and near(t._gradient[3][4], 0.20), "alpha client: the same visible gradient")
+			else
+				check(rawget(t, "_gradient") == nil and t._colorTex[1] < 1 and near(t._colorTex[4], 0.26), "no-gradient client: a visible solid fill")
+			end
+			check(select(2, hue(m)) and near(hue(m), 0.6) and near(hue(P.items[3]), 0.1), api .. " client: the same hues")
+			huesMatch(cur, api .. " client")
+		end
+		gradientAPI = "color"
+		Rpt.Acquired, M.Build = realAcquired, realBuild
 		drag(P, 310, 220)
 		Panel.Refresh()
 	end
@@ -4192,7 +4544,7 @@ do
 	local function collect()
 		for _, m in ipairs(P.items) do
 			if m:IsShown() then
-				seen[m.name:GetText()] = { m.count:GetText(), m.each:GetText(), m.total:GetText(), m.source:IsShown() and m.source._tex or nil, rowsText(m.tip) }
+				seen[m.name:GetText()] = { m.count:GetText(), m.amount:GetText(), plain(m.amount:GetText()), rowsText(m.tip):match("\nSource\t([^\n]+)"), rowsText(m.tip) }
 				local bad = rowFit(m)
 				check(not bad, "all loot row " .. m.name:GetText() .. ": " .. tostring(bad))
 			end
@@ -4203,18 +4555,14 @@ do
 	P.list._scripts.OnMouseWheel(P.list, -2)
 	check(P.more.text:GetText() == "2-6 of 6", "all loot: the wheel reaches the last item")
 	collect()
-	-- At the minimum width a two-coin total may show as one coin, exact on hover.
-	local function shown(v, text)
-		local silver = ("%.1f"):format(v / 100):gsub("%.0$", "") .. Mo.SILVER_ICON
-		return text == Mo.Format(v) or v >= 100 and v < 10000 and text == silver
-	end
+	-- Each row shows its value per hour; exact Each and Total stay on hover.
 	local meatRow = seen["Tender Wolf Meat"]
-	check(meatRow and meatRow[1] == "x 3" and shown(meatValue, meatRow[3]) and meatRow[5]:find("Total\t" .. plain(Mo.Format(meatValue)), 1, true),
-		"all loot: sold meat keeps its count and captured total")
-	check(seen["Tender Wolf Meat"][4] and seen["Tender Wolf Meat"][4]:find("Auctioneer", 1, true) and seen["Vibrant Plume"][4] == seen["Tender Wolf Meat"][4]
-		and seen["Torn Fur"][4] and seen["Torn Fur"][4]:find("Coin", 1, true) and seen[unknown.name][4] == nil and seen["Plain Pebble"][4] == nil,
-		"all loot: sources as captured at pickup after new quotes and a sale; none for unpriced items")
-	check(seen["Torn Fur"] and seen["Torn Fur"][1] == "x 3" and seen["Torn Fur"][2] == Mo.Format(85) and shown(255, seen["Torn Fur"][3])
+	check(meatRow and meatRow[1] == "x 3" and meatRow[3]:find("/h$") and meatRow[5]:find("Total\t" .. plain(Mo.Format(meatValue)), 1, true)
+		and meatRow[5]:find("\nValue/h\t", 1, true), "all loot: sold meat keeps its count and captured total")
+	check(seen["Tender Wolf Meat"][4] == "AH" and seen["Vibrant Plume"][4] == "AH"
+		and seen["Torn Fur"][4] == "Vendor" and seen[unknown.name][4] == nil and seen["Plain Pebble"][4] == nil,
+		"all loot: sources on hover as captured after new quotes and a sale; none for unpriced items")
+	check(seen["Torn Fur"] and seen["Torn Fur"][1] == "x 3" and seen["Torn Fur"][3]:find("/h$") and seen["Torn Fur"][5]:find("Each\t" .. plain(Mo.Format(85)), 1, true)
 		and seen["Torn Fur"][5]:find("Total\t" .. plain(Mo.Format(255)), 1, true), "all loot: trash row")
 	check(seen["Vibrant Plume"] and seen["Vibrant Plume"][1] == "x 1" and seen["Plain Pebble"] and seen["Plain Pebble"][1] == "x 2"
 		and seen[unknown.name] and seen[unknown.name][1] == "x 1" and seen[unknown.name][2] == Mo.Colorize("?", "unknown") and seen["Broken Fang"][1] == "x 1", "all loot: reagent, worthless and unknown rows")
@@ -4223,8 +4571,8 @@ do
 	M.Clear()
 	Panel.Refresh()
 	for i, m in ipairs(P.items) do
-		check(m.count:GetText() == "" and m.each:GetText() == "" and m.ea:GetText() == "" and m.sep:GetText() == "" and m.total:GetText() == ""
-			and not m.source:IsShown() and rawget(m, "tip") == nil, "all loot: cleared row " .. i)
+		check(m.count:GetText() == "" and m.amount:GetText() == "" and rawget(m, "source") == nil and not m.share:IsShown() and rawget(m, "tip") == nil,
+			"all loot: cleared row " .. i)
 	end
 	_G.Auctionator = auc
 end

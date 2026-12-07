@@ -114,45 +114,55 @@ Normal shows:
   rows at the default size, more when Normal is taller), each pickup at the
   value it had when picked up. The list has no headings; each item is one
   line, read left to right, such as
-  `[icon] Tender Wolf Meat x 3   [AH] 2g ea · 6g`:
+  `[icon] Tender Wolf Meat x 3   3g/h`:
   - its icon, name and how many you acquired this run, including copies
     later used or sold;
-  - the unit value, the quieter amount marked `ea`: the value of one copy as
-    captured at pickup, by the route LazyPharm chose then (vendor, AH after
-    the cut, or disenchant for an enchanter). A small icon just left of it
-    shows that source: an auctioneer for AH, a coin for Vendor, the
-    Disenchant icon for disenchant value, or a note for **Mixed** when the priced copies were valued by more
-    than one source. The hover names the source (**AH**, **Vendor** or
-    **Disenchant**), and for Mixed lists how many priced copies each source
-    valued. An item with no priced copy shows no icon. The source is the one
-    recorded at pickup; later quotes, selling or using the item never change
-    it. Copies picked up at different prices are averaged by quantity:
-    two at 1g and one at 4g show 2g each. The hover calls it **Avg each** when
-    pickups differ.
-  - after a dot, the total at the right, brighter than the unit value: the
-    captured value of every copy acquired this run (6g in that example),
-    including copies later used or sold. It is an estimated gross acquisition
-    value, not sale proceeds, current bag value or net profit; the session
-    total above is the net figure. Unit and total are rounded separately and
-    only priced copies count, so the unit times the count need not equal the
-    total.
+  - at the right, the gold per hour the item contributed: the captured value
+    of every copy acquired this run divided by the run's active time. Six
+    gold of meat over two active hours shows `3g/h`. It is an estimated gross
+    acquisition rate, not sale proceeds, current bag value or net profit; the
+    header's per hour is the net figure. Each copy keeps the value captured at
+    pickup, by the route LazyPharm chose then (vendor, AH at the full quote,
+    or disenchant for an enchanter).
+    The hover names the valuation source (**AH**, **Vendor** or
+    **Disenchant**), or **Mixed** with each source's priced-copy count.
+    Sources stay as recorded at pickup; later quotes, selling or using the
+    item never change them. Valuation-source icons are not shown in the list.
+  - behind the line, a bar. Its length is the item's share of the captured
+    value of everything acquired this run, including items scrolled out of
+    view: an item worth 60% of it fills 60% of the line; the hover shows the
+    percent as **Loot value share**. Unpriced copies are left out of both the
+    item and the whole, so while any item has unpriced copies the hover says
+    **Share of known loot value**. An unpriced or zero-value item has no bar.
+  - the bar's color runs from yellow to green. Yellow is the baseline, never
+    a warning. A bar turns greener when the item makes a large part of the
+    value, or when its copies are worth well above this run's average copy
+    (fully green at four times it). The greener of the two applies, so a
+    cheap material that makes most of the value stays green, and a rare
+    valuable drop stands out too. Colors compare items within this run only;
+    they do not say one farm is better than another.
 
-  Later quotes, a changed AH cut or learning Disenchant never reprice earlier
-  pickups. Any item counts, whatever its kind or quality: vendor trash, meat,
-  cloth, reagents, consumables, gear, gathered or fished items, disenchant
-  materials and things you created. Ranks and rates
-  are gross: an item you used or sold later still counts as acquired.
+  Later quotes or learning Disenchant never reprice earlier pickups. Any item
+  counts, whatever its kind or quality: vendor trash, meat, cloth, reagents,
+  consumables, gear, gathered or fished items, disenchant materials and things
+  you created. Ranks and rates are gross: an item you used or sold later still
+  counts as acquired.
   Purchases (vendor, AH or COD), mail, bank and trade are not counted. An item
   whose source LazyPharm could not establish still counts. An item with no
   price at pickup is listed after priced ones and shows `?`, never zero. When
-  only some copies had a price, the unit and total use those copies and a `*`
-  marks them; the hover says how many copies were priced. Each item takes one
+  only some copies had a price, the amount uses those copies and a `*`
+  marks it; the hover says how many copies were priced. Until the run has
+  active time the amount shows the pending dots. Each item takes one
   line at every width. A long name is cut before its count. An amount too wide
   for its space is shortened to one coin, such as `12.3` gold for 12g 34s 56c, or `4.5k` gold.
   Compact amounts are rounded. Large counts shorten the same way (`x 123k`).
   A wider window gives the item room first, then shows more exact amounts.
   Hover an item for its full name, exact quantity, Items/h and exact Each,
-  Total and Value/h and its source; pricing details (unpriced items, stale or
+  Total, Value/h, share and its source. Each is the value of one copy as
+  captured at pickup; copies picked up at different prices are averaged by
+  quantity (two at 1g and one at 4g show 2g each), called **Avg each** when
+  pickups differ. Each and Total are rounded separately and only priced
+  copies count, so Each times the count need not equal Total. Pricing details (unpriced items, stale or
   missing quotes) are in the report. When not every item fits,
   scroll the list with the mouse wheel or the bar at its right; a line such as
   `1-12 of 16` below it shows which ones are in view.
@@ -253,19 +263,17 @@ Open Settings with the gear in the panel's or the report's header, or
 or paused, and while you look at an old report, and never changes a run.
 Escape, the X or **Close** closes it.
 
-**Pricing** is a draft that only **Apply prices** saves. Both fields are checked
-together; if either is not a valid number, nothing is saved and the problem is
-shown next to the field. Closing without applying discards your edits, and
-reopening shows the saved values. A field you have not edited never overwrites
-a change made meanwhile with `/lph fee` or `/lph age`.
+**Pricing** is a draft that only **Apply prices** saves. If the field is not a
+valid number, nothing is saved and the problem is shown next to it. Closing
+without applying discards your edit, and reopening shows the saved value. A
+field you have not edited never overwrites a change made meanwhile with
+`/lph age`. AH values always use Auctionator's full quote; there is no AH cut
+setting (see [Values](#values)).
 
-- **AH cut (%)**, 0 to 50: taken from AH prices to estimate what a sale returns.
-  It shows whether the value is the **assumed default** (5%) or **set by you**;
-  changing it, or using `/lph fee`, makes it yours.
 - **Stale price after (days)**: Auctionator quotes older than this are marked
   stale. Zero and fractions are allowed. It does not scan the AH or refresh
   prices.
-- **Pricing defaults** fills in 5% (assumed) and 3 days; Apply prices saves them.
+- **Pricing defaults** fills in 3 days; Apply prices saves it.
   It does not reset positions or recorded data.
 - Changes apply to items you pick up from then on. Pickups already recorded keep
   the values they were given, and stopped reports never change. Stock you had
@@ -456,9 +464,9 @@ skinned appears in both Items and Sources. Do not add section totals together.
   Selling an item swaps its value for the actual cash. Disenchanting swaps the item's value for the materials' value. Items
   you already had at the start are never revalued.
 - **Best value when you pick an item up.** Each pickup is valued at the best of
-  selling it to a vendor or selling it on the AH after the AH cut. If this
-  character knows Disenchant (has Enchanting), disenchanting it and selling the
-  materials after the cut is a third choice; otherwise only vendor and AH are
+  selling it to a vendor or its Auctionator quote. If this
+  character knows Disenchant (has Enchanting), the quoted value of the expected
+  disenchant materials is a third choice; otherwise only vendor and AH are
   compared. Only one choice counts; they are never added. A higher vendor or AH
   value still wins for an enchanter. Herbs, ore and other non-gear items have no
   disenchant value, and bound items cannot be sold on the AH. There is no
@@ -470,9 +478,9 @@ skinned appears in both Items and Sources. Do not add section totals together.
   shard from a blue item, for example). For most green items only a range is
   known, so the low end of the range is used and the item says so.
 - **Prices are fixed when you pick an item up.** Each receipt keeps the chosen
-  value together with the Auctionator quote, the AH cut setting, the vendor
+  value together with the Auctionator quote, the vendor
   price and, for gear, the modeled DE value from that moment. Two pickups at 1g
-  and 3g are worth 4g, whatever the quote, cut or professions are later. Uses and
+  and 3g are worth 4g, whatever the quote or professions are later. Uses and
   sales take the copies you gained during the session first, oldest first, at
   their own pickup values. Stock you already had at the start, when you use
   more than you gained, is valued once, at its best vendor or AH value when it
@@ -481,9 +489,13 @@ skinned appears in both Items and Sources. Do not add section totals together.
   report keeps everything as it was.
 - **Trades** with other players are shown as transfers; what you gave or got is
   not valued, and the coverage note says so.
-- AH values use Auctionator's last scan price less a **5% AH cut, which is an
-  assumption** (change it in [Settings](#settings) or with `/lph fee <percent>`).
-  Vendor values use the item's sell-to-vendor price. Quotes older than 3 days
+- AH and disenchant-material values use Auctionator's last scan price in full:
+  **no AH sale cut is deducted**, so they estimate what you gathered, not what a
+  sale will pay. Earlier versions deducted an assumed 5% (or the cut you set);
+  values already recorded that way, including stopped reports, keep it, so a
+  session spanning the change can hold both. Actual sales still count the gold
+  you receive, already net of the game's cut. Vendor values use the item's
+  sell-to-vendor price. Quotes older than 3 days
   (Settings or `/lph age <days>`) are marked stale.
 - **Missing prices**: a choice without data is skipped, never valued at zero.
   Without Auctionator, items are valued at their vendor price, and the report
