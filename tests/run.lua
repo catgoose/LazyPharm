@@ -1563,6 +1563,9 @@ test("Each and Total: pickup values averaged over priced copies, never repriced"
 	local B = byID(Report.Build(s, env(later, nil, { now = 7200, feeBps = 1500 })))
 	for id, e in pairs(A) do
 		check(B[id].value == e.value and B[id].unit == e.unit and B[id].qty == e.qty, "not repriced: " .. id)
+		for _, r in ipairs({ "AH", "Vendor", "DE" }) do
+			eq((B[id].row.acquiredRoutes or {})[r], (e.row.acquiredRoutes or {})[r], "pickup route kept: " .. id .. " " .. r)
+		end
 	end
 	-- Totals come from the unrounded facts.
 	local s2 = fresh({}, 0, 0)

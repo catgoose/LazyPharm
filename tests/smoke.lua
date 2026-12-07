@@ -40,6 +40,54 @@ end
 local function plain(text)
 	return (tostring(text or ""):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""))
 end
+-- Normal graph G's labels inside its plot: the scale, note and previous-window
+-- label within the plot and clear of each other; the title and time labels
+-- outside it. Returns nil or what failed.
+local function graphLabelsFit(G)
+	local pw, ph, boxes = G.pw, G.ph, {}
+	for _, k in ipairs({ "yHi", "yZero", "yLo", "note", "prevLabel" }) do
+		local fs = G[k]
+		local t = fs:GetText()
+		-- Font strings show unless hidden; only the previous-window label is.
+		if (k ~= "prevLabel" or fs:IsShown()) and t and t ~= "" then
+			local p = fs._point
+			if p[2] ~= G.plot then
+				return k .. " outside the plot"
+			end
+			-- A long unavailable note is cut at the plot's width; the rest must fit.
+			local cut = k == "note" and fs:IsTruncated()
+			local tw = cut and fs._w or fs:GetStringWidth()
+			local x = fs._justify == "RIGHT" and p[4] + fs._w - tw or p[4]
+			local top = p[1] == "BOTTOMLEFT" and ph - p[5] - 10 or -p[5]
+			if (fs:IsTruncated() and not cut) or x < 0 or x + tw > pw or top < 0 or top + 10 > ph or fs._w <= 0 then
+				return k .. " out of bounds: " .. plain(t)
+			end
+			for _, b in ipairs(boxes) do
+				if x < b.x + b.w and b.x < x + tw and top < b.top + 10 and b.top < top + 10 then
+					return k .. " overlaps " .. b.k
+				end
+			end
+			boxes[#boxes + 1] = { k = k, x = x, w = tw, top = top }
+		end
+	end
+	local P = G.profile.plot
+	local xs = {}
+	for _, k in ipairs({ "xLeft", "xMid", "xRight" }) do
+		local fs = G[k]
+		if fs._point[5] ~= -(P.top + ph + 2) or fs:IsTruncated() then
+			return k .. " not below the plot"
+		end
+		xs[#xs + 1] = fs._point[4]
+	end
+	if xs[1] ~= 0 or xs[1] + 60 > xs[2] or xs[2] + 60 > xs[3] or xs[3] + 60 > pw then
+		return "time labels overlap"
+	end
+	if G.title._point[5] ~= -1 or G.title:IsTruncated() or plain(G.title:GetText()):find("hover", 1, true) then
+		return "title: " .. plain(G.title:GetText())
+	end
+	return nil
+end
+
 -- No rendered "warming" wording anywhere.
 local function noWarming(text)
 	return not plain(text):lower():find("warm", 1, true)
@@ -140,6 +188,9 @@ local function widget(name)
 	end
 	function w:IsTruncated()
 		return self._font ~= nil and (self._w or 0) > 0 and measure(self._text, self._font) > self._w
+	end
+	function w:SetTextColor(r, g, b)
+		self._rgb = { r, g, b }
 	end
 	function w:LockHighlight()
 		self._locked = true
@@ -759,11 +810,65 @@ local function miniLayout(b)
 		and b.value._font == "GameFontHighlightLarge" and b.sub._font == "GameFontHighlightLarge"
 	return ok, ok or "columns"
 end
+-- Where a font string's text starts and ends as drawn, by its justification.
+local function textSpan(fs)
+	local tw = math.min(fs._w, fs:GetStringWidth())
+	local x = fs._point[4]
+	if fs._justify == "RIGHT" then
+		x = x + fs._w - tw
+	elseif fs._justify == "CENTER" then
+		x = x + (fs._w - tw) / 2
+	end
+	return x, x + tw
+end
+-- Item row m: icon, name and count, then the source icon beside the quieter
+-- unit amount, "ea", a dot and the total, on one line in order with gaps,
+-- inside the row, none cut. Returns nil or what failed.
+local function rowFit(m)
+	local y = m.name._point[5]
+	if m._h ~= 16 or m.name._point[4] ~= 18 or m.icon._w ~= 14 then
+		return "not a one-line row with an icon and a name"
+	end
+	if not m.count:GetText():find("^x %d") or m.count:IsTruncated() or m.count._point[4] ~= 18 + m.name._w + 4 then
+		return "count not after the name: " .. tostring(m.count:GetText())
+	end
+	local x = m.count._point[4] + m.count._w + 4
+	local ux0 = textSpan(m.each)
+	if m.source:IsShown() then
+		if m.source._w ~= 12 or m.source._point[4] < x or m.source._point[4] + 14 > ux0 or m.source._point[5] - 12 < -16 then
+			return "source icon not beside its amount"
+		end
+	end
+	x = x + 14
+	for _, k in ipairs({ "each", "ea", "sep", "total" }) do
+		local fs = m[k]
+		local a, b = textSpan(fs)
+		if fs:IsTruncated() or fs._point[5] ~= y or fs._w <= 0 or fs._point[4] < x or a < x then
+			return k .. " cut, off the line or overlapping: " .. plain(fs:GetText())
+		end
+		x = fs._point[4] + fs._w
+		if k == "each" then
+			x = x + 2
+		end
+		if b > x then
+			return k .. " outside its part"
+		end
+	end
+	if x ~= m._w then
+		return "total not at the row's right edge"
+	end
+	if m.ea:GetText() ~= "ea" or m.sep:GetText() ~= "\194\183" or m.ea._font ~= "GameFontDisableSmall" or m.sep._font ~= "GameFontDisableSmall" then
+		return "no quiet ea and dot"
+	end
+	if m.total._font ~= "GameFontHighlightSmall" or m.each._font ~= m.total._font or rawget(m.total, "_rgb") or not (m.each._rgb[1] < 1) then
+		return "unit not quieter than the total"
+	end
+end
 -- A hover's text, color codes removed.
 local function rowsText(rows)
 	local out = {}
 	for i, r in ipairs(rows) do
-		out[i] = plain(table.concat(r, "\t"))
+		out[i] = plain(type(r) == "table" and table.concat(r, "\t") or r)
 	end
 	return table.concat(out, "\n")
 end
@@ -796,8 +901,9 @@ local function headerChecks(label)
 	end
 	check(left(P.expand) + P.expand._w <= left(P.settings) and left(P.settings) + P.settings._w <= left(P.close), label .. "+, gear and X in order")
 	check(P.state._point[4] + P.state._w <= handleRight, label .. "state text within the drag region")
+	check(P.status:IsShown() and P.status._point[4] + P.status._w <= P.state._point[4], label .. "status icon left of the elapsed time")
 	local text = P.state:GetText()
-	P.state:SetText(ns.Money.Colorize("Recording", "gain") .. "  " .. ns.Duration(123 * 3600 + 45 * 60 + 12))
+	P.state:SetText(ns.Duration(123 * 3600 + 45 * 60 + 12))
 	check(not P.state:IsTruncated(), label .. "long recording time fits the header")
 	P.state:SetText(text)
 end
@@ -835,8 +941,10 @@ end
 check(P and not P:IsShown() and LazyPharmDB.ui.panel.shown == false, "session panel hidden before first /lph")
 slash("")
 check(P:IsShown() and not LazyPharmFrame:IsShown(), "/lph opens the small panel, not the report")
-check(M.Current() == nil and P.state:GetText() == "Idle" and P.headLabel:GetText() == "No session yet", "panel idle before any run")
-check(P.headValue:GetText() == "" and not P.items[1]:IsShown(), "no invented earnings or items without a run")
+check(M.Current() == nil and P.state:GetText() == "" and miniStatus() == "idle" and P.status:IsShown() and plain(P.hero.value:GetText()) == "No session"
+	and P.hero.sub:GetText() == "", "Normal idle: hollow status icon, no start instruction")
+check(not P.hero.rateLabel:IsShown() and rawget(P.hero, "tip") == nil and not P.hero.value:GetText():find("/h", 1, true) and not P.items[1]:IsShown(),
+	"no invented earnings or items without a run")
 check(LazyPharmDB.settings.disenchant == nil and rawget(P, "disenchant") == nil and _G.LazyPharmPanelDisenchant == nil, "no Disenchant checkbox or setting")
 check(P.start:IsEnabled() and not P.stop:IsEnabled(), "Start available, Stop unavailable without a run")
 slash("show")
@@ -866,7 +974,7 @@ check(M.Current() == s and s.state == "paused" and #M.History() == 0 and P.start
 check(printed[#printed]:find("^|cff66cc66LazyPharm|r: Paused"), "pause confirmation")
 P.start._scripts.OnClick(P.start)
 check(M.Current() == s and s.state == "recording" and #M.History() == 0 and P.start.tip[1] == "Pause", "panel Resume continues the same run")
-check(P.state:GetText():find("Recording") and plain(P.headValue:GetText()) == "..." and noWarming(P.headValue:GetText()) and noWarming(P.sub:GetText()),
+check(miniStatus() == "recording" and plain(P.hero.value:GetText()) == "..." and noWarming(P.hero.value:GetText()) and noWarming(P.hero.sub:GetText()),
 	"zero active time shows pending dots, not a rate or warming text")
 -- No active time yet: the report shows the same pending dots, never warming text.
 do
@@ -930,7 +1038,11 @@ do
 	local na = trendTip("stopped", { state = "unavailable", reason = "the run was shorter than two windows" }, 300)
 	check(#na == 2 and na[1][1] == "Pace (5m)" and plain(na[1][2]) == "n/a" and plain(na[2]) == "History unavailable", "pace hover: unavailable, brief")
 end
-check(P.items[1]:IsShown() and P.items[1].name:GetText():find("No items yet"), "no items yet")
+do
+	local m = P.items[1]
+	check(m:IsShown() and m.name:GetText():find("No items yet") and m.count:GetText() == "" and m.each:GetText() == "" and m.ea:GetText() == ""
+		and m.sep:GetText() == "" and m.total:GetText() == "" and not m.source:IsShown() and rawget(m, "tip") == nil, "no items yet, with no amounts or punctuation")
+end
 
 -- Skinning: cast, loot window from a creature, receipt line.
 fire("UNIT_SPELLCAST_SUCCEEDED", "player", "cast-1", 8613)
@@ -1040,32 +1152,45 @@ Panel.Refresh()
 do
 	local F = UI.Format
 	local R = M.Build(s)
-	check(P.headValue:GetText():find(F.goldRate(R.netPerHour), 1, true) == 1, "panel net/h is the report's net/h")
-	check(P.sub:GetText():find(F.gold(R.net, true), 1, true), "panel net total is the report's")
+	local H = P.hero
+	check(H.rateLabel:GetText() == "Per hour" and H.totalLabel:GetText() == "Net total" and H.rateLabel:IsShown() and H.totalLabel._point[4] > H.value._point[4] + H.value._w
+		and H.value._font == "GameFontHighlightLarge" and H.sub._font == "GameFontHighlightLarge", "Normal hero: Per hour and Net total side by side")
+	check(H.tip[1][1] == "Session average" and H.tip[1][2]:find(F.goldRate(R.netPerHour), 1, true) == 1, "panel net/h is the report's net/h")
+	check(H.tip[2][1] == "Net total" and H.tip[2][2]:find(F.gold(R.net, true), 1, true) == 1, "panel net total is the report's")
+	check(H.value:GetText():find("Interface\\MoneyFrame", 1, true) and not plain(H.value:GetText()):find("^[+~]") and H.sub:GetText():find("Interface\\MoneyFrame", 1, true),
+		"hero amounts in native coins, no plus on the rate")
+	local herotip = rowsText(H.tip)
+	check(#H.tip <= 4 and not herotip:find("Click", 1, true) and not herotip:find("Estimated", 1, true), "Normal hero hover: exact figures only, no prose or click hint: " .. herotip)
 	-- One 190g shard and one 66g sword outrank five 9g leathers. The minimum
-	-- Normal shows all three on one line each, under the header's labels.
+	-- Normal shows all three on one unlabelled line each.
 	check(P.items[1].name:GetText() == "Large Brilliant Shard" and P.items[2].name:GetText() == "Green Sword" and P.items[3].name:GetText() == "Thick Leather"
 		and not P.more:IsShown() and shownItems() == 3, "looted gear and DE material ranked by value acquired; opening potions and sold trash are not gains")
-	check(P.cols.each:GetText() == "Each" and P.cols.total:GetText() == "Total" and P.items[1].each._font == "GameFontHighlightSmall"
-		and not P.items[1].each:GetText():find("Each", 1, true) and not P.items[1].total:GetText():find("Total", 1, true), "rows unlabelled under the header's labels")
+	check(rawget(P, "cols") == nil and rawget(P, "listLabel") == nil and not P.items[1].each:GetText():find("Each", 1, true)
+		and not P.items[1].total:GetText():find("Total", 1, true), "no list title or column headings; rows unlabelled")
+	for i = 1, 3 do
+		local bad = rowFit(P.items[i])
+		check(not bad, "Normal row " .. i .. ": " .. tostring(bad))
+	end
 	local leather = ns.Report.Acquired(R)[3]
-	check(P.items[3].rate:GetText() == F.rate(R.byID[4304].gainedPerHour) .. "/h", "panel leather rate matches the report")
+	check(P.items[3].count:GetText() == "x 5" and leather.qty == 5 and P.items[3].count._point[4] == 18 + P.items[3].name._w + 4
+		and rawget(P.items[3], "rate") == nil, "panel leather: acquired count after its name, no rate")
 	check(leather.value == leather.unit * 5 and P.items[3].each:GetText() ~= "" and P.items[3].total:GetText() ~= "", "leather Each and Total are its captured pickup values")
 	local tip = P.items[3].tip
-	check(tip and tip[3] and tip[3]:find("stacks/h %(stack of 20%)") and tip[4]:find("^Unit value " .. ns.Money.Format(leather.unit):gsub("%p", "%%%0"))
-		and tip[5]:find("^Total: captured acquisition value " .. ns.Money.Format(leather.value):gsub("%p", "%%%0"))
-		and tip[6]:find("Valued at pickup", 1, true) and tip[#tip] == "From Skinning 5", "item hover: stacks/h, exact unit and total value, pickup basis and sources")
+	check(tip and #tip == 7 and tip[1] == "Thick Leather" and tip[2][1] == "Acquired" and tip[2][2] == "5" and tip[3][1] == "Items/h"
+		and tip[3][2] == F.rate(R.byID[4304].gainedPerHour) .. "/h" and tip[4][1] == "Each" and tip[4][2] == ns.Money.Format(leather.unit)
+		and tip[5][1] == "Total" and tip[5][2] == ns.Money.Format(leather.value) and tip[6][1] == "Value/h" and tip[6][2] == F.goldRate(leather.valuePerHour, R)
+		and tip[7][1] == "Source" and tip[7][2] == "AH",
+		"item hover: aligned facts with exact Each, Total, Value/h and source: " .. rowsText(tip))
+	check(P.items[3].source:IsShown() and P.items[3].source._tex:find("Auctioneer", 1, true) and P.items[3].source._point[4] + 14 == textSpan(P.items[3].each),
+		"leather row: AH source icon just left of its unit amount")
 	check(P.items[1].name:IsTruncated() and P.items[1].tip[1] == "Large Brilliant Shard", "a long name is cut in its row, whole on hover")
-	check(P.listLabel:GetText() == "Items", "neutral list label")
-	check(P.sub:GetText():find("^Total "), "estimated total shown under the rate")
-	check(P.recent.label:GetText() == "Last 10m" and P.recent.value:GetText() == F.goldRate(R.recent.perHour) and R.recent.warming,
-		"partial-span recent pace shown at once, no startup notice")
+	check(rawget(P, "recent") == nil and rawget(P, "head") == nil and rawget(P, "headValue") == nil, "no standalone Last 10m row or old headline")
+	check(H.tip[3][1] == "Last 10m" and H.tip[3][2] == F.goldRate(R.recent.perHour) and R.recent.warming, "partial-span recent pace in the hero hover at once")
 	check(R.recent.span == R.active and R.recent.from == 0, "short window covers the tracked time so far")
-	check(noWarming(P.sub:GetText()) and noWarming(table.concat(P.recent.tip, " ")) and noWarming(table.concat(P.head.tip, " ")), "Normal: no warming wording")
-	check(P.recent.tip[2]:find("so far"), "recent hover states the actual span")
-	check(P.badge:IsEnabled() and P.badge.text:GetText():find("Prices OK", 1, true) and P.badge.tip[2]:find("^Unpriced "), "price badge with breakdown")
-	for _, fs in ipairs({ P.state, P.headLabel, P.headValue, P.sub, P.items[1].rate, P.items[1].each, P.items[1].total, P.items[2].name,
-		P.items[2].each, P.items[2].total, P.listLabel, P.recent.label, P.recent.value, P.badge.text, P.cols.each, P.cols.total, P.cols.rate }) do
+	check(noWarming(H.sub:GetText()) and noWarming(herotip), "Normal: no warming wording")
+	check(rawget(P, "badge") == nil and #H.tip == 3, "no price badge; the hero hover has its three figures only")
+	for _, fs in ipairs({ P.state, H.rateLabel, H.totalLabel, H.value, H.sub, P.items[1].count, P.items[1].each, P.items[1].total, P.items[2].name,
+		P.items[2].count, P.items[2].each, P.items[2].total }) do
 		check(not fs:IsTruncated(), "panel text fits: " .. tostring(fs:GetText()))
 	end
 	check(rawget(P, "popout") == nil and rawget(P, "title") == nil, "no Full report button")
@@ -1079,14 +1204,13 @@ do
 	end
 	check(P._w == 300 and P._h <= 210, "panel stays small")
 	headerChecks("Normal: ")
-	-- The list ends above the buttons; rows, badge and recent line do not overlap.
+	-- The list ends above the buttons and starts just below the hero.
 	local buttonTop = -(P._h - P.start._point[5] - P.start._h)
-	check(-(P._h - P.badge._point[5]) < 0 and P.clear._point[4] + P.clear._w <= 300 - 8, "Normal icons inside the frame")
+	check(P.clear._point[4] + P.clear._w <= 300 - 8, "Normal icons inside the frame")
 	check(listBottom() > buttonTop and P.list._clips and P.list._wheel, "item list clipped, scrollable and clear of the buttons")
-	local recentBottom = P.recent._point[5] - P.recent._h
-	check(recentBottom >= P.badge._point[5] and P.badge._point[5] - P.badge._h >= P.list._point[5], "recent line, badge and item rows do not overlap")
-	check(P.badge._point[4] >= 10 + P.listLabel._w and P.badge._point[4] + P.badge._w <= P.cols.each._point[4] and P.badge._point[5] == P.listLabel._point[5] + 1,
-		"price indicator after the list title, clear of the column labels")
+	local heroBottom = H._point[5] - H._h
+	check(H._point[5] <= -24 and heroBottom - 4 >= P.list._point[5] and heroBottom - 8 <= P.list._point[5],
+		"header, hero and item rows do not overlap; no header strip between hero and rows")
 end
 
 -- Item ranking over a synthetic report: gross value acquired, one entry per
@@ -1139,40 +1263,55 @@ do
 	local Mo = ns.Money
 	local function cells(i)
 		local m = P.items[i]
-		return m.name:GetText(), m.each:GetText(), m.total:GetText(), m.rate:GetText()
+		return m.name:GetText(), m.each:GetText(), m.total:GetText(), m.count:GetText()
 	end
-	-- Minimum Normal: three one-line rows. Golf 1 x 4g, Fang 9 copies 2700c.
+	-- Minimum Normal: five one-line rows above the range line. Golf 1 x 4g, Fang 9 copies 2700c.
 	local n1, e1, t1, r1 = cells(1)
-	check(n1 == "Golf" and r1 == "1/h" and e1 == Mo.Format(40000) and t1 == Mo.Format(40000), "valuable herb outranks plentiful loot")
+	check(n1 == "Golf" and r1 == "x 1" and e1 == Mo.Format(40000) and t1 == Mo.Format(40000), "valuable herb outranks plentiful loot")
 	local _, e2, t2 = cells(2)
 	check(e2 == Mo.Format(300) and t2 == Mo.Format(2700) and list[2].value == 2700 and list[2].unit == 300, "Each is the total over the copies")
-	check(P.more:IsShown() and P.more.text:GetText() == "1-3 of 8" and P.itemBar:IsShown() and shownItems() == 3, "range line beyond three, with the bar")
-	check(P.itemBar._orientation == "VERTICAL" and P.itemBar._min == 0 and P.itemBar._max == 5 and P.itemBar._value == 0 and P.itemBar._step == 1,
+	check(P._w == 300 and P._h == 202 and P.more:IsShown() and P.more.text:GetText() == "1-5 of 8" and P.itemBar:IsShown() and shownItems() == 5,
+		"minimum Normal: five rows and the range line, with the bar")
+	local moreBottom = P.more._point[5] - P.more._h
+	check(moreBottom >= -(P._h - P.start._point[5] - P.start._h) and P.items[5]._h == 16 and P.more._point[5] <= P.list._point[5] - 5 * 17,
+		"five rows and the range line clear of the buttons, rows not squeezed")
+	for i = 1, 5 do
+		local bad = rowFit(P.items[i])
+		check(not bad, "minimum Normal row " .. i .. " beside the bar: " .. tostring(bad))
+	end
+	check(P.itemBar._orientation == "VERTICAL" and P.itemBar._min == 0 and P.itemBar._max == 3 and P.itemBar._value == 0 and P.itemBar._step == 1,
 		"bar spans every item, one row per step")
 	-- The wheel and the bar reach every item; the open hover follows its row.
 	P.items[1]._scripts.OnEnter(P.items[1])
 	check(GameTooltip:IsOwned(P.items[1]) and GameTooltip._tipLines[1][1] == "Golf", "row hover")
 	P.list._scripts.OnMouseWheel(P.list, -1)
-	check(P.items[1].name:GetText() == "Fang" and P.more.text:GetText() == "2-4 of 8" and P.itemBar._value == 1, "wheel scrolls one row")
+	check(P.items[1].name:GetText() == "Fang" and P.more.text:GetText() == "2-6 of 8" and P.itemBar._value == 1, "wheel scrolls one row")
 	check(GameTooltip:IsOwned(P.items[1]) and GameTooltip._tipLines[1][1] == "Fang", "hover rebound to the scrolled row's item")
 	-- Hotel: 3 crafted, 1 priced at 600c. Each over the priced copy, the known subtotal, both marked.
 	local n3, e3, t3, r3 = cells(2)
 	check(n3 == "Hotel" and e3 == Mo.Format(600) .. Mo.Colorize("*", "risk") and t3 == Mo.Format(600) .. Mo.Colorize("*", "risk")
-		and r3 == "3/h", "partly priced item marked on its values, not its quantity rate")
-	local htip = table.concat(P.items[2].tip, "\n")
-	check(htip:find("(1 of 3 priced)", 1, true) and htip:find("known subtotal", 1, true) and htip:find("2 unpriced not counted", 1, true), "partial hover")
-	P.itemBar:SetValue(5)
-	local n6, e6, t6 = cells(1)
+		and r3 == "x 3", "partly priced item marked on its values, not its acquired count")
+	local htip = rowsText(P.items[2].tip)
+	check(htip:find("Each\t" .. plain(Mo.Format(600)) .. "\n", 1, true) and htip:find("Total\t" .. plain(Mo.Format(600)) .. "*", 1, true)
+		and htip:find("\n1 of 3 priced$") and #P.items[2].tip <= 7, "partial hover: exact known values marked, a known-copy count: " .. htip)
+	P.itemBar:SetValue(3)
+	local n6, e6, t6 = cells(3)
 	check(n6 == "Juliet" and e6 == Mo.Format(0) and t6 == Mo.Format(0), "a known zero shows zero")
-	local n7, e7, t7 = cells(2)
+	check(rowsText(P.items[3].tip):find("Total\t" .. plain(Mo.Format(0)), 1, true), "a known zero is zero on hover")
+	local n7, e7, t7 = cells(4)
 	check(n7 == "India" and e7 == Mo.Colorize("?", "unknown") and t7 == e7, "unpriced is ?, not zero")
-	check(table.concat(P.items[2].tip, "\n"):find("Unit value: unpriced", 1, true), "unpriced explained on hover")
-	check(P.items[3].name:GetText() == "item:5" and P.items[1].name:GetText() == "Juliet" and P.more.text:GetText() == "6-8 of 8", "bar reaches the last item")
-	P.items[3]._scripts.OnMouseWheel(P.items[3], -1)
+	local utip = rowsText(P.items[4].tip)
+	check(utip:find("Each\tUnpriced", 1, true) and utip:find("Total\tUnpriced", 1, true), "unpriced, not zero, on hover: " .. utip)
+	for i = 1, 5 do
+		local bad = rowFit(P.items[i])
+		check(not bad, "scrolled minimum Normal row " .. i .. ": " .. tostring(bad))
+	end
+	check(P.items[5].name:GetText() == "item:5" and P.items[3].name:GetText() == "Juliet" and P.more.text:GetText() == "4-8 of 8", "bar reaches the last item")
+	P.items[5]._scripts.OnMouseWheel(P.items[5], -1)
 	P.more._scripts.OnMouseWheel(P.more, -3)
-	check(P.items[3].name:GetText() == "item:5" and P.itemBar._value == 5, "wheel stops at the last item")
+	check(P.items[5].name:GetText() == "item:5" and P.itemBar._value == 3, "wheel stops at the last item")
 	P.itemBar._scripts.OnMouseWheel(P.itemBar, 10)
-	check(P.items[1].name:GetText() == "Golf" and P.more.text:GetText() == "1-3 of 8", "wheel stops at the first item")
+	check(P.items[1].name:GetText() == "Golf" and P.more.text:GetText() == "1-5 of 8", "wheel stops at the first item")
 	GameTooltip:Hide()
 	for _, m in ipairs(P.items) do
 		check(not m.name:GetText():find("|T", 1, true) and m._scripts.OnClick == nil and rawget(m, "itemID") == nil, "panel items carry no pin state or click")
@@ -1188,7 +1327,7 @@ do
 		local rows = miniTip()
 		ns.Report.Acquired = realAcquired
 		local tip = rowsText(rows)
-		check(n == 0 and (#rows == 4 or #rows == 5) and not tip:find("Golf", 1, true) and not tip:find("more", 1, true)
+		check(n == 0 and #rows == 4 and not tip:find("Golf", 1, true) and not tip:find("more", 1, true)
 			and not tip:find("RaidTargeting", 1, true), "Mini hover: no item list, no item ranking work")
 	end
 	Panel.SetMode("standard")
@@ -1439,8 +1578,7 @@ do
 	do
 		local rows, R = miniTip(), M.Build(s)
 		local mark = R.complete and "" or "*"
-		local warn = #R.coverage.issues > 0 or not R.complete
-		check(#rows == (warn and 5 or 4) and rows[1][1] == "Session average" and plain(rows[1][2]) == plain(F.goldRate(R.netPerHour, R)) .. mark
+		check(#rows == 4 and rows[1][1] == "Session average" and plain(rows[1][2]) == plain(F.goldRate(R.netPerHour, R)) .. mark
 			and rows[2][1] == "Net total" and plain(rows[2][2]) == F.gold(R.net, true) .. mark
 			and rows[3][1] == "Last 10m" and #rows[#rows] == 1 and plain(rows[#rows][1]) == "Click to expand",
 			"Mini hover: session average, net total, last 10m, then the click hint")
@@ -1496,8 +1634,8 @@ do
 	end
 	fake.netPerHour, fake.net, fake.complete, fake.warming = -98765432, -123456789, false, true
 	Panel.Refresh()
-	-- Hover rows: signed native coin amounts, the incomplete marker and one
-	-- deduplicated price warning.
+	-- Hover rows: signed native coin amounts and the incomplete marker; price
+	-- issues stay in the report.
 	do
 		local cov0, recent0, Money = fake.coverage, fake.recent, ns.Money
 		local function cov(unpriced, stale, issues)
@@ -1507,18 +1645,18 @@ do
 		fake.recent = { span = 600, net = 4200, perHour = 25200, complete = true, unpriced = {}, from = 0 }
 		Panel.Refresh()
 		local rows = miniTip()
-		check(#rows == 5 and plain(rows[1][2]) == plain(F.goldRate(-98765432)) .. "*" and plain(rows[2][2]) == Money.Format(-123456789, { sign = true }) .. "*"
+		check(#rows == 4 and plain(rows[1][2]) == plain(F.goldRate(-98765432)) .. "*" and plain(rows[2][2]) == Money.Format(-123456789, { sign = true }) .. "*"
 			and rows[2][2]:find("^%-") and rows[2][2]:find("|T", 1, true), "Mini hover: losses keep their sign, coins and incomplete marker")
-		check(plain(rows[3][2]) == plain(F.goldRate(25200)) and plain(rows[4][1]) == "Prices" and plain(rows[4][2]) == "2 issues (1 unpriced)"
-			and rows[4][2]:find("|cffffcc33", 1, true), "Mini hover: one amber price warning, issues counted once")
+		check(plain(rows[3][2]) == plain(F.goldRate(25200)) and plain(rows[4][1]) == "Click to expand" and not plain(rowsText(rows)):find("issue", 1, true)
+			and not plain(rowsText(rows)):find("Prices", 1, true), "Mini hover: no price issue row, the expand hint last")
 		fake.net, fake.netPerHour, fake.complete = 0, 0, true
 		fake.coverage = cov({}, { 8 }, { 8 })
 		fake.recent = { span = 120, net = 50, perHour = 1500, complete = false, unpriced = { 9 }, from = 0, warming = true }
 		Panel.Refresh()
 		rows = miniTip()
-		check(#rows == 5 and plain(rows[2][2]) == Money.Format(0, { sign = true }) and not plain(rows[1][2]):find("*", 1, true)
-			and plain(rows[3][2]) == plain(F.goldRate(1500)) .. "*" and plain(rows[4][2]) == "1 issue",
-			"Mini hover: zero total, stale price warning, a partial recent window marked on its own")
+		check(#rows == 4 and plain(rows[2][2]) == Money.Format(0, { sign = true }) and not plain(rows[1][2]):find("*", 1, true)
+			and plain(rows[3][2]) == plain(F.goldRate(1500)) .. "*" and plain(rows[4][1]) == "Click to expand",
+			"Mini hover: zero total, no stale price warning, a partial recent window marked on its own")
 		fake.net, fake.netPerHour = 98765, 4321
 		fake.coverage = cov({}, {}, {})
 		fake.recent = { unavailable = "recorded before recent pace tracking" }
@@ -1644,9 +1782,9 @@ do
 	Panel.Refresh()
 	check(P.state:GetText() == "" and miniStatus() == "idle" and P.status.tip[1] == "Idle" and b.value:GetText():find("No session") and not b.value:GetText():find("/h", 1, true),
 		"idle Mini: hollow status icon, invents no earnings")
-	check(rowsText(miniTip()) == "No session\nClick play to start", "idle Mini hover: no session, how to start")
-	check(not b.rateLabel:IsShown() and not b.totalLabel:IsShown() and b.value._w == b._w and b.sub._w == b._w and not b.sub:IsTruncated(),
-		"idle Mini: the hint across the body, no empty labels")
+	check(rowsText(miniTip()) == "No session" and b.sub:GetText() == "", "idle Mini: no start instruction in the body or its hover")
+	check(not b.rateLabel:IsShown() and not b.totalLabel:IsShown() and b.value._w == b._w and not b.value:IsTruncated(),
+		"idle Mini: no session across the body, no empty labels")
 	M.Build, M.Current = realBuild, realCurrent
 	Panel.Refresh()
 	active0 = s.active -- the ticks above ran the clock; only the view actions below must not
@@ -1995,7 +2133,7 @@ LazyPharmFrame:Hide()
 P.stop._scripts.OnClick(P.stop)
 local stoppedAt = s.stoppedAt
 check(s.state == "stopped" and P:IsShown() and not LazyPharmFrame:IsShown(), "panel Stop keeps the panel, does not open the report")
-check(P.state:GetText():find("Stopped") and not P.stop:IsEnabled() and P.start.tip[1] == "Start", "panel shows the stopped run")
+check(miniStatus() == "stopped" and not P.stop:IsEnabled() and P.start.tip[1] == "Start", "panel shows the stopped run")
 P.stop._scripts.OnClick(P.stop)
 check(s.stoppedAt == stoppedAt and s.state == "stopped", "Stop applies once")
 check(s.items[5000].inBy.unknown == 1, "settling residual booked before the freeze")
@@ -2022,8 +2160,8 @@ check(UI.viewIndex == 1, "viewing history")
 chatLoot("You receive loot: " .. link(4304) .. ".")
 check(s2.items[4304] and s2.items[4304].inBy.unknown == 1 and s.items[4304].inBy.unknown == nil, "observations go to the latest run")
 Panel.Refresh()
-check(P.state:GetText():find("Recording") and P.items[1].name:GetText() == "Thick Leather" and P.items[1].tip[#P.items[1].tip] == "From Unknown source 1",
-	"panel shows the current run while the report shows history; unknown sources are labeled")
+check(miniStatus() == "recording" and P.items[1].name:GetText() == "Thick Leather" and P.items[1].tip[2][2] == "1",
+	"panel shows the current run while the report shows history")
 -- Settings from a historical report: the view and the recording run stay.
 do
 	local C = LazyPharmConfig
@@ -2035,7 +2173,7 @@ do
 		"settings while viewing history keep the view and the run")
 	-- Report - from history returns to the live Normal panel.
 	LazyPharmFrame.collapse._scripts.OnClick(LazyPharmFrame.collapse)
-	check(visibleView() == "standard" and P.state:GetText():find("Recording") and UI.viewIndex == 1, "collapsing a historical report shows the live panel")
+	check(visibleView() == "standard" and miniStatus() == "recording" and UI.viewIndex == 1, "collapsing a historical report shows the live panel")
 	UI.Show()
 end
 LazyPharmFrame.live._scripts.OnClick()
@@ -2231,7 +2369,7 @@ Panel.SetMode("standard")
 check(P:IsShown() and P._point[1] == "TOPLEFT" and P._point[3] == "BOTTOMLEFT" and P._point[4] == 333 and P._point[5] == 444, "reload restores panel visibility and position")
 check(not LazyPharmFrame:IsShown(), "reload does not open the report")
 Panel.Refresh()
-check(P.state:GetText():find("Paused") and P.start.tip[1] == "Resume", "reloaded panel shows the paused run")
+check(miniStatus() == "paused" and P.start.tip[1] == "Resume", "reloaded panel shows the paused run")
 check(LazyPharmDB.settings.disenchant == nil, "retired Disenchant flag dropped on reload")
 check(not M.AcquisitionValue(15001, link(15001)).deOn, "after reload the current character's spells decide, not an old flag")
 do
@@ -2260,12 +2398,30 @@ check(R3.byID[3385].gained == 1, "quantities without Auctionator")
 check(R3.byID[3385].contribution == 100 and R3.byID[3385].basis == "Vendor" and R3.byID[3385].gap == "AH", "vendor value used, AH marked not evaluated")
 check(R3.byID[14344].contribution == nil and not R3.complete, "no vendor value and no AH quote: incomplete, not zero")
 Panel.Refresh()
-check(P.headValue:GetText():find("*", 1, true) and P.sub:GetText():find("incomplete") and P.head.tip[2]:find("unpriced"), "panel marks an incomplete estimate and explains it on hover")
+check(P.hero.value:GetText():find("*", 1, true) and P.hero.sub:GetText():find("*", 1, true) and #P.hero.tip == 3 and P.hero.tip[1][2]:find("*", 1, true)
+	and not rowsText(P.hero.tip):find("Prices", 1, true), "panel marks an incomplete estimate; price issues stay in the report")
+do
+	-- The vendor-valued potion shows its source; the unpriced shard none.
+	local function rowOf(id)
+		for i, e in ipairs(ns.Report.Acquired(R3)) do
+			if e.itemID == id then
+				return P.items[i], e
+			end
+		end
+	end
+	local potion, pe = rowOf(3385)
+	local shard, se = rowOf(14344)
+	check(potion and potion:IsShown() and potion.source:IsShown() and potion.source._tex:find("Coin", 1, true) and rowsText(potion.tip):find("Source\tVendor", 1, true),
+		"vendor-valued item: coin source icon, Vendor on hover")
+	check(shard and shard:IsShown() and not shard.source:IsShown() and se.value == nil and not rowsText(shard.tip):find("Source", 1, true)
+		and plain(shard.each:GetText()) == "?", "unpriced item: no source icon or source guessed")
+	check(pe.row.acquiredRoutes.Vendor == 1, "potion source from its recorded pickup route")
+end
 UI.Show()
 LazyPharmDB.ui.section = "overview"
 UI.Refresh()
 
--- Price badge: issues without Auctionator, a filtered Items view and Show all.
+-- Price issues without Auctionator: the filtered Items view and Show all.
 do
 	-- Report rows of the window created at the latest login.
 	local function shownRows()
@@ -2278,12 +2434,11 @@ do
 		return out
 	end
 	local cov = R3.coverage
-	check(#cov.issues >= 2 and P.badge.text:GetText():find(("%d issues"):format(#cov.issues), 1, true)
-		and not P.badge.text:IsTruncated() and P.badge.tip[1]:find(("%d item(s) with price issues"):format(#cov.issues), 1, true), "badge counts distinct items with price issues")
+	check(#cov.issues >= 2, "price issues: distinct items counted")
 	UI.ViewHistory(1)
 	slash("")
-	P.badge._scripts.OnClick(P.badge)
-	check(visibleView() == "report" and UI.viewIndex == nil and UI.filter == "prices" and LazyPharmDB.ui.section == "items", "badge opens the current Items report filtered")
+	UI.OpenPriceIssues()
+	check(visibleView() == "report" and UI.viewIndex == nil and UI.filter == "prices" and LazyPharmDB.ui.section == "items", "price issues open the current Items report filtered")
 	local listed, showAll, whyPotion, whyShard = {}, nil, nil, nil
 	local prev
 	for _, r in ipairs(shownRows()) do
@@ -2328,7 +2483,7 @@ do
 	local saved = again.recent
 	again.recent = nil
 	Panel.Refresh()
-	check(P.recent.value:GetText():find("n/a") and P.recent.tip[1]:find("unavailable"), "recent pace unavailable for old runs")
+	check(P.hero.tip[3][1] == "Last 10m" and plain(P.hero.tip[3][2]) == "n/a", "recent pace unavailable for old runs")
 	again.recent = saved
 	Panel.Refresh()
 end
@@ -2558,7 +2713,8 @@ local function lifecycle(mode)
 	if mode == "mini" then
 		check(miniStatus() == "idle" and P.state:GetText() == "" and b.value:GetText():find("No session") and not b.value:GetText():find("/h", 1, true), "cleared Mini is idle, no invented earnings")
 	else
-		check(P.state:GetText() == "Idle" and P.headLabel:GetText() == "No session yet" and P.headValue:GetText() == "", "cleared Normal is idle, no invented earnings")
+		check(miniStatus() == "idle" and P.state:GetText() == "" and plain(P.hero.value:GetText()) == "No session" and not P.hero.rateLabel:IsShown(),
+			"cleared Normal is idle, no invented earnings")
 	end
 	offers("Start", false, false, "idle offers Start only")
 	-- Disabled or repeated actions change nothing.
@@ -2594,7 +2750,7 @@ local function lifecycle(mode)
 	chatLoot("You receive loot: " .. link(4304) .. ".")
 	tick(30)
 	click(view.stop)
-	check(s4.state == "stopped" and M.Current() == s4 and (mode == "mini" and miniStatus() == "stopped" or P.state:GetText():find("Stopped")), V .. " Stop freezes the run")
+	check(s4.state == "stopped" and M.Current() == s4 and miniStatus() == "stopped", V .. " Stop freezes the run")
 	stillView("Stop")
 	local R = M.Build(s4)
 	if mode == "mini" then
@@ -2602,7 +2758,9 @@ local function lifecycle(mode)
 		check(plain(b.value:GetText()) == miniAmount(R.netPerHour) .. rmark and plain(b.sub:GetText()) == miniAmount(R.net, true) .. rmark,
 			"stopped Mini keeps the final figures")
 	else
-		check(P.headValue:GetText():find(F.goldRate(R.netPerHour), 1, true) == 1 and P.sub:GetText():find(F.gold(R.net, true), 1, true), "stopped Normal keeps the final figures")
+		local rmark = R.complete and "" or "*"
+		check(plain(P.hero.value:GetText()) == miniAmount(R.netPerHour) .. rmark and plain(P.hero.sub:GetText()) == miniAmount(R.net, true) .. rmark
+			and P.hero.tip[1][2]:find(F.goldRate(R.netPerHour), 1, true) == 1, "stopped Normal keeps the final figures")
 	end
 	offers("Start", false, true, "stopped offers Start and Clear")
 	local snap, sum, net = s4.snapshot, s4.summary, R.net
@@ -2621,7 +2779,7 @@ local function lifecycle(mode)
 	P = LazyPharmPanel
 	view = viewOf()
 	check(M.Current() == nil and #M.History() == nhist + 3 and M.History()[1] == s4, V .. " reload after Clear: idle, history kept")
-	check(visibleView() == mode and (mode == "mini" and miniStatus() == "idle" or P.state:GetText() == "Idle"), V .. " reload after Clear restores the idle view")
+	check(visibleView() == mode and miniStatus() == "idle", V .. " reload after Clear restores the idle view")
 	offers("Start", false, false, "reloaded idle offers Start only")
 	-- An uncleared recording run comes back paused.
 	click(view.start)
@@ -2725,13 +2883,15 @@ do
 		lines0 = lines0 + (l:IsShown() and 1 or 0)
 	end
 	check(lines0 == 0 and G.missing:IsShown() and G.missing._w == G.pw, "pace: nothing covered yet, nothing drawn")
+	check(G.note:GetText() ~= "" and G.yHi:GetText() ~= "" and graphLabelsFit(G) == nil, "pace: pending note below the scale: " .. tostring(graphLabelsFit(G)))
+	check(plain(G.title:GetText()) == "Rolling 5m net/h, last 10m", "pace: title names the window and span only")
 	do
 		local h1 = G.hits[#G.hits]
 		local htip, hl = tipLines(h1)
 		local before = hl[1][2]
-		check(plain(before) == "5m pace: ..." and noWarming(htip), "pace: graph hover before a full window: pending dots")
+		check(hl[1][1] == "5m now" and plain(before) == "..." and noWarming(htip), "pace: graph hover before a full window: pending dots")
 		tick(1)
-		check(GameTooltip:IsOwned(h1) and GameTooltip._tipLines[1][2] ~= before and plain(GameTooltip._tipLines[1][2]) == "5m pace: ...",
+		check(GameTooltip:IsOwned(h1) and GameTooltip._tipLines[1][2] ~= before and plain(GameTooltip._tipLines[1][2]) == "...",
 			"pace: an open pending graph hover follows the tick")
 		h1._scripts.OnLeave(h1)
 	end
@@ -2777,6 +2937,7 @@ do
 	end
 	check(shown > 0 and shown <= ns.Report.SAMPLES - 1 and finite, "pace: line drawn inside the plot: " .. shown)
 	check(G.prev:IsShown() and G.zero:IsShown() and G.yHi:GetText() ~= "" and G.missing._w < G.pw / 2, "pace: zero line, previous-window line and scale; only the uncovered start shaded")
+	check(graphLabelsFit(G) == nil and G.pw == P._w - 20, "pace: scale and previous-window label inside the full-width plot: " .. tostring(graphLabelsFit(G)))
 	local last = G.hits[#G.hits]
 	check(G.up[#G.up]:IsShown(), "pace: gain marker in the latest bucket")
 	local R = M.Build(s)
@@ -2784,110 +2945,68 @@ do
 	local F, Money = UI.Format, ns.Money
 	local lines
 	tip, lines = tipLines(last)
-	local COIN = "|TInterface\\Icons\\INV_Misc_Coin_01:14:14:0:0|t"
-	check(lines[1][1] == "-" .. ns.Duration(10) .. " to now" and lines[1][2] == "1m pace: " .. F.goldRate(tl.buckets[#tl.buckets].rate), "pace: hover header: range and the endpoint rate")
-	check(lines[2][1] == "Value in / out" and lines[3][1] == Money.Colorize("+", "gain") .. " " .. COIN .. " Cash  " .. Money.Colorize("Looted", "unknown")
-		and lines[3][2] == Money.Colorize(Money.Format(30000, { sign = true }), "gain"), "pace: hover row: mark, coin, cash cue and signed value once")
-	check(lines[4][1] == "Aged out" and lines[5][1]:find("Arrow-Down-Up", 1, true) and lines[5][1]:find(" Cash  ", 1, true)
-		and lines[5][2] == Money.Colorize(Money.Format(10000, { sign = true }), "unknown") and lines[6][1] == "Earlier value; no new gain/loss" and #lines == 6,
-		"pace: aging out: the earlier value, muted, its rate falling, no new loss")
-	check(not tip:find("rate ", 1, true) and not tip:find("not a loss", 1, true) and select(2, tip:gsub("/h", "")) == 1, "pace: hover per-hour only in the header")
+	-- Normal's hover is Mini's snapshot: the window's rate, then item rows.
+	-- Cash counts in the rate without a row; what aged out is not a loss.
+	check(lines[1][1] == "1m now" and lines[1][2] == F.goldRate(tl.buckets[#tl.buckets].rate) and lines[2][1] == "No item flow" and #lines == 2,
+		"pace: Normal hover: the endpoint's exact rate; cash in and aged out add no rows: " .. tip)
+	check(not tip:find("Cash", 1, true) and not tip:find("Aged", 1, true) and not tip:find("Value in", 1, true) and not tip:find("Looted", 1, true),
+		"pace: Normal hover: no aged-out, value-in or cue sections")
 	check(tl.points[#tl.points].rate == ns.Report.Trend(R, 60).cur.perHour, "pace: graph ends at the arrow's current rate")
-	-- Many flows at once: bounded rows with a remainder count.
-	for i = 1, 12 do
-		s:Money(100 + i, "c" .. i, time())
-	end
-	Panel.Refresh()
-	tip, lines = tipLines(G.hits[#G.hits])
-	local b = ns.Report.Timeline(M.Build(s), 60).buckets[ns.Report.BUCKETS]
-	local rows = 0
-	for _, l in ipairs(lines) do
-		rows = rows + (l[2] and 1 or 0)
-	end
-	check(#b.entered + #b.aged == 14 and rows - 1 == 8 and lines[#lines][1] == "+6 more, all counted", "pace: bounded hover rows with an exact remainder")
-	check(tip:find("Aged out", 1, true) and tip:find("Looted", 1, true) and tip:find("c12", 1, true) and not tip:find("c1 ", 1, true),
-		"pace: the largest effects shown across both lists, a dominant expiry kept")
-	-- Hover rows over a set bucket: purchase legs, use, sale, older cash,
-	-- zero, unpriced and missing item data, long names, aging out.
+	-- Item rows over a set window: signed units, captured coins, known zero,
+	-- unknown, the eight-group bound; a live update redraws the owned hover.
 	do
 		local R2 = M.Build(s)
-		local b2 = ns.Report.Timeline(R2, 60).buckets[ns.Report.BUCKETS]
+		local T, W = ns.Report.Timeline(R2, 60).to, 60
 		local realBuild = M.Build
 		M.Build = function()
 			return R2
 		end
-		R2.byID[2589], R2.byID[3385], R2.byID[5000] = { name = "Linen Cloth" }, { name = "Lesser Mana Potion" }, { name = "Trash" }
-		R2.byID[4304], R2.byID[14344] = { name = "Thick Leather" }, { name = "Large Brilliant Shard" }
-		R2.byID[888888] = { name = "An Extraordinarily Long Item Name of the Ages" }
-		local function e(t)
-			t.q = t.q or 0
-			t.effect = t.v and t.v * 60 or nil
-			return t
-		end
-		local function set(entered, aged, partial)
-			b2.entered, b2.aged, b2.ratePartial = entered, aged, partial
+		R2.byID[2589], R2.byID[3385] = { name = "Linen Cloth" }, { name = "Lesser Mana Potion" }
+		local function set(flows)
+			R2.flows, R2.itemFlows = flows, nil
 			Panel.Refresh()
-			return tipLines(last)
 		end
-		local function row(lines, text)
-			for _, l in ipairs(lines) do
+		local function row(rows, text)
+			for _, l in ipairs(rows) do
 				if l[2] and l[1]:find(text, 1, true) then
 					return l
 				end
 			end
 		end
-		local gain = function(v)
-			return Money.Colorize(Money.Format(v, { sign = true }), "gain")
+		local coins = function(v)
+			local r = Money.Round(v)
+			return Money.Colorize(Money.Format(v, { sign = true }), r > 0 and "gain" or r < 0 and "loss" or "neutral")
 		end
-		local loss = function(v)
-			return Money.Colorize(Money.Format(v, { sign = true }), "loss")
+		set({
+			{ t = T - W - 5, id = 4304, q = 9, v = 9000, src = "skinning" }, -- aged out: no row, no loss
+			{ t = T - 30, id = 2589, q = 20, v = 20000, src = "ah-purchase" },
+			{ t = T - 30, cash = true, v = -20000, why = "ah-purchase" },
+			{ t = T - 20, id = 3385, q = -1, v = -300, why = "consumed" },
+			{ t = T - 10, id = 2770, q = 3, v = 0, src = "loot" },
+			{ t = T - 5, id = 777777, q = 1, src = "loot", uk = "777777:p" },
+		})
+		tip, lines = tipLines(last)
+		local l = row(lines, "Linen Cloth")
+		check(l and l[1] == "|Ticon:2589:14:14:0:0|t Linen Cloth " .. Money.Colorize("+20", "gain") and l[2] == coins(20000), "Normal hover: item, signed units, captured gold")
+		l = row(lines, "Lesser Mana Potion")
+		check(l and l[1]:sub(-#Money.Colorize("-1", "loss")) == Money.Colorize("-1", "loss") and l[2] == coins(-300), "Normal hover: a removal, negative")
+		check(row(lines, "item:2770")[2] == coins(0) and row(lines, "item:777777")[2] == Money.Colorize("?", "unknown"), "Normal hover: a known zero and an unknown value kept apart")
+		check(#lines == 5 and not row(lines, "Thick Leather") and not tip:find("Cash", 1, true), "Normal hover: aged-out pickup and cash leg take no row: " .. tip)
+		set({ { t = T - 1, id = 3385, q = -2, v = -600, why = "consumed" } })
+		check(GameTooltip:IsOwned(last) and #GameTooltip._tipLines == 2 and GameTooltip._tipLines[2][2] == coins(-600), "Normal hover: an open hover follows the live update")
+		local many = {}
+		for i = 1, 10 do
+			many[i] = { t = T - i, id = 60000 + i, q = i, v = i * 100, src = "loot" }
 		end
-		local muted = function(v)
-			return Money.Colorize(Money.Format(v, { sign = true }), "unknown")
-		end
-		tip, lines = set({
-			e({ id = 2589, src = "ah-purchase", q = 20, v = 20000 }), e({ cash = true, why = "ah-purchase", v = -20000 }),
-			e({ id = 3385, why = "consumed", q = -1, v = -300 }), e({ id = 5000, why = "vendor-sale", q = -4, v = -600 }),
-			e({ cash = true, why = "vendor-sale", v = 600 }), e({ cash = true, v = 500 }),
-			e({ id = 4304, src = "unknown", q = 2, v = 0 }), e({ id = 777777, src = "loot", q = 1 }),
-		}, { e({ id = 4304, src = "skinning", q = 3, v = 5000 }), e({ cash = true, why = "repair", v = -2000 }) })
-		local plus, minus = Money.Colorize("+", "gain"), Money.Colorize("-", "loss")
-		local l = row(lines, "Linen Cloth x20")
-		check(l and l[1] == plus .. " |Ticon:2589:14:14:0:0|t Linen Cloth x20  " .. Money.Colorize("AH buy", "unknown") and l[2] == gain(20000), "hover: bought item leg")
-		local cashLeg
-		for _, x in ipairs(lines) do
-			if x[2] and x[1]:find("Cash  " .. Money.Colorize("AH buy", "unknown"), 1, true) then
-				cashLeg = x
-			end
-		end
-		check(cashLeg and cashLeg[1]:find(minus, 1, true) == 1 and cashLeg[2] == loss(-20000), "hover: its cash leg, not netted away")
-		l = row(lines, "Lesser Mana Potion x1")
-		check(l and l[1]:find(minus, 1, true) == 1 and l[1]:find("Used", 1, true) and l[2] == loss(-300), "hover: used item")
-		l = row(lines, "Trash x4")
-		check(l and l[1]:find(minus, 1, true) == 1 and l[1]:find("Sold", 1, true) and l[2] == loss(-600), "hover: sold item leaves")
-		check(row(lines, "Cash  " .. Money.Colorize("Sold", "unknown")) and row(lines, "Cash  " .. Money.Colorize("Older entry", "unknown")), "hover: sale cash and an older cash entry")
-		l = row(lines, "Thick Leather x3")
-		check(l and l[1]:find("Arrow-Down-Up", 1, true) and l[1]:find("Skinning", 1, true) and l[2] == muted(5000), "hover: aged pickup: rate down, earlier value")
-		l = row(lines, Money.Colorize("Repair", "unknown"))
-		check(l and l[1]:find("Arrow-Up-Up", 1, true) and l[2] == muted(-2000), "hover: aged expense: rate up, earlier value")
-		check(not row(lines, "Thick Leather x2") and not row(lines, "item:777777") and lines[#lines][1] == "+2 more, all counted", "hover: eight largest effects, exact remainder")
-		tip, lines = set({
-			e({ id = 4304, src = "unknown", q = 2, v = 0 }), e({ id = 777777, src = "loot", q = 1 }),
-			e({ id = 888888, src = "loot", q = 1, v = 100 }), e({ id = 14344, why = "de-input", q = -1, v = -5000 }),
-		}, {}, true)
-		check(lines[2][1] == "Partial: known value only" and not tip:find("Aged out", 1, true) and not tip:find("more", 1, true), "hover: partial without aging out or a remainder")
-		l = row(lines, "Thick Leather x2")
-		check(l and l[1]:find(Money.Colorize("+", "neutral"), 1, true) == 1 and l[1]:find("Unknown source", 1, true) and l[2] == Money.Colorize(Money.Format(0, { sign = true }), "neutral"),
-			"hover: zero value stays zero, unknown source kept")
-		l = row(lines, "item:777777 x1")
-		check(l and l[1]:find("INV_Misc_QuestionMark", 1, true) and l[2] == Money.Colorize("Unpriced", "unknown"), "hover: unpriced, no item data")
-		l = row(lines, "...")
-		check(l and #(l[1]:match("|t (.-) x1") or "") <= 30 and l[1]:find("An Extraordinarily Long", 1, true), "hover: long name shortened")
-		check(row(lines, "DE input"), "hover: disenchant input")
-		tip = tipLines(G.hits[1])
-		check(not tip:find("Thick Leather", 1, true) and not tip:find("Partial", 1, true), "hover: another bucket replaces the rows")
-		tip, lines = set({}, {})
-		check(lines[2][1] == "No changes" and #lines == 2, "hover: an empty bucket")
+		set(many)
+		check(GameTooltip._tipLines[#GameTooltip._tipLines][1] == "2 more" and #GameTooltip._tipLines == 10, "Normal hover: eight groups and an exact remainder")
+		-- Owner-aware clearing: another widget's tooltip survives the graph closing.
+		local other = P.std.window
+		other._scripts.OnEnter(other)
+		Panel.SetGraph(false)
+		check(GameTooltip:IsOwned(other) and GameTooltip:IsShown(), "hover: closing the graph leaves another owner's hover")
+		other._scripts.OnLeave(other)
+		Panel.SetGraph(true)
 		last._scripts.OnEnter(last)
 		Panel.SetGraph(false)
 		check(not GameTooltip:IsOwned(last) and not GameTooltip:IsShown(), "hover: closing the graph hides its hover")
@@ -2913,6 +3032,41 @@ do
 		t._scripts.OnLeave(t)
 	end
 	check(G.shade[#G.shade]:IsShown(), "pace: partial bucket shaded")
+	check(graphLabelsFit(G) == nil, "pace: partial graph labels fit: " .. tostring(graphLabelsFit(G)))
+	-- Scale labels for all-zero, losing, mixed-sign and missing timelines at
+	-- the minimum width: inside the plot, clear of each other and the note.
+	do
+		local realTimeline = ns.Report.Timeline
+		local function fake(rates, prev, missing)
+			local tl = { window = 300, from = 0, to = 600, points = {}, buckets = {}, prev = prev }
+			for k, r in ipairs(rates) do
+				tl.points[k] = { t = (k - 1) * 600 / (#rates - 1), rate = not (missing and k <= missing) and r or nil }
+			end
+			for j = 1, ns.Report.BUCKETS do
+				tl.buckets[j] = { from = (j - 1) * 50, to = j * 50, gain = 0, loss = 0, rate = 0 }
+			end
+			return tl
+		end
+		local cases = {
+			{ "all zero", fake({ 0, 0, 0, 0 }) },
+			{ "losing", fake({ -50000, -20000, -90000, -1000 }, -40000) },
+			{ "mixed", fake({ -3000, 900000, -2000, 400000 }, 10000) },
+			{ "mostly losing", fake({ -900000, 1000, -400000, -800000 }, -1000) },
+			{ "pending", fake({ 0, 0, 0, 50000, 60000 }, nil, 3) },
+			{ "unavailable", { window = 300, from = 0, to = 600, points = {}, buckets = {}, unavailable = "recorded before recent pace tracking" } },
+		}
+		for _, c in ipairs(cases) do
+			ns.Report.Timeline = function()
+				return c[2]
+			end
+			Panel.Refresh()
+			local why = graphLabelsFit(G)
+			check(why == nil and P._w == 300 and G.pw == 280, "pace labels " .. c[1] .. ": " .. tostring(why))
+		end
+		check(G.yHi:GetText() == "" and G.note:GetText():find("Unavailable", 1, true) and G.note._point[5] == -4, "pace labels: unavailable note in the scale's place")
+		ns.Report.Timeline = realTimeline
+		Panel.Refresh()
+	end
 	-- Display actions change nothing.
 	events = #s.events
 	local active = s.active
@@ -3058,6 +3212,11 @@ do
 			check(#lines == 9 and not tip:find("Cash", 1, true) and not tip:find("Aged", 1, true) and not tip:find("Value in", 1, true)
 				and not tip:find("Loot", 1, true) and not tip:find("Used", 1, true) and not tip:find("Sold", 1, true) and not tip:find("more", 1, true),
 				"Mini hover: item rows only, no cash, aged, value or cue text: " .. tip)
+			-- Normal's graph shows the same snapshot for the same point.
+			Panel.SetMode("standard")
+			local ntip = tipLines(G.hits[#G.hits])
+			check(G:IsShown() and G.shows.tl.to == T and ntip == tip, "Normal graph hover: Mini's snapshot for the same point: " .. ntip)
+			Panel.SetMode("mini")
 			-- A past point: its own window, later flows excluded.
 			local j = 6
 			local bj = tl3.buckets[j]
@@ -3274,7 +3433,7 @@ do
 	check(P._w == 300 and P._h == 202 and P._bounds[1] == 300 and P._bounds[2] == 202 and P._bounds[3] == 1920 and P._bounds[4] == 1080,
 		"resize: Normal defaults are its minimum; the screen its maximum")
 	Panel.Refresh()
-	check(shownItems() == 3 and P.more:IsShown() and P.more.text:GetText() == "1-3 of 20" and P.itemBar:IsShown(), "resize: default Normal shows three one-line items")
+	check(shownItems() == 5 and P.more:IsShown() and P.more.text:GetText() == "1-5 of 20" and P.itemBar:IsShown(), "resize: default Normal shows five one-line items")
 
 	-- Grow Normal: wider rows, more items, nothing saved or rebuilt mid-drag.
 	local pool, b0, point0 = #P.items, builds, ns.Copy(panel.point)
@@ -3285,21 +3444,20 @@ do
 		P:SetSize(300 + h - 202, h)
 	end
 	check(builds == b0 and panel.standard.w == 300 and panel.standard.h == 202, "resize: drag steps rebuild and save nothing")
-	check(shownItems() == 8 and P.more.text:GetText() == "1-8 of 20", "resize: taller Normal shows more items during the drag")
+	check(shownItems() == 10 and P.more.text:GetText() == "1-10 of 20", "resize: taller Normal shows more items during the drag")
 	up(g)
 	check(not UI.IsSizing(P) and rawget(P, "_sizingFrom") == nil and panel.standard.w == 398 and panel.standard.h == 300,
 		"resize: release saves Normal's size")
 	check(panel.point[1] == "TOPLEFT" and panel.point[3] == 100 and panel.point[4] == 700 and panel.mini.w == 232 and panel.mini.h == 100,
 		"resize: position saved with it; Mini untouched")
-	check(pool == 3 and #P.items == 8 and shownItems() == 8 and P.more.text:GetText() == "1-8 of 20", "resize: rows for the viewport only, range from those shown")
+	check(pool == 5 and #P.items == 10 and shownItems() == 10 and P.more.text:GetText() == "1-10 of 20", "resize: rows for the viewport only, range from those shown")
 	local W, H = P._w, P._h
 	local m5 = P.items[5]
-	check(-listBottom() <= H - 32 and m5._w == W - 30 and m5.name._w == W - 30 - 190 and m5.rate._point[4] + m5.rate._w == W - 30
-		and m5.total._point[4] + m5.total._w < m5.rate._point[4] and m5.each._point[5] == m5.name._point[5] and m5._point[5] == -4 * 17
+	local fit5 = rowFit(m5)
+	check(-listBottom() <= H - 32 and m5._w == W - 30 and not fit5 and m5.count:GetText() == "x 5" and m5.name:IsTruncated() and m5._point[5] == -4 * 17
 		and P.itemBar._point[1] == "TOPRIGHT" and P.itemBar._point[2] == P.list and P.list._w == W - 20 and P.itemBar._h == P.list._h,
-		"resize: item rows use the width beside the bar and stay above the controls")
-	check(P.headValue._w == W - 100 and P.sub._w == W - 20 and P.recent.value._w == W - 100 and P.badge._point[4] + P.badge._w == 10 + m5.each._point[4] - 4,
-		"resize: headline, recent pace and badge use the width")
+		"resize: item rows use the width beside the bar and stay above the controls: " .. tostring(fit5))
+	check(P.hero._w == W - 20 and P.hero.sub._point[4] + P.hero.sub._w == W - 20, "resize: hero uses the width")
 	check(P.std.graphButton._point[4] + P.std.graphButton._w <= W - g._w - 3 and P.std.trend.text._w >= 200, "resize: trend takes the extra width, grip kept clear")
 	headerChecks("resize: ")
 	check(s.state == state and #s.events == events and s.active == active and #M.History() == nhist, "resize: the run is untouched")
@@ -3309,7 +3467,7 @@ do
 	P:SetSize(50, 0 / 0)
 	P:SetSize(50, 0 / 0)
 	up(g)
-	check(panel.standard.w == 300 and panel.standard.h == 202 and P._w == 300 and P._h == 202 and shownItems() == 3, "resize: unusable sizes fall back to the minimum")
+	check(panel.standard.w == 300 and panel.standard.h == 202 and P._w == 300 and P._h == 202 and shownItems() == 5, "resize: unusable sizes fall back to the minimum")
 	up(g)
 	check((P._stops or 0) >= 2 and not UI.IsSizing(P), "resize: a second release does nothing")
 
@@ -3318,17 +3476,22 @@ do
 	drag(P, 340, 260)
 	Panel.SetGraph(true)
 	local G = P.graph
-	check(P._w == 340 and P._h == 410 and G:IsShown() and G._h == 146 and shownItems() == 6, "resize: graph opens below the saved Normal")
+	check(P._w == 340 and P._h == 410 and G:IsShown() and G._h == 146 and shownItems() == 8, "resize: graph opens below the saved Normal")
 	check(P._bounds[2] == 202 + 150 and P._bounds[1] == 300, "resize: graph open shrinks to Normal's minimum plus the graph")
 	local nlines, t0 = #(rawget(G.plot, "_lines") or {}), timelines
 	b0 = builds
 	local function graphKept(label, body, w)
-		check(G._h == 146 and G.ph == 146 - 30 and G.pw == w - 20 - 56 and G._point[5] == -(body - 32), label .. ": graph height kept, width followed, below the list")
+		check(G._h == 146 and G.ph == 146 - 30 and G.pw == w - 20 and G._point[4] == 10 and G.plot._point[4] == 0 and G.pw == P.list._w and G._point[5] == -(body - 32),
+			label .. ": graph height kept, plot the list's full width, below the list")
 		check(-listBottom() <= body - 32 and body - 32 + G._h <= P._h - 32, label .. ": list, graph and controls do not overlap")
 	end
 	local function eight(label)
-		check(shownItems() == 12 and P.more:IsShown() and P.more.text:GetText() == "1-12 of 20" and P.items[12].name:GetText() == list[12].name,
-			label .. ": twelve one-line rows fill the list, the range shows the rest")
+		check(shownItems() == 15 and P.more:IsShown() and P.more.text:GetText() == "1-15 of 20" and P.items[15].name:GetText() == list[15].name,
+			label .. ": fifteen one-line rows fill the list, the range shows the rest")
+		for i = 1, 15 do
+			local bad = rowFit(P.items[i])
+			check(not bad, label .. ": row " .. i .. ": " .. tostring(bad))
+		end
 	end
 	down(g)
 	for h = 420, 520, 20 do
@@ -3347,7 +3510,9 @@ do
 		check(math.abs(h._point[4] - (j - 1) * hw) < 1e-6 and math.abs(h._w - hw) < 1e-6 and h._h == G.ph and G.shade[j]._h == G.ph,
 			"resize: hover region and shade follow the plot " .. j)
 	end
-	check(G.xRight._point[4] == 52 + G.pw - 60 and G.yLo._point[5] == -(16 + G.ph - 10), "resize: axis labels follow the plot")
+	check(math.abs(G.hits[#G.hits]._point[4] + G.hits[#G.hits]._w - G.pw) < 1e-6, "resize: hover regions reach the plot's right edge")
+	check(G.xRight._point[4] == G.pw - 60 and G.yLo._point[2] == G.plot and G.yLo._point[5] == -(G.ph - 12) and G.yHi._point[2] == G.plot
+		and G.yLo._point[4] == 3 and G.yLo._w > 0 and G.yLo._w < G.pw / 2, "resize: axis labels follow the plot, the scale inside it")
 	for _, l in ipairs(rawget(G.plot, "_lines") or {}) do
 		if l:IsShown() then
 			for _, p in ipairs({ l._start, l._end }) do
@@ -3356,7 +3521,7 @@ do
 		end
 	end
 	Panel.SetGraph(false)
-	check(P._h == 370 and P._w == 400 and not G:IsShown() and shownItems() == 12, "resize: closing the graph keeps the list")
+	check(P._h == 370 and P._w == 400 and not G:IsShown() and shownItems() == 15, "resize: closing the graph keeps the list")
 	Panel.SetGraph(true)
 	check(P._h == 520 and G:IsShown(), "resize: reopening adds the graph below the same list")
 	eight("resize: reopened")
@@ -3368,14 +3533,14 @@ do
 	P.expand._scripts.OnClick(P.expand)
 	check(visibleView() == "report", "resize: Normal + -> Report")
 	LazyPharmFrame.collapse._scripts.OnClick(LazyPharmFrame.collapse)
-	check(visibleView() == "standard" and P._w == 400 and P._h == 520 and shownItems() == 12, "resize: Report - -> the same grown Normal")
+	check(visibleView() == "standard" and P._w == 400 and P._h == 520 and shownItems() == 15, "resize: Report - -> the same grown Normal")
 	-- Shrinking with the graph open returns the list to its minimum.
 	down(g)
 	P:SetSize(400, 352)
-	check(shownItems() == 3 and P.more.text:GetText() == "1-3 of 20", "resize: shrinking shows fewer items during the drag")
+	check(shownItems() == 5 and P.more.text:GetText() == "1-5 of 20", "resize: shrinking shows fewer items during the drag")
 	graphKept("resize: shrink", 202, 400)
 	up(g)
-	check(panel.standard.h == 202 and panel.graphHeight == 150 and P._h == 352 and shownItems() == 3, "resize: graph open shrinks to the minimum list")
+	check(panel.standard.h == 202 and panel.graphHeight == 150 and P._h == 352 and shownItems() == 5, "resize: graph open shrinks to the minimum list")
 	drag(P, 400, 300)
 	check(panel.standard.h == 202 and panel.graphHeight == 150 and P._h == 352, "resize: below the minimum falls back to it")
 	-- An older, taller saved graph keeps its height through a resize.
@@ -3384,12 +3549,33 @@ do
 	Panel.SetGraph(true)
 	check(P._h == 402 and G._h == 196 and P._bounds[2] == 402, "resize: a saved taller graph is kept")
 	drag(P, 400, 500)
-	check(panel.graphHeight == 200 and panel.standard.h == 300 and P._h == 500 and G._h == 196 and shownItems() == 8, "resize: resizing leaves a saved taller graph alone")
+	check(panel.graphHeight == 200 and panel.standard.h == 300 and P._h == 500 and G._h == 196 and shownItems() == 10, "resize: resizing leaves a saved taller graph alone")
 	-- Right-click: Normal and its graph back to defaults, position kept.
 	point0 = ns.Copy(panel.point)
 	up(g, "RightButton")
 	check(P._w == 300 and P._h == 352 and panel.standard.w == 300 and panel.standard.h == 202 and panel.graphHeight == 150, "resize: reset Normal and the graph")
 	check(panel.point[1] == point0[1] and panel.point[3] == point0[3] and panel.graph and Panel.Window() == panel.window, "resize: reset keeps position, graph and window")
+	-- The plot spans the list's width at every size, through closing, reopening
+	-- and another view; its hover regions tile it.
+	local function fullWidth(label, w)
+		local hw, tiled = G.pw / ns.Report.BUCKETS, true
+		for j, h in ipairs(G.hits) do
+			tiled = tiled and math.abs(h._point[4] - (j - 1) * hw) < 1e-6 and math.abs(h._w - hw) < 1e-6 and h._h == G.ph
+		end
+		local why = graphLabelsFit(G)
+		check(P._w == w and G.pw == w - 20 and G._w == w - 20 and G.plot._w == G.pw and G.pw == P.list._w and tiled and why == nil,
+			label .. ": plot the content width, hover regions tiled, labels fit: " .. tostring(why))
+	end
+	for _, w in ipairs({ 300, 310, 408, 600, 300 }) do
+		drag(P, w, 352)
+		fullWidth("graph width " .. w, w)
+	end
+	Panel.SetGraph(false)
+	Panel.SetGraph(true)
+	fullWidth("graph reopened", 300)
+	Panel.SetMode("mini")
+	Panel.SetMode("standard")
+	fullWidth("graph after Mini", 300)
 	Panel.SetGraph(false)
 
 	-- Mini keeps its own size; the body still expands.
@@ -3495,7 +3681,7 @@ do
 		end
 		cur = many
 		Panel.Refresh()
-		check(shownItems() == 22 and #P.items == 22 and P.more.text:GetText() == "1-22 of 200" and P.itemBar._max == 178, "list: 200 items, rows for the viewport")
+		check(shownItems() == 25 and #P.items == 25 and P.more.text:GetText() == "1-25 of 200" and P.itemBar._max == 175, "list: 200 items, rows for the viewport")
 		b0 = builds
 		local acquiredCalls, realAcquired = 0, Rpt.Acquired
 		Rpt.Acquired = function(...)
@@ -3505,18 +3691,18 @@ do
 		for _ = 1, 3 do
 			P.list._scripts.OnMouseWheel(P.list, -1)
 		end
-		check(P.more.text:GetText() == "4-25 of 200" and P.items[1].name:GetText() == "Many 4" and P.itemBar._value == 3, "list: wheel scrolls")
-		P.itemBar:SetValue(178)
-		check(P.items[22].name:GetText() == "Many 200" and P.more.text:GetText() == "179-200 of 200", "list: bar reaches the last item")
-		P.items[22]._scripts.OnEnter(P.items[22])
-		check(GameTooltip._tipLines[1][1] == "Many 200" and GameTooltip._tipLines[2][1]:find("Acquired 200", 1, true), "list: last item's own hover")
-		P.items[22]._scripts.OnMouseWheel(P.items[22], -1)
-		check(P.items[22].name:GetText() == "Many 200" and P.itemBar._value == 178, "list: wheel stops at the end")
+		check(P.more.text:GetText() == "4-28 of 200" and P.items[1].name:GetText() == "Many 4" and P.itemBar._value == 3, "list: wheel scrolls")
+		P.itemBar:SetValue(175)
+		check(P.items[25].name:GetText() == "Many 200" and P.more.text:GetText() == "176-200 of 200", "list: bar reaches the last item")
+		P.items[25]._scripts.OnEnter(P.items[25])
+		check(GameTooltip._tipLines[1][1] == "Many 200" and GameTooltip._tipLines[2][1] == "Acquired" and GameTooltip._tipLines[2][2] == "200", "list: last item's own hover")
+		P.items[25]._scripts.OnMouseWheel(P.items[25], -1)
+		check(P.items[25].name:GetText() == "Many 200" and P.itemBar._value == 175, "list: wheel stops at the end")
 		check(builds == b0 and acquiredCalls == 0, "list: scrolling rebuilds and reprices nothing")
 		Rpt.Acquired = realAcquired
 		drag(P, 310, 540)
 		drag(P, 310, 540)
-		check(#P.items == 22 and P.items[22].name:GetText() == "Many 200", "list: repeated resizes keep the pool and the position")
+		check(#P.items == 25 and P.items[25].name:GetText() == "Many 200", "list: repeated resizes keep the pool and the position")
 		-- Ranking change: the first item shown stays first.
 		local reversed = {}
 		for i = 200, 1, -1 do
@@ -3524,30 +3710,30 @@ do
 		end
 		cur = reversed
 		Panel.Refresh()
-		check(P.items[1].name:GetText() == "Many 179" and P.more.text:GetText() == "22-43 of 200", "list: ranking change keeps the first item in view")
+		check(P.items[1].name:GetText() == "Many 176" and P.more.text:GetText() == "25-49 of 200", "list: ranking change keeps the first item in view")
 		cur = many
 		Panel.Refresh()
-		check(P.items[1].name:GetText() == "Many 179", "list: and back")
+		check(P.items[1].name:GetText() == "Many 176", "list: and back")
 		-- Growing at the end of the list shows more items, not empty rows.
 		drag(P, 310, 815)
-		check(shownItems() == 39 and P.more.text:GetText() == "162-200 of 200" and P.items[39].name:GetText() == "Many 200", "list: growing at the end clamps")
+		check(shownItems() == 41 and P.more.text:GetText() == "160-200 of 200" and P.items[41].name:GetText() == "Many 200", "list: growing at the end clamps")
 		-- Graph and view changes keep the position.
 		P.itemBar:SetValue(50)
 		Panel.SetGraph(true)
-		check(P.graph:IsShown() and P.graph._h == 146 and P.more.text:GetText() == "51-89 of 200", "list: graph open keeps the position")
+		check(P.graph:IsShown() and P.graph._h == 146 and P.more.text:GetText() == "51-91 of 200", "list: graph open keeps the position")
 		Panel.SetGraph(false)
 		Panel.SetMode("mini")
 		local mrows = miniTip()
-		check((#mrows == 4 or #mrows == 5) and not rowsText(mrows):find("Many", 1, true) and not rowsText(mrows):find("more", 1, true),
+		check(#mrows == 4 and not rowsText(mrows):find("Many", 1, true) and not rowsText(mrows):find("more", 1, true),
 			"list: Mini hover stays small with 200 items")
 		Panel.SetMode("standard")
-		check(P.more.text:GetText() == "51-89 of 200", "list: Mini and back keeps the position")
+		check(P.more.text:GetText() == "51-91 of 200", "list: Mini and back keeps the position")
 		-- Largest and smallest sizes.
 		drag(P, 1920, 1080)
-		check(shownItems() == 54 and #P.items == 54 and P.more.text:GetText() == "51-104 of 200" and -listBottom() <= 1080 - 32 and P.items[1]._h == 16,
+		check(shownItems() == 56 and #P.items == 56 and P.more.text:GetText() == "51-106 of 200" and -listBottom() <= 1080 - 32 and P.items[1]._h == 16,
 			"list: screen-size window, one-line rows bounded by the screen")
 		drag(P, 300, 202)
-		check(shownItems() == 3 and #P.items == 54 and P.more.text:GetText() == "51-53 of 200" and P.items[1]._h == 16, "list: smallest window")
+		check(shownItems() == 5 and #P.items == 56 and P.more.text:GetText() == "51-55 of 200" and P.items[1]._h == 16, "list: smallest window")
 		-- Fewer items than rows: back to the top; another session starts at the top.
 		drag(P, 310, 540)
 		cur = sixteen
@@ -3563,7 +3749,7 @@ do
 			return R
 		end
 		Panel.Refresh()
-		check(P.more.text:GetText() == "1-22 of 200" and P.items[1].name:GetText() == "Many 1", "list: another session starts at the top")
+		check(P.more.text:GetText() == "1-25 of 200" and P.items[1].name:GetText() == "Many 1", "list: another session starts at the top")
 		M.Build = realBuild
 		Rpt.Acquired = function()
 			return list
@@ -3573,28 +3759,28 @@ do
 		GameTooltip:Hide()
 	end
 
-	-- Each, Total and Items/h: one line per item at every width under the
-	-- header's labels; amounts fit their cells or shorten without a rounding mark,
-	-- with the exact amounts on hover.
+	-- Item with its count, unit amount and total: one line per item at every
+	-- width; amounts fit their cells or shorten without a rounding mark, with
+	-- the exact amounts on hover.
 	do
 		local Mo = ns.Money
-		local function entry(i, name, qty, value, unknown, perHour, varied)
+		-- routes: the priced copies' recorded pickup routes.
+		local function entry(i, name, qty, value, unknown, perHour, routes, varied)
 			local known = qty - unknown
 			return { itemID = 300000 + i, name = name, qty = qty, value = value, unknown = unknown, known = known,
 				unit = value and known > 0 and value / known or nil, perHour = perHour, valuePerHour = value,
-				row = { inBy = { loot = qty }, acquiredRoutes = known > 0 and { AH = known - 1, DE = 1 } or {}, acquiredVaried = varied,
-					acquiredNotes = {} } }
+				row = { inBy = { loot = qty }, acquiredRoutes = routes, acquiredVaried = varied, acquiredNotes = {} } }
 		end
 		local cur = {
-			entry(1, "A Very Long Item Name That Never Fits Beside Three Columns", 3, 60000, 0, 3, true), -- 2g each, 6g in all
-			entry(2, "Huge", 2, 2 * 123456789, 0, 12345.6),
-			entry(3, "Partial", 8, 4500, 5, 8), -- 3 priced at 15s
-			entry(4, "Tiny", 4, 1.2, 0, 4), -- 0.3c each
-			entry(5, "None", 2, nil, 2, 2),
-			entry(6, "Zero", 1, 0, 0, nil), -- pending: no rate yet
-			entry(7, "Coins", 1, 123456, 0, 1234567), -- 12g 34s 56c
-			entry(8, "Partial Coins", 4, 3 * 123456, 1, 0.01),
-			entry(9, "Hoard", 1, 1.234567891e19, 0, 5e15), -- past every short form
+			entry(1, "A Very Long Item Name That Never Fits Beside Three Columns", 3, 60000, 0, 3, { DE = 1, AH = 2 }, true), -- 2g each, 6g in all
+			entry(2, "Huge", 2, 2 * 123456789, 0, 12345.6, { Vendor = 2 }),
+			entry(3, "Partial", 8, 4500, 5, 8, { DE = 3 }), -- 3 priced at 15s
+			entry(4, "Tiny", 4, 1.2, 0, 4, { Vendor = 4, AH = 0 }), -- 0.3c each
+			entry(5, "None", 2, nil, 2, 2, {}),
+			entry(6, "Zero", 1, 0, 0, nil, { AH = 1 }), -- pending: no rate yet
+			entry(7, "Coins", 1, 123456, 0, 1234567, { AH = 1 }), -- 12g 34s 56c
+			entry(8, "Partial Coins", 4, 3 * 123456, 1, 0.01, { Vendor = 1, AH = 2 }),
+			entry(9, "Hoard", 1, 1.234567891e19, 0, 5e15, {}), -- past every short form; no route recorded
 		}
 		local realAcquired, calls = Rpt.Acquired, 0
 		Rpt.Acquired = function()
@@ -3603,33 +3789,22 @@ do
 		end
 		local function row(i)
 			local m = P.items[i]
-			return m, m.each:GetText(), m.total:GetText(), m.rate:GetText()
+			return m, m.each:GetText(), m.total:GetText(), m.count:GetText()
 		end
-		-- Every shown row: icon, name and the three cells on one line, in
-		-- order, inside the row; values fit; header labels over their cells.
+		-- Every shown row: icon, name and count, then the source, unit amount,
+		-- "ea", dot and total on one unlabelled line, in order, inside the row;
+		-- values fit; a cut name keeps a useful width.
 		local function fits(label)
-			local c = P.cols
-			for _, k in ipairs({ "each", "total", "rate" }) do
-				local fs = P.items[1][k]
-				check(c[k]._point[4] == 10 + fs._point[4] and c[k]._w == fs._w and c[k]._point[5] == P.listLabel._point[5] and not c[k]:IsTruncated(),
-					label .. ": header label over its cells: " .. k)
-			end
-			check(P.badge._point[4] + P.badge._w <= c.each._point[4] and not P.badge.text:IsTruncated(), label .. ": price indicator fits before the labels")
+			check(rawget(P, "cols") == nil and rawget(P, "listLabel") == nil and rawget(P, "badge") == nil, label .. ": no headings or price indicator")
 			for _, m in ipairs(P.items) do
 				if m:IsShown() then
-					check(m._h == 16 and m.name._w >= 80, label .. ": one-line row with a name")
-					local x = m.name._point[4] + m.name._w
-					for _, fs in ipairs({ m.each, m.total, m.rate }) do
-						check(not fs:IsTruncated(), label .. ": value fits: " .. tostring(fs:GetText()))
-						check(fs._point[4] >= x + 4 and fs._point[5] == m.name._point[5], label .. ": cells in order on one line")
-						x = fs._point[4] + fs._w
-					end
-					check(x == m._w, label .. ": inside the row")
+					local bad = rowFit(m)
+					check(not bad and (m.name._w >= 54 or not m.name:IsTruncated()), label .. ": " .. tostring(m.name:GetText()) .. ": " .. tostring(bad or "name squeezed"))
 				end
 			end
 		end
 		drag(P, 407, 540)
-		check(P.items[2]._point[5] == -17 and P.list._point[5] == -102 and shownItems() == 9 and not P.itemBar:IsShown(), "values: 407 wide, one line per item")
+		check(P.items[2]._point[5] == -17 and P.list._point[5] == -66 and shownItems() == 9 and not P.itemBar:IsShown(), "values: 407 wide, one line per item")
 		local m1, e1, t1 = row(1)
 		local name407 = m1.name._w
 		check(e1 == Mo.Format(20000) and t1 == Mo.Format(60000) and m1.name:IsTruncated(), "values: 2g each, 6g total; long name cut")
@@ -3639,45 +3814,59 @@ do
 		P:SetSize(408, 540)
 		check(calls == b0, "values: resizing reprices nothing")
 		up(P.grip)
-		check(P.items[2]._point[5] == -17 and P.list._point[5] == -102 and m1.name._w >= name407 and P.cols.rate:GetText() == "Items/h",
+		check(P.items[2]._point[5] == -17 and P.list._point[5] == -66 and m1.name._w >= name407 and rawget(m1, "rate") == nil,
 			"values: nothing changes at the old two-line threshold")
 		fits("values 408")
 		local m2, e2, t2, r2 = row(2)
-		check(e2 == "12.3k" .. Mo.GOLD_ICON and t2 == "24.7k" .. Mo.GOLD_ICON and r2 == "12346/h", "values: large amounts compact without a rounding mark")
-		local tip2 = table.concat(m2.tip, "\n")
+		check(e2 == "12.3k" .. Mo.GOLD_ICON and t2 == "24.7k" .. Mo.GOLD_ICON and r2 == "x 2", "values: large amounts compact without a rounding mark")
+		local tip2 = rowsText(m2.tip)
 		check(tip2:find(Mo.Format(123456789), 1, true) and tip2:find(Mo.Format(2 * 123456789), 1, true), "values: exact amounts on hover")
 		local m3, e3, t3 = row(3)
 		check(e3 == Mo.Format(1500) .. Mo.Colorize("*", "risk") and t3 == Mo.Format(4500) .. Mo.Colorize("*", "risk"), "values: partial average and subtotal")
-		check(table.concat(m3.tip, "\n"):find("(3 of 8 priced)", 1, true), "values: partial hover counts priced copies")
+		check(rowsText(m3.tip):find("\nSource\tDisenchant\n3 of 8 priced$") and #m3.tip == 8 and m3.source:IsShown() and m3.source._tex:find("Disenchant", 1, true),
+			"values: partial hover counts priced copies; their Disenchant source shown")
 		local _, e4, t4 = row(4)
 		check(e4 == "<" .. Mo.Format(1) and t4 == Mo.Format(1), "values: a tiny estimate is not zero")
 		local m5, e5, t5 = row(5)
-		check(e5 == Mo.Colorize("?", "unknown") and t5 == e5 and table.concat(m5.tip, "\n"):find("Total: unpriced, not counted as zero", 1, true), "values: unpriced")
+		check(e5 == Mo.Colorize("?", "unknown") and t5 == e5 and rowsText(m5.tip):find("Each\tUnpriced\nTotal\tUnpriced$") and not m5.source:IsShown(),
+			"values: unpriced, no source")
 		local m6, e6, t6, r6 = row(6)
-		check(e6 == Mo.Format(0) and t6 == Mo.Format(0) and plain(r6) == "..." and plain(m6.tip[2]) == "Acquired 1 (.../h)"
-			and m6.tip[3] == "Items/h needs recorded active time" and noWarming(table.concat(m6.tip, " ")), "values: known zero; rate pending, value shown")
+		check(e6 == Mo.Format(0) and t6 == Mo.Format(0) and r6 == "x 1" and m6.tip[2][2] == "1" and plain(m6.tip[3][2]) == "..."
+			and m6.tip[5][2] == Mo.Format(0) and noWarming(rowsText(m6.tip)), "values: known zero; rate pending, value shown")
+		check(m6.source:IsShown() and m6.source._tex:find("Auctioneer", 1, true) and rowsText(m6.tip):find("\nSource\tAH$"), "values: a known zero keeps its AH source")
 		local m7, e7, t7, r7 = row(7)
-		check(e7 == "12.3" .. Mo.GOLD_ICON and t7 == Mo.Format(123500) and r7 == "1.2M/h" and table.concat(m7.tip, "\n"):find(Mo.Format(123456), 1, true),
-			"values: compact amounts keep the coin detail that fits, exact on hover")
+		check(e7 == "12.3" .. Mo.GOLD_ICON and t7 == Mo.Format(123500) and r7 == "x 1" and rowsText(m7.tip):find(Mo.Format(123456), 1, true),
+			"values: compact amounts keep the coin detail that fits beside the source icon, exact on hover")
 		local _, e8, t8, r8 = row(8)
-		check(e8 == "12.3" .. Mo.GOLD_ICON .. Mo.Colorize("*", "risk") and t8 == Mo.Format(370400) .. Mo.Colorize("*", "risk") and r8 == "<0.1/h",
+		check(e8 == "12.3" .. Mo.GOLD_ICON .. Mo.Colorize("*", "risk") and t8 == Mo.Format(370400) .. Mo.Colorize("*", "risk") and r8 == "x 4",
 			"values: partial marks kept on short amounts; a slow rate is not zero")
 		local _, e9, t9, r9 = row(9)
-		check(e9 == ">999T" .. Mo.GOLD_ICON and t9 == e9 and r9 == ">999T/h", "values: the last short form for huge amounts and rates")
+		check(e9 == ">999T" .. Mo.GOLD_ICON and t9 == e9 and r9 == "x 1", "values: the last short form for huge amounts")
 		local tip1 = P.items[1].tip
-		check(tip1[1] == cur[1].name and tip1[3]:find("^Average unit value ") and tip1[5]:find("by AH 2, DE 1", 1, true), "values: hover names the full item, average and routes")
+		check(tip1[1] == cur[1].name and tip1[4][1] == "Avg each" and tip1[4][2] == Mo.Format(20000) and #tip1 == 9, "values: hover names the full item and its average")
+		local mixedIcon = P.items[1].source._tex
+		check(P.items[1].source:IsShown() and rowsText(tip1):find("\nSource\tMixed\n  AH\t2\n  Disenchant\t1$") and not mixedIcon:find("Auctioneer", 1, true)
+			and not mixedIcon:find("Disenchant", 1, true) and not mixedIcon:find("Coin", 1, true), "values: two sources: Mixed icon, counts in a fixed order")
+		check(P.items[2].source._tex:find("Coin", 1, true) and rowsText(P.items[2].tip):find("\nSource\tVendor$")
+			and P.items[4].source._tex == P.items[2].source._tex and rowsText(P.items[4].tip):find("\nSource\tVendor$")
+			and P.items[7].source._tex:find("Auctioneer", 1, true) and P.items[2].source._tex ~= P.items[7].source._tex,
+			"values: Vendor and AH icons distinct; a zero-count route ignored")
+		check(P.items[8].source._tex == mixedIcon and rowsText(P.items[8].tip):find("\nSource\tMixed\n  AH\t2\n  Vendor\t1\n3 of 4 priced$")
+			and not P.items[9].source:IsShown() and not rowsText(P.items[9].tip):find("Source", 1, true),
+			"values: partial Mixed counts its priced copies; no route recorded, no icon")
 		for _, w in ipairs({ 300, 310, 600, 1920 }) do
 			drag(P, w, 540)
 			fits("values " .. w)
 		end
 		local _, e7w = row(7)
 		check(e7w == Mo.Format(123456), "values: a wide window shows the exact amount")
-		-- Minimum with the bar: three rows beside it, all on one line.
+		-- Minimum with the bar: five rows beside it, all on one line.
 		drag(P, 300, 202)
-		check(shownItems() == 3 and P.itemBar:IsShown() and P.items[1]._w == 300 - 30 and P.cols.rate._point[4] + P.cols.rate._w == 10 + 270, "values: minimum with the bar")
+		check(shownItems() == 5 and P.itemBar:IsShown() and P.items[1]._w == 300 - 30 and P.items[1].total._point[4] + P.items[1].total._w == 270
+			and P.itemBar._point[4] == 0, "values: minimum with the bar")
 		fits("values 300 with bar")
-		P.itemBar:SetValue(6)
-		check(P.items[3].name:GetText() == "Hoard" and P.more.text:GetText() == "7-9 of 9", "values: the bar reaches the last item")
+		P.itemBar:SetValue(4)
+		check(P.items[5].name:GetText() == "Hoard" and P.more.text:GetText() == "5-9 of 9", "values: the bar reaches the last item")
 		fits("values 300 scrolled")
 		-- Recycled rows: a re-rank rebinds values to their items; emptied rows keep nothing.
 		drag(P, 408, 540)
@@ -3686,9 +3875,29 @@ do
 		_, e1 = row(1)
 		local _, eb = row(2)
 		check(P.items[1].name:GetText() == "Partial" and e1:find(Mo.Format(1500), 1, true) and eb == Mo.Format(20000), "values: re-rank rebinds values")
+		check(P.items[1].source._tex:find("Disenchant", 1, true) and P.items[2].source._tex == mixedIcon, "values: re-rank rebinds source icons")
 		for i = 3, #P.items do
 			local m = P.items[i]
-			check(not m:IsShown() and m.each:GetText() == "" and m.total:GetText() == "" and m.rate:GetText() == "", "values: no stale values in hidden row " .. i)
+			check(not m:IsShown() and m.name:GetText() == "" and m.count:GetText() == "" and m.each:GetText() == "" and m.ea:GetText() == "" and m.sep:GetText() == ""
+				and m.total:GetText() == "" and not m.source:IsShown(),
+				"values: no stale values in hidden row " .. i)
+		end
+		-- Counts: a short name keeps its count beside it; large counts shorten
+		-- within their bound, exact on hover; a long name is cut first.
+		cur = { entry(10, "Short", 1, 100, 0, 1), entry(11, "Thousands", 1234, 123400, 0, 1),
+			entry(12, "A Very Long Item Name That Never Fits Beside Its Count", 123456, 1234560, 0, 1), entry(13, "Bulk", 98765432, 98765432, 0, 1) }
+		for _, w in ipairs({ 300, 408 }) do
+			drag(P, w, 202)
+			fits("counts " .. w)
+			local counts = {}
+			for i = 1, 4 do
+				counts[i] = P.items[i].count:GetText()
+			end
+			check(table.concat(counts, ",") == "x 1,x 1234,x 123k,x 98.8M", "counts " .. w .. ": " .. table.concat(counts, ","))
+			check(P.items[1].count._point[4] == 18 + P.items[1].name:GetStringWidth() + 4 and not P.items[1].name:IsTruncated(), "counts " .. w .. ": beside a short name")
+			check(P.items[3].name:IsTruncated() and P.items[3].count._point[4] + P.items[3].count._w + 4 <= P.items[3].each._point[4],
+				"counts " .. w .. ": a long name is cut before its count")
+			check(P.items[4].tip[2][1] == "Acquired" and P.items[4].tip[2][2] == "98765432", "counts " .. w .. ": exact count on hover")
 		end
 		Rpt.Acquired = realAcquired
 		drag(P, 310, 220)
@@ -3817,6 +4026,147 @@ do
 	row._scripts.OnLeave(row)
 	LazyPharmFrame:Hide()
 	M.Stop()
+end
+
+-- Every kind of loot reaches Normal's list through the real events: vendor
+-- trash, cooking meat, a random reagent, a worthless item and one without item
+-- data, each with its acquired count and the value captured at pickup.
+do
+	ITEMS[33001] = { "Tender Wolf Meat", 1, 40, 20, "", 6, 7, 8, nil }
+	ITEMS[33002] = { "Vibrant Plume", 1, 40, 20, "", 50, 15, 1, nil }
+	ITEMS[33003] = { "Torn Fur", 0, 30, 10, "", 85, 15, 0, nil }
+	ITEMS[33005] = { "Plain Pebble", 0, 1, 20, "", 0, 15, 0, nil }
+	local quotes = { [33001] = 2500, [33002] = 4000 }
+	local auc = _G.Auctionator
+	_G.Auctionator = { API = { v1 = {
+		GetAuctionPriceByItemID = function(_, id)
+			return quotes[id]
+		end,
+		GetAuctionAgeByItemID = function()
+			return 0
+		end,
+	} } }
+	if M.Current() then
+		M.Stop()
+		M.Clear()
+	end
+	Panel.SetMode("standard")
+	P.grip._scripts.OnMouseDown(P.grip, "LeftButton")
+	P:SetSize(300, 202)
+	P.grip._scripts.OnMouseUp(P.grip, "LeftButton")
+	for slot = 1, 16 do
+		setBag(nil, 0, 4, slot)
+	end
+	fire("BAG_UPDATE_DELAYED")
+	M.Start("All loot")
+	local cur = M.Current()
+	LazyPharmFrame:Hide()
+	if visibleView() ~= "standard" then
+		slash("")
+	end
+	check(visibleView() == "standard" and P._w == 300 and P._h == 202, "all loot: minimum Normal shown")
+	local slot, held = 0, {}
+	local function loot(id, qty, twice)
+		lootSlots = { { id = id, qty = qty, guid = "Creature-0-1-2-3-200-" .. id } }
+		fire("LOOT_READY")
+		fire("LOOT_OPENED")
+		local line = "You receive loot: " .. link(id) .. (qty > 1 and ("x" .. qty) or "") .. "."
+		local lid = chatLoot(line)
+		if twice then
+			fire("CHAT_MSG_LOOT", line, "", "", "", "", "", 0, 0, "", 0, lid) -- duplicate delivery
+		end
+		fire("LOOT_CLOSED")
+		if not held[id] then
+			slot = slot + 1
+			held[id] = { slot = slot, qty = 0 }
+		end
+		held[id].qty = held[id].qty + qty
+		setBag(id, held[id].qty, 4, held[id].slot)
+		fire("BAG_UPDATE_DELAYED")
+		tick(1)
+	end
+	loot(33003, 2)
+	loot(33001, 2, true)
+	loot(33003, 1)
+	loot(33002, 1)
+	loot(33001, 1)
+	loot(33004, 1)
+	loot(33005, 2)
+	loot(5000, 1)
+	chatLoot("Bob receives loot: " .. link(33001) .. "x4.")
+	fire("BAG_UPDATE_DELAYED")
+	local R = M.Build(cur)
+	local byID = {}
+	for _, e in ipairs(ns.Report.Acquired(R)) do
+		byID[e.itemID] = e
+	end
+	local Mo = ns.Money
+	local trash, meat, plume, unknown, pebble = byID[33003], byID[33001], byID[33002], byID[33004], byID[33005]
+	check(trash and trash.qty == 3 and trash.value == 3 * 85 and trash.unit == 85, "all loot: vendor trash listed at its vendor price")
+	check(meat and meat.qty == 3 and meat.unknown == 0 and meat.unit == R.byID[33001].acquiredValue / 3 and meat.unit > 6,
+		"all loot: meat counted once through duplicate delivery and bags, at its AH quote")
+	check(plume and plume.qty == 1 and plume.unknown == 0 and plume.unit > meat.unit, "all loot: a random reagent at its AH quote")
+	check(unknown and unknown.qty == 1 and unknown.value == nil and unknown.name ~= nil and unknown.name ~= "", "all loot: an item without data is listed unpriced")
+	check(pebble and pebble.qty == 2 and pebble.value == nil, "all loot: an item with no sale route is listed unpriced, not filtered")
+	local n = 0
+	for _ in pairs(byID) do
+		n = n + 1
+	end
+	check(n == 6 and byID[5000].qty == 1, "all loot: exactly the six looted items, none from other players")
+	-- Later quotes do not reprice what was looted.
+	local meatValue, plumeValue = meat.value, plume.value
+	quotes[33001], quotes[33002] = 9000, 1
+	local R2 = M.Build(cur)
+	check(R2.byID[33001].acquiredValue == meatValue and R2.byID[33002].acquiredValue == plumeValue, "all loot: captured values kept after quotes change")
+	-- Selling the meat leaves its acquired count.
+	fire("MERCHANT_SHOW")
+	setBag(33001, 0, 4, held[33001].slot)
+	money = money + 18
+	fire("PLAYER_MONEY")
+	fire("BAG_UPDATE_DELAYED")
+	tick(4)
+	fire("MERCHANT_CLOSED")
+	check(cur.items[33001].outBy["vendor-sale"] == 3, "all loot: meat sold")
+	Panel.Refresh()
+	local seen = {}
+	local function collect()
+		for _, m in ipairs(P.items) do
+			if m:IsShown() then
+				seen[m.name:GetText()] = { m.count:GetText(), m.each:GetText(), m.total:GetText(), m.source:IsShown() and m.source._tex or nil, rowsText(m.tip) }
+				local bad = rowFit(m)
+				check(not bad, "all loot row " .. m.name:GetText() .. ": " .. tostring(bad))
+			end
+		end
+	end
+	check(shownItems() == 5 and P.itemBar:IsShown() and P.more.text:GetText() == "1-5 of 6", "all loot: five rows at the minimum, the rest by scrolling")
+	collect()
+	P.list._scripts.OnMouseWheel(P.list, -2)
+	check(P.more.text:GetText() == "2-6 of 6", "all loot: the wheel reaches the last item")
+	collect()
+	-- At the minimum width a two-coin total may show as one coin, exact on hover.
+	local function shown(v, text)
+		local silver = ("%.1f"):format(v / 100):gsub("%.0$", "") .. Mo.SILVER_ICON
+		return text == Mo.Format(v) or v >= 100 and v < 10000 and text == silver
+	end
+	local meatRow = seen["Tender Wolf Meat"]
+	check(meatRow and meatRow[1] == "x 3" and shown(meatValue, meatRow[3]) and meatRow[5]:find("Total\t" .. plain(Mo.Format(meatValue)), 1, true),
+		"all loot: sold meat keeps its count and captured total")
+	check(seen["Tender Wolf Meat"][4] and seen["Tender Wolf Meat"][4]:find("Auctioneer", 1, true) and seen["Vibrant Plume"][4] == seen["Tender Wolf Meat"][4]
+		and seen["Torn Fur"][4] and seen["Torn Fur"][4]:find("Coin", 1, true) and seen[unknown.name][4] == nil and seen["Plain Pebble"][4] == nil,
+		"all loot: sources as captured at pickup after new quotes and a sale; none for unpriced items")
+	check(seen["Torn Fur"] and seen["Torn Fur"][1] == "x 3" and seen["Torn Fur"][2] == Mo.Format(85) and shown(255, seen["Torn Fur"][3])
+		and seen["Torn Fur"][5]:find("Total\t" .. plain(Mo.Format(255)), 1, true), "all loot: trash row")
+	check(seen["Vibrant Plume"] and seen["Vibrant Plume"][1] == "x 1" and seen["Plain Pebble"] and seen["Plain Pebble"][1] == "x 2"
+		and seen[unknown.name] and seen[unknown.name][1] == "x 1" and seen[unknown.name][2] == Mo.Colorize("?", "unknown") and seen["Broken Fang"][1] == "x 1", "all loot: reagent, worthless and unknown rows")
+	-- A cleared session leaves no stale rows behind.
+	M.Stop()
+	M.Clear()
+	Panel.Refresh()
+	for i, m in ipairs(P.items) do
+		check(m.count:GetText() == "" and m.each:GetText() == "" and m.ea:GetText() == "" and m.sep:GetText() == "" and m.total:GetText() == ""
+			and not m.source:IsShown() and rawget(m, "tip") == nil, "all loot: cleared row " .. i)
+	end
+	_G.Auctionator = auc
 end
 
 -- A newer saved schema disables recording without touching data.

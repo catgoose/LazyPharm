@@ -1,18 +1,17 @@
 local _, ns = ...
 
 -- The session panel: the Mini and Normal steps of the Mini / Normal / Report
--- ladder on one frame. Normal shows the recording state, the estimated net per
--- hour and total, the last 10 minutes' net per hour, a price coverage badge and
--- the most valuable acquired items of the current session. Mini shows state,
--- time, net per hour and total side by side (the rest on hover). Both
--- views end in the same Start/Pause/Resume, Stop and Clear icons, smaller on
--- Mini, then the pace trend arrow, its 1m / 5m / 10m window button and the
--- graph button. Each view's graph button opens its own graph below its body: a
--- saved height below Normal, a fixed compact one below Mini. They read the same
--- Report model as the report. Header + and - move one step along the ladder;
--- only one farming view is shown at a time. The corner grip resizes the shown
--- view; Mini and Normal each keep their own saved size without their graph (see
--- Store).
+-- ladder on one frame. Both share the header's status icon and elapsed time
+-- and the hero: net per hour and net total side by side, exact amounts on
+-- hover. Below it Normal lists every item acquired this session with the
+-- source of its captured value. Both views end in the same Start/Pause/Resume,
+-- Stop and Clear icons, smaller on Mini, then the pace trend arrow, its
+-- 1m / 5m / 10m window button and the graph button. Each view's graph button opens its own
+-- graph below its body: a saved height below Normal, a fixed compact one below
+-- Mini. They read the same Report model as the report. Header + and - move
+-- one step along the ladder; only one farming view is shown at a time. The
+-- corner grip resizes the shown view; Mini and Normal each keep their own
+-- saved size without their graph (see Store).
 local Panel = {}
 ns.Panel = Panel
 
@@ -26,29 +25,35 @@ local HEADER_BUTTON = 20 -- collapse, expand and settings icons; the close butto
 local MINI_ICON, NORMAL_ICON = 20, 24 -- session icons: the same set, smaller on Mini
 local ICON_GAP = 4
 local FOOTER_H = 32 -- the control row and its margins; Normal's body or the graph ends above it
--- Top items: one line per item, the icon and name, then Each, Total and
--- Items/h right-aligned under the list header's column labels. The columns
--- fit the narrowest Normal beside the scroll bar: 300 - 20 - 10 = ROW_MIN.
--- Wider rows give the name NAME_GROW more, then the money columns up to
--- MONEY_GROW each, then the name the rest. Row height never changes.
+-- Items: one unlabelled line per item: the icon, name and acquired count,
+-- then the source icon beside the quieter unit amount and its "ea", a dot and
+-- the total at the right. The parts fit the narrowest Normal beside the scroll
+-- bar: 300 - 20 - 10 = ROW_MIN. Wider rows give the name NAME_GROW more, then
+-- the amounts up to MONEY_GROW each, then the name the rest. Row height never
+-- changes.
 local ITEM_STEP = 17
-local ICON_W, NAME_MIN, COL_GAP = 18, 80, 4 -- the icon and its gap; the name
-local EACH_W, TOTAL_W, RATE_W = 54, 60, 46
-local ROW_MIN = ICON_W + NAME_MIN + 3 * COL_GAP + EACH_W + TOTAL_W + RATE_W
+local ICON_W, NAME_MIN, NAME_GAP = 18, 106, 4 -- the icon and its gap; the name and count
+local EACH_W, TOTAL_W = 46, 58 -- the unit and total amounts
+local EA_W, SEP_W = 16, 8 -- "ea" after the unit amount, with its gap; the dot
+local COUNT_GAP, COUNT_MAX = 4, 44 -- the count after the name; longer counts shorten
+local SRC_SIZE, SRC_W = 12, 14 -- the source icon and its gap, left of the unit amount
+local ROW_MIN = ICON_W + NAME_MIN + NAME_GAP + SRC_W + EACH_W + EA_W + SEP_W + TOTAL_W
 local NAME_GROW, MONEY_GROW = 100, 60
-local TITLE_W = 34 -- the list title; the price indicator follows it
+local UNIT_RGB = { 0.75, 0.75, 0.75 } -- the unit amount, quieter than the total
 local MORE_H = 14 -- the list's range line, shown when not every item fits
 local SCROLL_W = 10 -- the list's scroll bar and its gap
-local LIST_Y = -86 -- list header: title, price indicator and column labels
-local ITEMS_Y = LIST_Y - 16 -- the first item line
--- Graph profiles: Normal's labelled drawer and Mini's compact one, with only
--- the time endpoints and the zero line; Mini's figures are on hover.
+local HERO_Y, HERO_H = -28, 34 -- Normal's hero: labels over amounts, below the header
+local ITEMS_Y = -66 -- the first item line, below the hero
+-- Graph profiles: Normal's labelled drawer, its plot the list's width with the
+-- scale drawn inside it, and Mini's compact one, with only the time endpoints
+-- and the zero line; Mini's figures are on hover.
 local GRAPH = {
-	standard = { inset = 10, plot = { left = 52, right = 4, top = 16, bottom = 14 }, full = true },
+	standard = { inset = 10, plot = { left = 0, right = 0, top = 16, bottom = 14 }, full = true },
 	mini = { inset = 8, plot = { left = 0, right = 0, top = 2, bottom = 12 } },
 }
-local TIP_ROWS = 8 -- change rows in a graph hover
-local STATUS_X = 24 -- Mini's elapsed time, right of the status icon
+local TIP_ROWS = 8 -- item rows in a graph hover
+local SCALE_X, SCALE_W, SCALE_H = 3, 90, 10 -- Normal's scale labels at the plot's left edge
+local STATUS_X = 24 -- the elapsed time, right of the status icon
 
 local function main()
 	return ns.Main
@@ -58,11 +63,6 @@ end
 -- Widgets
 ------------------------------------------------------------------------------
 
-local STATE = {
-	recording = Money.Colorize("Recording", "gain"),
-	paused = Money.Colorize("Paused", "risk"),
-	stopped = Money.Colorize("Stopped", "neutral"),
-}
 local STATUS_NAME = { recording = "Recording", paused = "Paused", stopped = "Stopped", idle = "Idle" }
 
 local function icon(id)
@@ -390,7 +390,7 @@ local function placeTrend(view, width)
 	t.text:SetWidth(tw - a - 3)
 end
 
--- Mini's run status, left of its elapsed time: a steady green dot while
+-- The run status, left of the elapsed time: a steady green dot while
 -- recording, amber pause bars, a grey square when stopped, a hollow grey
 -- circle when idle. Its hover names the state; dragging it moves the panel.
 local DISC = "Interface\\CharacterFrame\\TempPortraitAlphaMask"
@@ -422,24 +422,30 @@ local function createStatus(handle)
 	st:RegisterForDrag("LeftButton")
 	st:SetScript("OnDragStart", handle:GetScript("OnDragStart"))
 	st:SetScript("OnDragStop", handle:GetScript("OnDragStop"))
+	st:Show()
 	frame.status = st
+end
+
+-- The hero's figures in b, Mini's body or Normal's hero: quiet Per hour and
+-- Net total labels over their amounts. Placed by renderHero().
+local function heroFigures(b)
+	b.rateLabel = text(b, "GameFontDisableSmall", 0, 0, 0)
+	b.totalLabel = text(b, "GameFontDisableSmall", 0, 0, 0)
+	b.rateLabel:SetText("Per hour")
+	b.totalLabel:SetText("Net total")
+	b.value = text(b, "GameFontHighlightLarge", 0, 0, 0) -- the rate, or "No session"
+	b.sub = text(b, "GameFontHighlightLarge", 0, 0, 0) -- the net total
+	hover(b)
 end
 
 local function createMini()
 	local mini = CreateFrame("Frame", nil, frame)
 	mini:SetAllPoints(frame)
 	-- The metric body: a click expands to Normal. It sits below the drag
-	-- header and takes the height above the control row. Sized by reflow(),
-	-- its figures placed by renderMini().
+	-- header and takes the height above the control row. Sized by reflow().
 	local body = CreateFrame("Button", nil, mini)
 	body:SetPoint("TOPLEFT", frame, "TOPLEFT", 8, -24)
-	body.rateLabel = text(body, "GameFontDisableSmall", 0, 0, 0)
-	body.totalLabel = text(body, "GameFontDisableSmall", 0, 0, 0)
-	body.rateLabel:SetText("Per hour")
-	body.totalLabel:SetText("Net total")
-	body.value = text(body, "GameFontHighlightLarge", 0, 0, 0) -- the rate, or "No session"
-	body.sub = text(body, "GameFontHighlightLarge", 0, 0, 0) -- the net total, or the start hint
-	hover(body)
+	heroFigures(body)
 	body:RegisterForClicks("LeftButtonUp")
 	body:SetScript("OnClick", function()
 		Panel.SetMode("standard")
@@ -481,14 +487,14 @@ local function createGraph(view, mode)
 	g.xLeft = text(g, "GameFontDisableSmall", 0, 0, 60)
 	g.xRight = text(g, "GameFontDisableSmall", 0, 0, 60, "RIGHT")
 	if g.full then
-		local left = P.plot.left
 		g.title = text(g, "GameFontNormalSmall", 0, -1, 0)
 		g.prev = plot:CreateTexture(nil, "ARTWORK")
 		g.prev:SetColorTexture(0.45, 0.65, 1, 0.9)
 		g.prevLabel = text(plot, "GameFontDisableSmall", 0, 0, 90, "RIGHT")
-		g.yHi = text(g, "GameFontDisableSmall", 0, -P.plot.top, left - 4, "RIGHT")
-		g.yZero = text(g, "GameFontDisableSmall", 0, 0, left - 4, "RIGHT")
-		g.yLo = text(g, "GameFontDisableSmall", 0, 0, left - 4, "RIGHT")
+		-- The scale: top, bottom and zero, over the plot's left edge.
+		g.yHi = text(plot, "GameFontDisableSmall", SCALE_X, -2, SCALE_W)
+		g.yZero = text(plot, "GameFontDisableSmall", SCALE_X, 0, SCALE_W)
+		g.yLo = text(plot, "GameFontDisableSmall", SCALE_X, 0, SCALE_W)
 		g.xMid = text(g, "GameFontDisableSmall", 0, 0, 60, "CENTER")
 	end
 	g.lines, g.hits, g.shade, g.up, g.down = {}, {}, {}, {}, {}
@@ -506,7 +512,7 @@ local function createGraph(view, mode)
 		g.down[j] = down
 		local hit = CreateFrame("Frame", nil, plot)
 		hit:EnableMouse(true)
-		hit.bucket, hit.chart, hit.pending = j, g, false
+		hit.bucket, hit.chart = j, g
 		hit:SetScript("OnEnter", bucketTip)
 		hit:SetScript("OnLeave", hideTooltip)
 		g.hits[j] = hit
@@ -540,7 +546,7 @@ local function placeGraph(g, w, base, ext)
 	at(g.xRight, g, P.plot.left + pw - 60, xy)
 	if g.full then
 		g.title:SetWidth(gw)
-		at(g.yLo, g, 0, -(P.plot.top + ph - 10))
+		at(g.yLo, g.plot, SCALE_X, -(ph - SCALE_H - 2))
 		at(g.xMid, g, P.plot.left + pw / 2 - 30, xy)
 	end
 	local hw = pw / Report.BUCKETS
@@ -557,13 +563,13 @@ local function placeGraph(g, w, base, ext)
 end
 
 local EXPAND_TIP = {
-	mini = { "Expand to Normal", "Recent pace, price coverage and top items" },
+	mini = { "Expand to Normal", "Acquired items and their values" },
 	standard = { "Expand to Report", "The report of the current run" },
 }
 
-local renderItems, renderMini, drawGraph -- defined with the refresh code
+local renderItems, renderHero, drawGraph -- defined with the refresh code
 local ext = 0 -- the open graph's height below the shown view's body, fixed while a drag lasts
--- Normal's top items list: the room below its header and above the control
+-- Normal's item list: the room below its header and above the control
 -- row, its width, and the index before the first item shown.
 local listRoom, listWidth, offset = 0, 0, 0
 
@@ -578,8 +584,7 @@ local function reflow(w, h)
 	local mode = Panel.Mode()
 	local mini = mode == "mini"
 	local right = 2 + 24 + HEADER_BUTTON * (mini and 2 or 3) + 4
-	local x = mini and STATUS_X or 8
-	at(frame.state, frame, x, -9, w - x - right)
+	at(frame.state, frame, STATUS_X, -9, w - STATUS_X - right)
 	frame.handle:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -right, 0)
 	local graph = graphOpen(mode) and graphs[mode]
 	local body = graph and h - ext or h
@@ -588,7 +593,7 @@ local function reflow(w, h)
 	end
 	if mini then
 		frame.mini.body:SetSize(w - 16, body - 24 - FOOTER_H)
-		renderMini()
+		renderHero(true)
 		placeTrend(frame.mini, w)
 		if graph then
 			drawGraph(graph)
@@ -596,11 +601,8 @@ local function reflow(w, h)
 		return
 	end
 	local cw = w - 20
-	frame.head:SetSize(cw, 36)
-	frame.headValue:SetWidth(cw - 80)
-	frame.sub:SetWidth(cw)
-	frame.recent:SetSize(cw, 14)
-	frame.recent.value:SetWidth(cw - 80)
+	frame.hero:SetSize(cw, HERO_H)
+	renderHero(false)
 	-- The item list fills the body above the control row.
 	listRoom, listWidth = body + ITEMS_Y - FOOTER_H - 3, cw
 	frame.more:SetSize(cw, MORE_H)
@@ -641,7 +643,6 @@ local function layout()
 	end
 	frame.std:SetShown(not mini)
 	frame.mini:SetShown(mini)
-	frame.status:SetShown(mini)
 	frame.collapse:SetShown(not mini)
 	frame.expand.tip = EXPAND_TIP[mode]
 	frame:SetSize(w, h)
@@ -709,9 +710,10 @@ local function create()
 	end)
 	frame.handle = handle
 	createStatus(handle)
-	-- Hiding the panel takes a graph or Mini hover with it.
+	-- Hiding the panel takes a graph or hero hover with it.
 	frame:SetScript("OnHide", function()
 		dropTip(frame.mini.body)
+		dropTip(frame.hero)
 		for _, g in pairs(graphs) do
 			for _, h in ipairs(g.hits) do
 				dropTip(h)
@@ -753,39 +755,16 @@ local function create()
 	frame.collapse:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -2 - 24 - HEADER_BUTTON * 2, -4)
 
 	-- Normal's widths follow the window: see reflow().
-	-- Headline: estimated net per hour, the report's figure.
-	local head = CreateFrame("Frame", nil, std)
-	head:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, -30)
-	frame.headLabel = text(head, "GameFontNormal", 0, -2, 80)
-	frame.headValue = text(head, "GameFontHighlightLarge", 80, 0, 0, "RIGHT")
-	frame.sub = text(head, "GameFontHighlightSmall", 0, -21, 0)
-	hover(head)
-	frame.head = head
-
-	-- Recent pace: the last 10 minutes of active recording time.
-	local recent = CreateFrame("Frame", nil, std)
-	recent:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, -66)
-	recent.label = text(recent, "GameFontNormalSmall", 0, -1, 80)
-	recent.value = text(recent, "GameFontHighlightSmall", 80, -1, 0, "RIGHT")
-	hover(recent)
-	frame.recent = recent
-
-	frame.listLabel = text(std, "GameFontNormalSmall", 10, LIST_Y, TITLE_W)
-	frame.listLabel:SetText("Items")
-
-	-- Price coverage indicator after the list title: opens the Items report
-	-- filtered to price issues. Placed and fitted by renderItems().
-	local badge = CreateFrame("Button", nil, std)
-	badge:SetHeight(14)
-	badge.text = text(badge, "GameFontNormalSmall", 0, -1, 0)
-	badge.texts = { "" }
-	hover(badge)
-	badge:SetScript("OnClick", function()
-		ns.UI.OpenPriceIssues()
+	-- The hero: Mini's figures, hover only.
+	local hero = CreateFrame("Frame", nil, std)
+	hero:SetPoint("TOPLEFT", frame, "TOPLEFT", 10, HERO_Y)
+	heroFigures(hero)
+	frame.hero = hero
+	std:SetScript("OnHide", function()
+		dropTip(hero)
 	end)
-	frame.badge = badge
 
-	-- Top items: rows reused over a clipped viewport, created as the viewport
+	-- Items: rows reused over a clipped viewport, created as the viewport
 	-- first needs them (see renderItems), and a bar when not all of them fit.
 	-- The mouse wheel scrolls anywhere over the list.
 	local list = CreateFrame("Frame", nil, std)
@@ -797,14 +776,6 @@ local function create()
 	list:SetScript("OnMouseWheel", scrollItems)
 	frame.list = list
 	frame.items = {}
-	-- Column labels in the list header; placed by renderItems().
-	local cols = {}
-	for _, k in ipairs({ "each", "total", "rate" }) do
-		cols[k] = text(std, "GameFontNormalSmall", 0, LIST_Y, 0, "RIGHT")
-	end
-	cols.each:SetText("Each")
-	cols.total:SetText("Total")
-	frame.cols = cols
 	local bar = CreateFrame("Slider", nil, std)
 	bar:SetOrientation("VERTICAL")
 	bar:SetWidth(SCROLL_W - 2)
@@ -935,73 +906,70 @@ local function moneyTexts(v, partial)
 	return out
 end
 
--- Items per hour, then shorter forms for a large rate; pending for R's run
--- before it has active time.
-local function rateTexts(x, R)
+-- Items per hour for an item's hover; pending for R's run before it has
+-- active time.
+local function rateText(x, R)
 	if x == nil then
-		return { F.pending(R) }
+		return F.pending(R)
 	end
 	if x > 0 and x < 0.05 then
-		return { "<0.1/h" }
+		return "<0.1/h"
 	end
-	local out = { F.rate(x) .. "/h" }
-	if x >= 1000 then
-		out[#out + 1] = ("%d/h"):format(Money.Round(x))
-		for _, n in ipairs(shortNumbers(x)) do
-			out[#out + 1] = n[1] .. "/h"
+	return F.rate(x) .. "/h"
+end
+
+-- Valuation sources of the acquired copies, by the route recorded when each
+-- priced copy was picked up, in a fixed order.
+local SOURCES = {
+	{ route = "AH", name = "AH", icon = "Interface\\Minimap\\Tracking\\Auctioneer" },
+	{ route = "Vendor", name = "Vendor", icon = "Interface\\Icons\\INV_Misc_Coin_01" },
+	{ route = "DE", name = "Disenchant", icon = "Interface\\Icons\\INV_Enchant_Disenchant" },
+}
+local MIXED_ICON = "Interface\\Icons\\INV_Misc_Note_01"
+
+-- The sources behind an acquired item's captured Each and Total: those of its
+-- priced copies, { { source, copies } ... }; empty when none is recorded.
+local function itemSources(e)
+	local out, routes = {}, e.value ~= nil and e.row.acquiredRoutes or {}
+	for _, src in ipairs(SOURCES) do
+		local q = routes[src.route]
+		if q and q > 0 then
+			out[#out + 1] = { src, q }
 		end
 	end
 	return out
 end
 
--- "AH" or "AH 3, DE 1": the pickup routes of an item's priced copies.
-local function routesText(routes)
-	local keys = ns.SortedKeys(routes or {})
-	if #keys == 1 then
-		return keys[1]
-	end
-	local parts = {}
-	for _, k in ipairs(keys) do
-		parts[#parts + 1] = ("%s %d"):format(k, routes[k])
-	end
-	return table.concat(parts, ", ")
-end
-
+-- An item row's hover: its full name and exact figures. Each is the average
+-- over priced copies when their captured values differ; a partly priced item
+-- says how many copies are counted. The source names the valuation of the
+-- priced copies, with each source's copies when there are several. Pricing
+-- details are in the Items report.
 local function itemTip(e, R)
-	local tip = { e.name, ("Acquired %d (%s/h)"):format(e.qty, F.rate(e.perHour, nil, R)) }
-	if not e.perHour then
-		tip[#tip + 1] = "Items/h needs recorded active time"
-	end
-	if e.stacksPerHour then
-		tip[#tip + 1] = ("%s stacks/h (stack of %d)"):format(F.rate(e.stacksPerHour), e.stackSize)
-	end
-	local r = e.row
+	local tip = { e.name, { "Acquired", tostring(e.qty) }, { "Items/h", rateText(e.perHour, R) } }
 	if e.value == nil then
-		tip[#tip + 1] = "Unit value: unpriced (no price at pickup)"
-		tip[#tip + 1] = "Total: unpriced, not counted as zero"
-	else
-		local partial = e.unknown > 0
-		local of = partial and (" (%d of %d priced)"):format(e.known, e.qty) or ""
-		tip[#tip + 1] = ("%s %s%s"):format(r.acquiredVaried and "Average unit value" or "Unit value", Money.Format(e.unit), of)
-		if partial then
-			tip[#tip + 1] = ("Total: known subtotal %s (%s); %d unpriced not counted"):format(Money.Format(e.value), F.goldRate(e.valuePerHour, R), e.unknown)
-		else
-			tip[#tip + 1] = ("Total: captured acquisition value %s (%s)"):format(Money.Format(e.value), F.goldRate(e.valuePerHour, R))
-		end
-		local routes = routesText(r.acquiredRoutes)
-		tip[#tip + 1] = Money.Colorize(("Valued at pickup%s; later quotes, sales and use do not change it. Not sale proceeds or net profit."):format(
-			routes ~= "" and (" by " .. routes) or ""), "unknown")
-		for _, note in ipairs(r.acquiredNotes or {}) do
-			tip[#tip + 1] = Money.Colorize(note, "risk")
+		local none = Money.Colorize("Unpriced", "unknown")
+		tip[#tip + 1] = { "Each", none }
+		tip[#tip + 1] = { "Total", none }
+		return tip
+	end
+	local partial = e.unknown > 0
+	local mark = partial and Money.Colorize("*", "risk") or ""
+	tip[#tip + 1] = { e.row.acquiredVaried and "Avg each" or "Each", Money.Format(e.unit) }
+	tip[#tip + 1] = { "Total", Money.Format(e.value) .. mark }
+	tip[#tip + 1] = { "Value/h", F.goldRate(e.valuePerHour, R) .. mark }
+	local sources = itemSources(e)
+	if #sources == 1 then
+		tip[#tip + 1] = { "Source", sources[1][1].name }
+	elseif #sources > 1 then
+		tip[#tip + 1] = { "Source", "Mixed" }
+		for _, s in ipairs(sources) do
+			tip[#tip + 1] = { "  " .. s[1].name, tostring(s[2]) }
 		end
 	end
-	local parts = {}
-	for _, src in ipairs(ns.SortedKeys(r.inBy)) do
-		if Report.ACQUIRED[src] and r.inBy[src] > 0 then
-			parts[#parts + 1] = ("%s %d"):format(Report.SOURCE_LABEL[src] or src, r.inBy[src])
-		end
+	if partial then
+		tip[#tip + 1] = Money.Colorize(("%d of %d priced"):format(e.known, e.qty), "risk")
 	end
-	tip[#tip + 1] = "From " .. table.concat(parts, ", ")
 	return tip
 end
 
@@ -1022,9 +990,15 @@ local function itemRow(i)
 	m.icon:SetSize(14, 14)
 	m.icon:SetPoint("TOPLEFT", m, "TOPLEFT", 0, -1)
 	m.name = text(m, "GameFontHighlightSmall", ICON_W, -3, 0)
+	m.count = text(m, "GameFontHighlightSmall", 0, -3, 0)
+	m.source = m:CreateTexture(nil, "ARTWORK")
+	m.source:SetSize(SRC_SIZE, SRC_SIZE)
+	m.source:Hide()
 	m.each = text(m, "GameFontHighlightSmall", 0, -3, 0, "RIGHT")
+	m.each:SetTextColor(unpack(UNIT_RGB))
+	m.ea = text(m, "GameFontDisableSmall", 0, -3, EA_W - 2)
+	m.sep = text(m, "GameFontDisableSmall", 0, -3, SEP_W, "CENTER")
 	m.total = text(m, "GameFontHighlightSmall", 0, -3, 0, "RIGHT")
-	m.rate = text(m, "GameFontHighlightSmall", 0, -3, 0, "RIGHT")
 	hover(m)
 	m:SetScript("OnHide", dropTip)
 	m:EnableMouseWheel(true)
@@ -1034,29 +1008,71 @@ local function itemRow(i)
 	return m
 end
 
--- The x and width of a row's cells in a row w wide (see ROW_MIN).
+-- The x and width of a row's parts in a row w wide (see ROW_MIN), right to
+-- left: the total, the dot, "ea" and the unit amount, the source icon left of
+-- it, then itemW for the name and count together.
 local function columns(w)
 	local grow = math.max(0, math.min(2 * MONEY_GROW, w - ROW_MIN - NAME_GROW))
 	local ew = EACH_W + math.floor(grow / 2)
 	local tw = TOTAL_W + grow - math.floor(grow / 2)
-	local c = { rate = w - RATE_W, rateW = RATE_W, totalW = tw, eachW = ew }
-	c.total = c.rate - COL_GAP - tw
-	c.each = c.total - COL_GAP - ew
-	c.nameW = c.each - COL_GAP - ICON_W
+	local c = { totalW = tw, eachW = ew }
+	c.total = w - tw
+	c.sep = c.total - SEP_W
+	c.ea = c.sep - EA_W
+	c.each = c.ea - ew
+	c.itemW = c.each - SRC_W - NAME_GAP - ICON_W
 	return c
 end
 
+-- The acquired count after an item's name, then shorter forms for a large
+-- one; the exact count is on hover.
+local function countTexts(q)
+	local out = { "x " .. q }
+	if q >= 1000 then
+		for _, n in ipairs(shortNumbers(q)) do
+			out[#out + 1] = "x " .. n[1]
+		end
+	end
+	return out
+end
+
+-- An item's name and count in its cell itemW wide: the count follows the
+-- name, and a long name is cut before the count is.
+local function placeItem(m, e, itemW)
+	m.count:SetWidth(COUNT_MAX)
+	fitText(m.count, countTexts(e.qty))
+	local cw = math.min(COUNT_MAX, math.ceil(m.count:GetStringWidth()))
+	m.name:SetText(e.name)
+	local nw = math.min(math.ceil(m.name:GetStringWidth()), itemW - COUNT_GAP - cw)
+	m.name:SetWidth(nw)
+	at(m.count, m, ICON_W + nw + COUNT_GAP, -3, cw)
+end
+
 local function clearRow(m)
-	m.rate:SetText("")
+	m.name:SetText("")
+	m.count:SetText("")
 	m.each:SetText("")
+	m.ea:SetText("")
+	m.sep:SetText("")
 	m.total:SetText("")
+	m.source:Hide()
 	m.tip = nil
 end
 
+-- The source icon of row m's item: its one source, or Mixed; none unknown.
+-- It sits just left of the unit amount shown in the cell from x, ew wide.
+local function showSource(m, e, x, ew)
+	local sources = itemSources(e)
+	local tex = #sources == 1 and sources[1][1].icon or #sources > 1 and MIXED_ICON or nil
+	m.source:SetTexture(tex)
+	m.source:SetShown(tex ~= nil)
+	local sw = math.min(ew, math.ceil(m.each:GetStringWidth()))
+	at(m.source, m, x + ew - sw - SRC_W, -(ITEM_STEP - 1 - SRC_SIZE) / 2)
+end
+
 -- The rows of the cached list from `offset` that fit listRoom. When not all
--- fit, a range line below and a bar at the right take some of the room. The
--- header's labels and price indicator follow the rows' columns. Rebinds rows
--- only: scrolling and resizing rebuild nothing.
+-- fit, a range line below and a bar at the right take some of the room.
+-- Rebinds rows only: scrolling and resizing rebuild nothing.
 function renderItems()
 	local n = #items
 	local fit = math.max(1, math.floor(listRoom / ITEM_STEP))
@@ -1067,15 +1083,6 @@ function renderItems()
 	local w = listWidth - (over and SCROLL_W or 0)
 	local c = columns(w)
 	frame.list:SetSize(listWidth, rows * ITEM_STEP)
-	local cols, badge = frame.cols, frame.badge
-	for _, k in ipairs({ "each", "total", "rate" }) do
-		at(cols[k], frame, 10 + c[k], LIST_Y, c[k .. "W"])
-	end
-	fitText(cols.rate, { "Items/h", "/h" })
-	local bw = c.each - COL_GAP - TITLE_W
-	at(badge, frame, 10 + TITLE_W, LIST_Y + 1, bw)
-	badge.text:SetWidth(bw)
-	fitText(badge.text, badge.texts)
 	for i = 1, math.min(rows, math.max(n, 1)) do
 		itemRow(i)
 	end
@@ -1083,19 +1090,21 @@ function renderItems()
 		local e = i <= rows and items[offset + i]
 		at(m, frame.list, 0, -(i - 1) * ITEM_STEP)
 		m:SetSize(w, ITEM_STEP - 1)
-		m.name:SetWidth(c.nameW)
 		at(m.each, m, c.each, -3, c.eachW)
+		at(m.ea, m, c.ea + 2, -3)
+		at(m.sep, m, c.sep, -3)
 		at(m.total, m, c.total, -3, c.totalW)
-		at(m.rate, m, c.rate, -3, c.rateW)
 		if e then
 			local tex = icon(e.itemID)
 			m.icon:SetTexture(tex)
 			m.icon:SetShown(tex ~= nil)
-			m.name:SetText(e.name)
-			fitText(m.rate, rateTexts(e.perHour, itemsR))
+			placeItem(m, e, c.itemW)
 			local partial = e.unknown > 0
 			fitText(m.each, moneyTexts(e.unit, partial))
 			fitText(m.total, moneyTexts(e.value, partial))
+			showSource(m, e, c.each, c.eachW)
+			m.ea:SetText("ea")
+			m.sep:SetText("\194\183") -- a middle dot
 			m.tip = itemTip(e, itemsR)
 			m:Show()
 			retip(m) -- the hover follows the row's new item or pending rate
@@ -1150,61 +1159,13 @@ local function showItems(R)
 	renderItems()
 end
 
--- The last 10 minutes' pace: its value text and hover lines.
+-- The last 10 minutes' net per hour, for the hero's hover.
 local function recentPace(R)
 	local c = R.recent
 	if c.unavailable then
-		return Money.Colorize("n/a", "unknown"), { "Recent pace unavailable: this session was " .. c.unavailable .. "." }
+		return Money.Colorize("n/a", "unknown")
 	end
-	local v = F.goldRate(c.perHour, R) .. (c.complete and "" or Money.Colorize("*", "risk"))
-	return v, {
-		"Estimated net value per hour over the last 10 minutes of active recording time: the same cash and item values as the session rate, counted when they happened. Paused time is excluded; deaths, travel and idle time count.",
-		c.warming and ("Covers %s of recording so far."):format(ns.Duration(c.span)) or ("Covers the last %s: %s."):format(ns.Duration(c.span), F.gold(c.net, true)),
-		c.complete and "All flows in the window are priced." or Money.Colorize(("%d item(s) in the window unpriced: incomplete."):format(#c.unpriced), "risk"),
-	}
-end
-
-local function showRecent(R)
-	local r = frame.recent
-	r.label:SetText("Last 10m")
-	if not R then
-		r.value:SetText("")
-		r.tip = nil
-		return
-	end
-	local v, tip = recentPace(R)
-	r.value:SetText(v)
-	r.tip = tip
-	retip(r)
-end
-
--- The price indicator's texts, longest first; renderItems() fits one.
-local function showBadge(R)
-	local b = frame.badge
-	if not R then
-		b.texts = { Money.Colorize("Prices --", "unknown"), Money.Colorize("--", "unknown") }
-		fitText(b.text, b.texts)
-		b:SetEnabled(false)
-		b.tip = { "No session: price coverage shows once a run records items." }
-		return
-	end
-	b:SetEnabled(true)
-	local c = R.coverage
-	local n = #c.issues
-	if n == 0 then
-		b.texts = { Money.Colorize("Prices OK", "gain"), Money.Colorize("OK", "gain") }
-	else
-		b.texts = {}
-		for _, t in ipairs({ ("%d price issue%s"):format(n, n == 1 and "" or "s"), ("%d issue%s"):format(n, n == 1 and "" or "s"), n .. "!" }) do
-			b.texts[#b.texts + 1] = Money.Colorize(t, "risk")
-		end
-	end
-	fitText(b.text, b.texts)
-	b.tip = {
-		n == 0 and "Every item flow has a current price." or ("%d item(s) with price issues:"):format(n),
-		("Unpriced %d, stale or undated quote %d, valued without a missing AH or DE price %d"):format(#c.unpriced, #c.stale, #c.gaps),
-		Money.Colorize("Click to list them in the Items report", "unknown"),
-	}
+	return F.goldRate(c.perHour, R) .. (c.complete and "" or Money.Colorize("*", "risk"))
 end
 
 -- Twice the window, as the graph's time span label.
@@ -1223,7 +1184,7 @@ local function showTrend(view, R)
 	view.window.tip = { "Trend window: " .. L, "Click to cycle: 1m / 5m / 10m" }
 	retip(view.window)
 	view.graphButton.tip = { graphOpen(view == frame.mini and "mini" or "standard") and "Hide graph" or "Show graph",
-		("Rolling %s net/h over the last %s, with what entered and left the window"):format(L, spanLabel(W)) }
+		("Rolling %s net/h over the last %s"):format(L, spanLabel(W)) }
 	local t = view.trend
 	if not R then
 		t.arrow:Hide()
@@ -1257,12 +1218,12 @@ end
 -- span (see Report.Timeline). Partial and uncovered stretches are left
 -- undrawn and shaded rather than bridged. Each graph keeps the report and
 -- timeline it shows, for redraws and its own hovers. An open hover follows
--- the tick: a pending rate's dots, and on Mini any change to its window.
+-- the tick: any change to its rate or item flow.
 local function showGraph(g, R)
 	g.shows.R, g.shows.tl = R, R and Report.Timeline(R, Panel.Window())
 	drawGraph(g)
 	for _, h in ipairs(g.hits) do
-		if (h.pending or not g.full) and ownsTip(h) then
+		if ownsTip(h) then
 			bucketTip(h)
 		end
 	end
@@ -1276,7 +1237,7 @@ function drawGraph(g)
 	g.xLeft:SetText("-" .. spanLabel(W))
 	g.xRight:SetText("Now")
 	if g.full then
-		g.title:SetText(("Rolling %s net/h, last %s"):format(L, spanLabel(W)) .. Money.Colorize("  hover for flows", "unknown"))
+		g.title:SetText(("Rolling %s net/h, last %s"):format(L, spanLabel(W)))
 		g.xMid:SetText("-" .. L)
 		g.prev:Hide()
 		g.prevLabel:Hide()
@@ -1291,6 +1252,7 @@ function drawGraph(g)
 		g.missing:SetPoint("TOPLEFT", g.plot, "TOPLEFT", 0, 0)
 		g.missing:SetSize(pw, ph)
 		g.missing:Show()
+		at(g.note, g.plot, 4, -4)
 		g.note:SetText(tl and (g.full and ("Unavailable: this session was " .. tl.unavailable .. ".") or "Unavailable") or "No session")
 		g.zero:Hide()
 		if g.full then
@@ -1336,14 +1298,6 @@ function drawGraph(g)
 		g.prevLabel:SetText("previous " .. L)
 		g.prevLabel:Show()
 	end
-	if g.full then
-		g.yHi:SetText(F.compactRate(hi))
-		g.yLo:SetText(F.compactRate(lo))
-		local zy = Y(0)
-		g.yZero:ClearAllPoints()
-		g.yZero:SetPoint("TOPLEFT", g, "TOPLEFT", 0, -(g.profile.plot.top + ph - zy - 5))
-		g.yZero:SetText((zy > 12 and zy < ph - 12) and "0" or "")
-	end
 	-- Uncovered prefix (not yet a full window, or older runs with less timed detail).
 	local first
 	for k, p in ipairs(pts) do
@@ -1357,7 +1311,19 @@ function drawGraph(g)
 	g.missing:SetPoint("TOPLEFT", g.plot, "TOPLEFT", 0, 0)
 	g.missing:SetSize(gap, ph)
 	g.missing:SetShown(gap > 0.5)
-	g.note:SetText(gap >= 70 and ("Needs a full %s window"):format(L) or "")
+	local note = gap >= 70
+	g.note:SetText(note and ("Needs a full %s window"):format(L) or "")
+	-- Normal's scale: top and bottom at the plot's left edge with the note
+	-- below the top one, and 0 at the zero line when clear of them both.
+	at(g.note, g.plot, 4, g.full and -(SCALE_H + 4) or -4)
+	if g.full then
+		g.yHi:SetText(F.compactRate(hi))
+		g.yLo:SetText(F.compactRate(lo))
+		local zTop = ph - Y(0) - SCALE_H / 2
+		local above = (note and 2 * SCALE_H + 4 or SCALE_H + 2) + 2
+		at(g.yZero, g.plot, SCALE_X, -zTop)
+		g.yZero:SetText((zTop >= above and zTop + SCALE_H <= ph - SCALE_H - 4) and "0" or "")
+	end
 	local n = 0
 	for k = 2, #pts do
 		local a, b = pts[k - 1], pts[k]
@@ -1382,23 +1348,6 @@ function drawGraph(g)
 	end
 end
 
--- Short cues for why a graph hover row changed value: item sources, item
--- removals and cash categories.
-local ITEM_CUE = {
-	loot = "Loot", skinning = "Skinning", mining = "Mining", herbalism = "Herbalism", fishing = "Fishing",
-	disenchant = "DE", crafting = "Crafted", purchase = "Bought", ["ah-purchase"] = "AH buy",
-	["ah-owned"] = "AH delivery", ["ah-return"] = "AH return", cod = "COD", mail = "Mail", bank = "Bank",
-	trade = "Trade", unknown = "Unknown source",
-	["vendor-sale"] = "Sold", consumed = "Used", ["craft-input"] = "Craft input", ["de-input"] = "DE input",
-	["ah-post"] = "Posted", ["ah-sold"] = "AH sold", destroyed = "Destroyed", unclassified = "Unexplained",
-}
-local CASH_CUE = {
-	loot = "Looted", ["vendor-sale"] = "Sold", quest = "Quest", mail = "Mail", ["mail-unresolved"] = "Mailbox",
-	trade = "Trade", repair = "Repair", purchase = "Bought", ["ah-purchase"] = "AH buy", ["ah-deposit"] = "AH deposit",
-	["ah-sale"] = "AH sale", ["ah-refund"] = "AH refund", ["ah-prior"] = "AH earlier", auction = "AH", cod = "COD",
-	travel = "Flight", training = "Training", unclassified = "Unclassified",
-}
-local COIN = "Interface\\Icons\\INV_Misc_Coin_01"
 local QUESTION = "Interface\\Icons\\INV_Misc_QuestionMark"
 local TIP_NAME = 30 -- longer item names are shortened so the amounts stay on screen
 
@@ -1416,84 +1365,7 @@ local function tipName(R, id)
 	return name
 end
 
--- A muted arrow for value aging out: up when the rate rises, down when it falls.
-local function agedMark(up)
-	return ("|T%s:12:12:0:0:16:16:0:16:0:16:%s|t"):format(up and ARROW.up or ARROW.down, up and "110:170:110" or "190:120:110")
-end
-
--- One graph hover row: mark, icon, name and quantity, cue, then the captured
--- value. Entered rows carry the value's sign; aged rows the original value,
--- muted, with an arrow for their effect on the rate.
-local function flowRow(R, e, aged)
-	local ic, name, cue
-	if e.cash then
-		ic, name = COIN, "Cash"
-		cue = e.why and (CASH_CUE[e.why] or e.why) or "Older entry"
-		if e.re then
-			cue = cue .. " (reclassified)"
-		end
-	else
-		name = ("%s x%d"):format(tipName(R, e.id), math.abs(e.q))
-		ic = icon(e.id) or QUESTION
-		local k = e.src or e.why
-		cue = k and (ITEM_CUE[k] or k) or "?"
-	end
-	local v = e.v
-	local gain -- by value, else (unpriced or zero) by quantity
-	if v and v ~= 0 then
-		gain = v > 0
-	else
-		gain = e.q >= 0
-	end
-	local mark, amount
-	if aged then
-		mark = v == 0 and Money.Colorize("=", "unknown") or agedMark(not gain)
-		amount = v == nil and Money.Colorize("Unpriced", "unknown") or Money.Colorize(Money.Format(v, { sign = true }), "unknown")
-	else
-		local tone = (v == nil or v == 0) and "neutral" or (gain and "gain" or "loss")
-		mark = Money.Colorize(gain and "+" or "-", tone)
-		amount = v == nil and Money.Colorize("Unpriced", "unknown") or Money.Colorize(Money.Format(v, { sign = true }), tone)
-	end
-	GameTooltip:AddDoubleLine(("%s %s %s  %s"):format(mark, texture(ic, 14), name, Money.Colorize(cue, "unknown")), amount, 1, 1, 1, 1, 1, 1)
-end
-
--- The TIP_ROWS largest known rate effects of a bucket across what entered and
--- what aged out, then unpriced ones while room is left; each list keeps its
--- order. Returns them and the count left out.
-local function pickFlows(b)
-	local all = {}
-	for _, list in ipairs({ b.entered, b.aged }) do
-		for _, e in ipairs(list) do
-			all[#all + 1] = { e = e, k = #all + 1 }
-		end
-	end
-	table.sort(all, function(x, y)
-		local a, c = x.e.effect, y.e.effect
-		if (a ~= nil) ~= (c ~= nil) then
-			return a ~= nil
-		end
-		if a and math.abs(a) ~= math.abs(c) then
-			return math.abs(a) > math.abs(c)
-		end
-		return x.k < y.k
-	end)
-	local keep = {}
-	for i = 1, math.min(TIP_ROWS, #all) do
-		keep[all[i].e] = true
-	end
-	local function kept(list)
-		local out = {}
-		for _, e in ipairs(list) do
-			if keep[e] then
-				out[#out + 1] = e
-			end
-		end
-		return out
-	end
-	return kept(b.entered), kept(b.aged), math.max(0, #all - TIP_ROWS)
-end
-
--- A Mini graph row's captured total: signed coins, an amber * when some units
+-- A graph hover row's captured total: signed coins, an amber * when some units
 -- have no captured value (the known subtotal only), ? when none has.
 local function groupValue(e)
 	if not e.v then
@@ -1504,15 +1376,15 @@ local function groupValue(e)
 	return e.unknown > 0 and text .. Money.Colorize("*", "risk") or text
 end
 
--- Mini's hover of one graph bucket: the rolling rate at its end, then the item
--- units that moved in that rolling window, signed, with their captured total.
--- An open hover is redrawn only when its text changed.
-local function miniBucketTip(self, tl, R, b)
+-- Hover of one graph bucket, alike on Mini and Normal: the rolling rate at its
+-- end, then the item units that moved in that rolling window, signed, with
+-- their captured total. Cash counts in the rate without a row. An open hover
+-- is redrawn only when its text changed.
+local function snapshotTip(self, tl, R, b)
 	local W = tl.window
 	local d = tl.to - b.to
 	local when = d < 0.5 and "now" or ("at -" .. ns.Duration(d))
 	local lines = { { ("%s %s"):format(F.window(W), when), F.goldRate(b.rate, R), "head" } }
-	self.pending = b.rate == nil
 	if b.ratePartial then
 		lines[#lines + 1] = { "Partial: known value only", nil, "warn" }
 	end
@@ -1550,74 +1422,23 @@ local function miniBucketTip(self, tl, R, b)
 	self.tipShown = text
 end
 
--- Hover of one graph bucket: its time range and the rolling rate at its end,
--- then the value that entered the window and the value that aged out of it.
--- Mini shows its shorter item hover instead.
 function bucketTip(self)
 	local tl, R = self.chart.shows.tl, self.chart.shows.R
 	local b = tl and not tl.unavailable and tl.buckets[self.bucket]
-	self.pending = false
 	if not b then
 		dropTip(self) -- an open hover whose report or bucket is gone
 		return
 	end
-	if not GameTooltip then
-		return
+	if GameTooltip then
+		snapshotTip(self, tl, R, b)
 	end
-	if not self.chart.full then
-		return miniBucketTip(self, tl, R, b)
-	end
-	local function ago(t)
-		local d = tl.to - t
-		return d < 0.5 and "now" or ("-" .. ns.Duration(d))
-	end
-	GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-	local pace = F.goldRate(b.rate, R)
-	self.pending = b.rate == nil
-	GameTooltip:AddDoubleLine(("%s to %s"):format(ago(b.from), ago(b.to)), ("%s pace: %s"):format(F.window(tl.window), pace), 1, 0.82, 0, 1, 1, 1)
-	if b.ratePartial then
-		GameTooltip:AddLine("Partial: known value only", 1, 0.8, 0.2)
-	elseif b.partial then
-		GameTooltip:AddLine("Partial: unpriced items, line not drawn", 1, 0.8, 0.2)
-	end
-	local entered, aged, more = pickFlows(b)
-	if #entered > 0 then
-		GameTooltip:AddLine("Value in / out", 1, 0.82, 0)
-		for _, e in ipairs(entered) do
-			flowRow(R, e)
-		end
-	end
-	if #aged > 0 then
-		GameTooltip:AddLine("Aged out", 1, 0.82, 0)
-		for _, e in ipairs(aged) do
-			flowRow(R, e, true)
-		end
-		GameTooltip:AddLine("Earlier value; no new gain/loss", 0.6, 0.6, 0.6)
-	end
-	if #b.entered + #b.aged == 0 then
-		GameTooltip:AddLine("No changes", 0.6, 0.6, 0.6)
-	elseif more > 0 then
-		GameTooltip:AddLine(("+%d more, all counted"):format(more), 0.6, 0.6, 0.6)
-	end
-	GameTooltip:Show()
 end
 
--- Mini's price warning, nil without price issues: distinct issues, unpriced
--- among them.
-local function priceWarning(R)
-	local c = R.coverage
-	local n, u = #c.issues, #c.unpriced
-	if n == 0 then
-		return not R.complete and "Incomplete" or nil
-	end
-	return ("%d issue%s"):format(n, n == 1 and "" or "s") .. (u > 0 and (" (%d unpriced)"):format(u) or "")
-end
-
--- Mini's visible amount of v: one coin, gold to one decimal from 1g, else
+-- The hero's visible amount of v: one coin, gold to one decimal from 1g, else
 -- silver to one decimal, else whole copper, "<1" for a tiny nonzero estimate.
 -- Texts most precise first, then k/M forms for fitText. A loss is in the loss
 -- color; `signed` adds + to a gain. The hover has the exact amount.
-local function miniAmounts(v, signed)
+local function heroAmounts(v, signed)
 	local a = math.abs(v)
 	local sign = (v < 0 and "-") or (signed and v > 0 and "+") or ""
 	local function oneDecimal(x)
@@ -1648,19 +1469,19 @@ local function miniAmounts(v, signed)
 	return out
 end
 
--- Mini's figures in the body: a Per hour and a Net total column, each a
--- quiet label over its amount, each amount kept to its own column.
-local MINI_GAP = 8 -- between the columns
+-- The hero's figures: a Per hour and a Net total column, each a quiet label
+-- over its amount, each amount kept to its own column.
+local HERO_GAP = 8 -- between the columns
 
--- Mini's display, cached so a resize refits it without a build: nil when
+-- The hero's display, cached so a resize refits it without a build: nil when
 -- idle, else the rate's and total's texts (most precise first, for fitText)
--- and the hover rows above its click hint.
-local miniShown
+-- and the hover rows.
+local heroShown
 
--- Places Mini's figures in the body's current size, fits the cached texts to
--- them and updates the hover.
-function renderMini()
-	local b, m = frame.mini.body, miniShown
+-- Places the shown view's hero figures in its current size, fits the cached
+-- texts to them and updates the hover. Mini's body is also its expand button.
+function renderHero(mini)
+	local b, m = mini and frame.mini.body or frame.hero, heroShown
 	local W, H = b:GetWidth(), b:GetHeight()
 	b.rateLabel:SetShown(m ~= nil)
 	b.totalLabel:SetShown(m ~= nil)
@@ -1669,14 +1490,14 @@ function renderMini()
 		at(b.value, b, 0, -1, W)
 		at(b.sub, b, 0, -24, W)
 		b.value:SetText(Money.Colorize("No session", "unknown"))
-		b.sub:SetText("Click play below to start recording")
-		b.tip = { "No session", Money.Colorize("Click play to start", "unknown") }
+		b.sub:SetText("")
+		b.tip = mini and { "No session" } or nil
 		retip(b)
 		return
 	end
 	-- Labels on one line, amounts on the next, centered in the body's height.
-	local colW = math.floor((W - MINI_GAP) / 2)
-	local x2, y = W - colW, -math.max(0, math.floor((H - 34) / 2))
+	local colW = math.floor((W - HERO_GAP) / 2)
+	local x2, y = W - colW, -math.max(0, math.floor((H - HERO_H) / 2))
 	at(b.rateLabel, b, 0, y, colW)
 	at(b.totalLabel, b, x2, y, colW)
 	b.sub:SetFontObject("GameFontHighlightLarge")
@@ -1688,19 +1509,20 @@ function renderMini()
 	for i, row in ipairs(m.tip) do
 		tip[i] = row
 	end
-	tip[#tip + 1] = Money.Colorize("Click to expand", "unknown")
+	if mini then
+		tip[#tip + 1] = Money.Colorize("Click to expand", "unknown")
+	end
 	b.tip = tip
 	retip(b)
 end
 
--- Mini: status and time in the header, the session's net per hour and net
--- total in the body; the hover sums up the run with exact amounts: session
--- average, net total, last 10 minutes and any price warning. The details are
--- in Normal and the report.
-local function showMini(R)
+-- The hero of either view: the session's net per hour and net total; the
+-- hover sums up the run with exact amounts: session average, net total and
+-- last 10 minutes.
+local function showHero(R, mini)
 	if not R then
-		miniShown = nil
-		renderMini()
+		heroShown = nil
+		renderHero(mini)
 		return
 	end
 	local mark = R.complete and "" or Money.Colorize("*", "risk")
@@ -1708,7 +1530,7 @@ local function showMini(R)
 		if v == nil then
 			return { unavailable .. mark }
 		end
-		local out = miniAmounts(v, signed)
+		local out = heroAmounts(v, signed)
 		for i, t in ipairs(out) do
 			out[i] = t .. mark
 		end
@@ -1719,19 +1541,15 @@ local function showMini(R)
 		{ "Net total", F.gold(R.net, true) .. mark },
 		{ "Last 10m", (recentPace(R)) },
 	}
-	local warn = priceWarning(R)
-	if warn then
-		tip[#tip + 1] = { Money.Colorize("Prices", "risk"), Money.Colorize(warn, "risk") }
-	end
-	miniShown = {
+	heroShown = {
 		rates = texts(R.netPerHour, false, F.goldRate(nil, R)),
 		totals = texts(R.net, true, F.gold(nil)),
 		tip = tip,
 	}
-	renderMini()
+	renderHero(mini)
 end
 
--- Mini's status icon: the run's state as a shape, and its name on hover.
+-- The status icon: the run's state as a shape, and its name on hover.
 local function showStatus(state)
 	local st, k = frame.status, state or "idle"
 	for name, parts in pairs(st.parts) do
@@ -1793,39 +1611,18 @@ function Panel.Refresh()
 	local R = cur and main().Build(cur)
 	local state = cur and cur.state
 	showControls(cur)
-	if Panel.Mode() == "mini" then
-		frame.state:SetText(R and ns.Duration(R.active) or "")
-		showStatus(state)
-		showTrend(frame.mini, R)
-		if Panel.MiniGraphOpen() then
-			showGraph(graphs.mini, R)
-		end
-		showMini(R)
-		return
+	frame.state:SetText(R and ns.Duration(R.active) or "")
+	showStatus(state)
+	local mode = Panel.Mode()
+	local mini = mode == "mini"
+	showTrend(mini and frame.mini or frame.std, R)
+	if graphOpen(mode) then
+		showGraph(graphs[mode], R)
 	end
-	frame.state:SetText(R and ("%s  %s"):format(STATE[state] or state, ns.Duration(R.active)) or "Idle")
-	showTrend(frame.std, R)
-	if Panel.GraphOpen() then
-		showGraph(graphs.standard, R)
+	showHero(R, mini)
+	if not mini then
+		showItems(R)
 	end
-	showRecent(R)
-	showBadge(R)
-	if not R then
-		frame.headLabel:SetText("No session yet")
-		frame.headValue:SetText("")
-		frame.sub:SetText("Press play below; it records until you Stop.")
-		frame.head.tip = nil
-		showItems(nil)
-		return
-	end
-	frame.headLabel:SetText("Est. net/h")
-	frame.headValue:SetText(F.goldRate(R.netPerHour, R) .. (R.complete and "" or Money.Colorize("*", "risk")))
-	frame.sub:SetText(("Total %s%s"):format(F.gold(R.net, true), R.complete and "" or ("  " .. Money.Colorize("* incomplete", "risk"))))
-	frame.head.tip = {
-		"Estimated net value per active hour and in total this session: cash gained or spent plus items at their best vendor, AH or (for an enchanter) disenchant value, minus items used. An estimate, not completed sales; same figures as the report.",
-		F.coverage(R),
-	}
-	showItems(R)
 end
 
 -- Shows the panel in its saved view in place of the report. Showing again only

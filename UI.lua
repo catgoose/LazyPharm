@@ -1352,7 +1352,6 @@ UI.Format = {
 	goldRate = goldRate,
 	rate = rate,
 	pending = pending,
-	coverage = coverageText,
 	compactRate = compactRate,
 	trend = trendText,
 	window = windowLabel,

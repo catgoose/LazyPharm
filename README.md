@@ -64,14 +64,14 @@ as they are.
 Drag the grip in the bottom-right corner of Mini, Normal or the report to
 resize it; the top-left corner stays put. Text keeps its size and the content
 uses the room: wider windows give names and figures more width, a taller
-Normal lists more top items and a larger report shows more rows and
+Normal lists more items and a larger report shows more rows and
 columns before you need to scroll. Each view remembers its own size, saved when
 you let go; the defaults are also the smallest sizes. Right-click the grip to
 reset the shown view's size; its position, the run and the other views keep
 theirs. A saved size larger than the screen is fitted to it without being
 forgotten.
 
-With the graph open, dragging the height changes Normal's top items list; the
+With the graph open, dragging the height changes Normal's item list; the
 graph keeps its height below the list. Closing or reopening the graph keeps the
 same list. Right-click resets Normal and the graph's height. Mini's graph is a
 fixed 80 units below Mini's own size: dragging changes Mini's body, closing the
@@ -94,8 +94,8 @@ window and whether each view's graph is open.
   name. Losses keep their minus sign and show in red, a `*` marks an incomplete
   estimate and a small `...` shows until there is any active time for a rate.
   Hover the figures for a short summary: session average, net total and the last
-  10 minutes, plus a **Prices** warning when items are unpriced or priced from
-  stale or missing quotes. Items and price details are in Normal and the report.
+  10 minutes. Items are in Normal; price details are in the report. With no
+  session the figures read `No session`; press **Start** to record.
   The session icons run the session without expanding (see below); hover one for
   its name and what it does. Click the figures, or **+**, to expand to Normal.
   Drag Mini by its header; dragging never expands it.
@@ -105,55 +105,55 @@ window and whether each view's graph is open.
 
 Normal shows:
 
-- the state (Idle, Recording, Paused or Stopped) and the active time;
-- **Est. net/h**, the same estimate as the report, with the session's
-  estimated **Total** below it. A `*` marks an incomplete estimate; hover for
-  what is missing;
-- **Last 10m**: the estimated net per hour over the last 10 minutes of active
-  recording time, using the same cash and item values as the session rate,
-  counted when they happened. Paused time does not count; deaths, travel and
-  idle time do. Until 10 minutes have been recorded it divides by the time
-  recorded so far (hover for the exact span). A `*` marks
-  an unpriced flow inside the window. It freezes while paused and at Stop.
-  Sessions recorded before this version show `n/a`;
-- **Prices**: a small indicator after the **Items** title, `Prices OK` (or
-  `OK`), or how many items have a price issue, such as `3 issues`: no usable
-  value, a stale or undated AH quote, or a value chosen without a missing AH or
-  disenchant-material price. Hover for the breakdown; click it to open the
-  Items report listing only those items, with why each is listed. **Show all**
-  (or the Items tab) returns to every item. The filter only changes the view;
-  nothing is repriced;
-- **Items**: every item you acquired, by estimated value (three rows at
-  the default size, more when Normal is taller), each
-  pickup at the value it had when picked up. Each item shows three figures:
-  - **Each**: the value of one copy as captured at pickup, by the route
-    LazyPharm chose then (vendor, AH after the cut, or disenchant for an
-    enchanter). Copies picked up at different prices are averaged by quantity:
-    two at 1g and one at 4g show 2g each. The hover calls it **Average unit
-    value** when pickups differ.
-  - **Total**: the captured value of every copy acquired this run (6g in that
-    example), including copies later used or sold. It is an estimated gross
-    acquisition value, not sale proceeds, current bag value or net profit;
-    the session total above is the net figure.
-  - **Items/h**: units acquired per hour, such as `27/h`.
+- Mini's header and figures: the status icon and active time, then **Per
+  hour** and **Net total** side by side in the same compact coins. Hover the
+  figures for the exact session average, net total and **Last 10m** (the net
+  per hour over the last 10 minutes of active recording time, `n/a` for
+  sessions recorded before this was tracked);
+- **Items**, the main body: every item you acquired, by estimated value (five
+  rows at the default size, more when Normal is taller), each pickup at the
+  value it had when picked up. The list has no headings; each item is one
+  line, read left to right, such as
+  `[icon] Tender Wolf Meat x 3   [AH] 2g ea · 6g`:
+  - its icon, name and how many you acquired this run, including copies
+    later used or sold;
+  - the unit value, the quieter amount marked `ea`: the value of one copy as
+    captured at pickup, by the route LazyPharm chose then (vendor, AH after
+    the cut, or disenchant for an enchanter). A small icon just left of it
+    shows that source: an auctioneer for AH, a coin for Vendor, the
+    Disenchant icon for disenchant value, or a note for **Mixed** when the priced copies were valued by more
+    than one source. The hover names the source (**AH**, **Vendor** or
+    **Disenchant**), and for Mixed lists how many priced copies each source
+    valued. An item with no priced copy shows no icon. The source is the one
+    recorded at pickup; later quotes, selling or using the item never change
+    it. Copies picked up at different prices are averaged by quantity:
+    two at 1g and one at 4g show 2g each. The hover calls it **Avg each** when
+    pickups differ.
+  - after a dot, the total at the right, brighter than the unit value: the
+    captured value of every copy acquired this run (6g in that example),
+    including copies later used or sold. It is an estimated gross acquisition
+    value, not sale proceeds, current bag value or net profit; the session
+    total above is the net figure. Unit and total are rounded separately and
+    only priced copies count, so the unit times the count need not equal the
+    total.
 
   Later quotes, a changed AH cut or learning Disenchant never reprice earlier
-  pickups. Any item counts: mob loot, gathered or
-  fished items, disenchant materials and things you created. Ranks and rates
+  pickups. Any item counts, whatever its kind or quality: vendor trash, meat,
+  cloth, reagents, consumables, gear, gathered or fished items, disenchant
+  materials and things you created. Ranks and rates
   are gross: an item you used or sold later still counts as acquired.
   Purchases (vendor, AH or COD), mail, bank and trade are not counted. An item
-  whose source LazyPharm could not establish still counts, shown as **Unknown source** in
-  its hover. An item with no price at pickup is listed after priced ones and
-  shows `?`, never zero. When only some copies had a price, Each and
-  Total use those copies and a `*` marks them; the hover says how many copies
-  were priced. Each item takes one line at every width: its icon and name,
-  then Each, Total and Items/h under the header's **Each**, **Total** and
-  **Items/h** (or **/h**) labels. A long name is cut. An amount too wide for its
-  cell is shortened to one coin, such as `12.3` gold for 12g 34s 56c, or
-  `4.5k` gold. Compact amounts are rounded. Large rates shorten the same way
-  (`1.2M/h`). A wider window gives the name room first, then shows more exact
-  amounts. Hover an item for its full name, exact amounts, stacks per hour,
-  pickup routes and sources. When not every item fits,
+  whose source LazyPharm could not establish still counts. An item with no
+  price at pickup is listed after priced ones and shows `?`, never zero. When
+  only some copies had a price, the unit and total use those copies and a `*`
+  marks them; the hover says how many copies were priced. Each item takes one
+  line at every width. A long name is cut before its count. An amount too wide
+  for its space is shortened to one coin, such as `12.3` gold for 12g 34s 56c, or `4.5k` gold.
+  Compact amounts are rounded. Large counts shorten the same way (`x 123k`).
+  A wider window gives the item room first, then shows more exact amounts.
+  Hover an item for its full name, exact quantity, Items/h and exact Each,
+  Total and Value/h and its source; pricing details (unpriced items, stale or
+  missing quotes) are in the report. When not every item fits,
   scroll the list with the mouse wheel or the bar at its right; a line such as
   `1-12 of 16` below it shows which ones are in view.
 
@@ -190,7 +190,7 @@ button and a graph button.
   and the change. It needs two full windows (2, 10 or 20 recorded minutes)
   and shows `...` until then; **partial**, with no direction, when either
   window holds an unpriced flow (the hover marks that window with `*` and
-  counts the unpriced items). Windows with no loot at all count as zero. It is not the session average (**Est. net/h**)
+  counts the unpriced items). Windows with no loot at all count as zero. It is not the session average (**Per hour**)
   and not a forecast: one rare drop can swing a short window.
 - **Window button** (`1m`, `5m` or `10m`, 5m by default): click to cycle
   1m -> 5m -> 10m. Mini, Normal, the graph and the report's Overview all use
@@ -201,22 +201,16 @@ button and a graph button.
   and the zero line; hover it for the figures. On Normal the drawer shows a
   line of the rolling net per hour of the selected window over the last 2W
   (left edge, midpoint and **Now** labelled), with a zero line and a blue line
-  for the previous window's rate. Its last point is the trend's current
-  window. Each point uses the same full W of flows ending at that moment, so
-  a pickup raises the line for W and then drops out of it again: that drop is
+  for the previous window's rate. The plot spans the list's full width; its
+  scale (top, bottom and `0`) is drawn small over the plot's left edge. Its
+  last point is the trend's current window. Each point uses the same full W of
+  flows ending at that moment, so a pickup raises the line for W and then
+  drops out of it again: that drop is
   the value **aging out**, not a loss. The line is not drawn (and the stretch
   is shaded yellow) where the window holds an unpriced flow, and grey where
   there is not yet a full window of recording behind it. Green and red marks
   show where gains and losses (cash spent, items used, sold or disenchanted)
-  entered the window. Hover any part of Normal's graph for its time range and
-  the window's rate at its end, then one row per change: `+` or `-`, the
-  item's icon, name and quantity (or **Cash**), a short cue such as `Loot`,
-  `Used`, `Sold` or `Repair`, and its captured value. **Value in / out** is what
-  entered the window there; **Aged out** is earlier value leaving it, with an
-  arrow for which way that moves the rate, not a new gain or loss.
-  **Unpriced** marks a value that is not known, and **Partial** a rate that
-  counts known value only. A hover shows the eight largest changes and counts
-  the rest; all of them count in the line. Mini's hover is shorter: the
+  entered the window. Hovering either graph shows the same short snapshot: the
   window and point (such as `10m at -2m 00s`) with its rate, then one row per
   item and direction that moved during that whole window, its icon, name and
   signed quantity (`+3`, `-1`), and on the right the total value captured for
@@ -224,7 +218,8 @@ button and a graph button.
   units have no captured value: the total counts the priced ones only. `?`
   means none of them has one. Cash counts in the rate but has no row, and
   value that aged out is not listed; **No item flow** means no item moved in
-  that window.
+  that window. **Partial** marks a rate that counts known value only; up to
+  eight item rows show, then how many more.
 
 The trend and graph use the same accounting as everything else: values
 captured at pickup, actual cash, transfers and AH escrow excluded, and a sold
