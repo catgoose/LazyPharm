@@ -291,10 +291,31 @@ setting (see [Values](#values)).
   where it first appeared, even while it is hidden. Sizes are kept; right-click
   a window's corner grip to reset its size.
 
+**Floating gold/hour gains** (off by default) also applies immediately. While
+a session records, each new burst of loot, loot coins and skinned, mined,
+picked or fished items shows briefly as a green number above your character,
+such as `+6g/h`, even with every LazyPharm window hidden. It appears when the
+loot is actually booked, not when a mob dies, so an empty or unlooted kill
+shows nothing.
+
+- The number is what that burst adds to the session's gold per hour at that
+  moment: its value * 3600 / active seconds, the same active time as the
+  panel. 1g at 10 minutes shows `+6g/h`; at two hours, `+50s/h`. With no active
+  time yet it shows the amount without `/h`.
+- Items count at the value captured at pickup, like the report. An unpriced
+  item adds nothing: a burst with some unpriced items shows its known part with
+  `*`, and one with nothing priced shows no number.
+- A loot window's items and coins are merged into one number (gains within
+  about a quarter second, waiting at most 0.75s); duplicate messages and bag
+  updates count once.
+- It is an estimate of value gained, not cash from sales or a measured kill
+  payout. Purchases, sales, mail, bank, trade, the AH, crafting, disenchanting
+  and costs never show one; they still count in the session as usual.
+
 **Status** shows whether Auctionator is available (recording and vendor values
 work without it) and whether this character knows Disenchant, which decides if
-future eligible pickups include disenchant value. Prices and panel layout are
-account-wide; runs and history belong to each character.
+future eligible pickups include disenchant value. Settings and panel layout
+are account-wide; runs and history belong to each character.
 
 ## What is counted
 

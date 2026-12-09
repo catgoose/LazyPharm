@@ -246,6 +246,7 @@ function Main.Start(spot)
 	end
 	char.current = s
 	obs:Reset()
+	ns.Floating.Reset()
 	lastMoney = GetMoney()
 	changed()
 	return true, ("Recording %s."):format(s:Label())
@@ -263,6 +264,7 @@ function Main.Pause(reason)
 	obs:Reconcile(s, counts, t + Observer.SETTLE, ctx)
 	s:Pause(t, reason or "manual")
 	obs:Reset()
+	ns.Floating.Reset()
 	changed()
 	return true, "Paused. Time and flows are excluded until you resume."
 end
@@ -273,6 +275,7 @@ function Main.Resume()
 		return false, "No paused run to resume."
 	end
 	obs:Reset()
+	ns.Floating.Reset()
 	lastMoney = GetMoney()
 	changed()
 	return true, "Resumed " .. s:Label() .. "."
@@ -291,6 +294,7 @@ function Main.Stop()
 	s.snapshot = Report.Snapshot(s, Main.Env())
 	s.summary = Report.Summary(Report.Build(s, Main.Env(s)))
 	obs:Reset()
+	ns.Floating.Reset()
 	changed()
 	return true, "Stopped. The final report is frozen; /lph start begins a new run."
 end
@@ -313,6 +317,7 @@ function Main.Clear()
 	end
 	Store.Archive(char)
 	obs:Reset()
+	ns.Floating.Reset()
 	lastMoney = GetMoney()
 	changed()
 	return true, ("Saved %s to history; /lph start begins a new run."):format(s:Label())
@@ -336,6 +341,16 @@ end
 
 function Main.Settings()
 	return db and db.settings or Store.DEFAULT_SETTINGS
+end
+
+-- Floating gold/hour gains: saved and applied at once, apart from the price draft.
+function Main.SetFloating(on)
+	if readOnly or not db or not char then
+		return false
+	end
+	db.settings.floatingGains = on and true or false
+	ns.Floating.SetEnabled(db.settings.floatingGains)
+	return true
 end
 
 function Main.Rename(spot)
@@ -537,6 +552,7 @@ function handlers.PLAYER_LOGIN()
 	ns.UI.Init(db)
 	ns.Panel.Init(db)
 	ns.Config.Init()
+	ns.Floating.Init(db.settings)
 	C_Timer.NewTicker(1, function()
 		local cur = recording()
 		if cur then
@@ -550,6 +566,7 @@ end
 -- The last chance to write before SavedVariables are saved: fold the final
 -- active interval and keep a live estimate for the history list.
 function handlers.PLAYER_LOGOUT()
+	ns.Floating.Reset()
 	local s = Main.Current()
 	if not s or readOnly then
 		return

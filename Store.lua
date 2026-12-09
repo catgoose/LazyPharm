@@ -1,7 +1,8 @@
 local _, ns = ...
 
 -- Saved data: one account-wide LazyPharmDB.
---   settings      price age limit; legacyFeeBps/legacyFeeSource keep the
+--   settings      price age limit; floatingGains (optional live gold/hour
+--                 popups, off by default); legacyFeeBps/legacyFeeSource keep the
 --                 retired AH cut setting for lots that never captured a fee
 --   dispositions  [itemID] = "AH" | "Vendor": retired overrides, kept for runs
 --                 recorded before best-route valuation
@@ -39,6 +40,7 @@ local function normalizeSettings(s)
 	if type(s.maxAgeDays) ~= "number" or s.maxAgeDays < 0 then
 		s.maxAgeDays = Store.DEFAULT_SETTINGS.maxAgeDays
 	end
+	s.floatingGains = s.floatingGains == true
 	s.disenchant = nil -- retired checkbox; DE eligibility follows the character's spells
 	-- Retired AH cut setting: estimates use full Auctionator quotes (see
 	-- Main.Env). Lots from runs recorded before best-route valuation never

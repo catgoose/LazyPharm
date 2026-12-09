@@ -149,6 +149,15 @@ function Session.Load(t)
 	return setmetatable(t, Session)
 end
 
+-- Newly obtained world gains (Session.FARM items and looted cash), announced
+-- once when booked for optional live feedback: { session, m = copper } or
+-- { session, items = { { id, link, q, val } } }. Transient; a listener error
+-- never affects the booked flow.
+local function gained(self, g)
+	g.session = self
+	pcall(ns.Fire, "gain", g)
+end
+
 function Session:Item(id)
 	local it = self.items[id]
 	if not it then
@@ -510,6 +519,9 @@ function Session:In(id, qty, source, meta)
 	self:Log("in", meta.at, { id = id, q = qty, src = source, prof = meta.profession, link = meta.link, tr = meta.transform, ref = meta.ref, ev = meta.ev, conf = meta.conf,
 		ah = v.ah, ahAge = v.ahAge, vend = v.vend, fee = v.feeBps, feeSrc = v.feeSource, deMin = v.deMin, deMax = v.deMax, deExp = v.deExp,
 		best = v.best, deOn = v.deOn, route = v.route, unit = v.unit, vst = v.st, gap = v.gap, deBasis = v.deBasis })
+	if Session.FARM[source] and fresh > 0 then
+		gained(self, { items = { { id = id, link = it.link, q = fresh, val = meta.val } } })
+	end
 	return true
 end
 
@@ -527,6 +539,8 @@ function Session:Reclassify(id, qty, from, to, meta)
 	end
 	it.inBy[to] = (it.inBy[to] or 0) + qty
 	-- The newest lots of the old source take the new one.
+	local established = Session.FARM[to] and not Session.FARM[from]
+	local pieces = established and {}
 	local left = qty
 	for i = #lots(it), 1, -1 do
 		local lot = it.lots[i]
@@ -534,6 +548,9 @@ function Session:Reclassify(id, qty, from, to, meta)
 			break
 		end
 		if lot.src == from then
+			if established then
+				pieces[#pieces + 1] = { id = id, q = math.min(lot.q, left), val = lot.val }
+			end
 			if lot.q <= left then
 				lot.src, left = to, left - lot.q
 			else
@@ -570,6 +587,16 @@ function Session:Reclassify(id, qty, from, to, meta)
 		end
 	end
 	self:Log("reclass", meta.at, { id = id, q = qty, from = from, src = to, prof = meta.profession, link = meta.link, tr = meta.transform, ref = meta.ref, ev = meta.ev, conf = meta.conf })
+	if established then
+		-- A gain first booked from an unidentified source, now a world gain.
+		if left > 0 then
+			pieces[#pieces + 1] = { id = id, q = left } -- no lot holds it: unpriced
+		end
+		for _, p in ipairs(pieces) do
+			p.link = it.link
+		end
+		gained(self, { items = pieces })
+	end
 	return true
 end
 
@@ -779,6 +806,9 @@ function Session:Money(delta, category, now)
 		self:RecentCash(delta, now, category)
 	end
 	self:Log("money", now, { m = delta, why = category })
+	if delta > 0 and category == "loot" then
+		gained(self, { m = delta })
+	end
 	return true
 end
 
@@ -842,6 +872,9 @@ function Session:ReclassifyMoney(amount, from, to, now)
 			self:RecentCash(-amount, now, from, true)
 		end
 		self:Log("money-reclass", now, { m = amount, from = from, why = to })
+		if to == "loot" and from ~= "loot" and self.state == "recording" then
+			gained(self, { m = amount })
+		end
 		return true
 	end
 	return false

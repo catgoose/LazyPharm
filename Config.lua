@@ -1,7 +1,7 @@
 local _, ns = ...
 
 -- The settings window: the price age limit (a draft applied with Apply
--- prices), immediate panel actions, and read-only status. It
+-- prices), immediate panel actions and floating gains, and read-only status. It
 -- never starts, pauses or stops a run and never reprices recorded pickups.
 local Config = {}
 ns.Config = Config
@@ -12,7 +12,7 @@ local frame
 -- The price draft: text last shown from saved settings, and boxes filled by
 -- Pricing defaults.
 local shown, pending = {}, {}
-local WIDTH, HEIGHT = 400, 408
+local WIDTH, HEIGHT = 400, 434
 local PAD = 16
 local INNER = WIDTH - 2 * PAD
 local FIELD_X = 196 -- numeric inputs and their errors
@@ -142,6 +142,7 @@ local function chooseView(mode)
 	end
 end
 
+local FLOATING_TIP = "While recording, loot, coins and gathered materials briefly show what they add to the session's gold per hour."
 local PRICE_HELP = "AH values use Auctionator's full quote; no sale cut is deducted. Changes apply to future pickups only; recorded values keep theirs. LazyPharm never scans the AH."
 
 local function create()
@@ -205,14 +206,36 @@ local function create()
 	frame.resetReport = button("Reset report position", PAD + 164, -256, 164, function()
 		ns.UI.ResetPosition()
 	end)
+	frame.floating = CreateFrame("CheckButton", "LazyPharmConfigFloating", frame, "UICheckButtonTemplate")
+	frame.floating:SetPoint("TOPLEFT", frame, "TOPLEFT", PAD - 4, -282)
+	frame.floating:SetSize(22, 22)
+	frame.floating:SetScript("OnClick", function(self)
+		if not main().SetFloating(self:GetChecked()) then
+			self:SetChecked(main().Settings().floatingGains)
+		end
+	end)
+	frame.floating:SetScript("OnEnter", function(self)
+		if GameTooltip then
+			GameTooltip:SetOwner(self, "ANCHOR_TOP")
+			GameTooltip:AddLine(FLOATING_TIP, 1, 1, 1, true)
+			GameTooltip:Show()
+		end
+	end)
+	frame.floating:SetScript("OnLeave", function()
+		if GameTooltip then
+			GameTooltip:Hide()
+		end
+	end)
+	frame.floatingLabel = label("GameFontHighlight", PAD + 24, -286, INNER - 24)
+	frame.floatingLabel:SetText("Floating gold/hour gains")
 
 	-- Read-only status.
-	frame.statusHeader = label("GameFontNormal", PAD, -286, INNER)
+	frame.statusHeader = label("GameFontNormal", PAD, -312, INNER)
 	frame.statusHeader:SetText("Status")
-	frame.auctionator = label("GameFontHighlightSmall", PAD, -304, INNER, 2)
-	frame.disenchant = label("GameFontHighlightSmall", PAD, -330, INNER, 2)
-	frame.scope = label("GameFontDisableSmall", PAD, -356, INNER)
-	frame.scope:SetText("Prices and panel layout: account-wide. Runs: this character.")
+	frame.auctionator = label("GameFontHighlightSmall", PAD, -330, INNER, 2)
+	frame.disenchant = label("GameFontHighlightSmall", PAD, -356, INNER, 2)
+	frame.scope = label("GameFontDisableSmall", PAD, -382, INNER)
+	frame.scope:SetText("Settings and layout: account-wide. Runs: this character.")
 
 	frame.closeButton = button("Close", WIDTH - PAD - 80, -(HEIGHT - 34), 80, function()
 		frame:Hide()
@@ -235,6 +258,7 @@ function Config.Refresh()
 		frame.standard:LockHighlight()
 		frame.mini:UnlockHighlight()
 	end
+	frame.floating:SetChecked(main().Settings().floatingGains)
 	local visible = ns.Panel.IsShown()
 	frame.showPanel:SetEnabled(not visible)
 	frame.hidePanel:SetEnabled(visible)

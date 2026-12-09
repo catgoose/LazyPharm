@@ -1578,7 +1578,7 @@ do
 	C.priceStatus:SetText("Defaults filled; Apply prices to save.")
 	Config.Refresh()
 	for _, fs in ipairs({ C.pricing, C.ageLabel, C.age.error, C.priceStatus, C.panelHeader, C.viewLabel,
-		C.statusHeader, C.scope, C.priceHelp, C.auctionator, C.disenchant }) do
+		C.floatingLabel, C.statusHeader, C.scope, C.priceHelp, C.auctionator, C.disenchant }) do
 		local x = fs._point[4]
 		check(x >= 8 and x + fs._w <= L.width - 8, "settings text inside the window: " .. tostring(fs:GetText()))
 		check(measure(fs:GetText(), fs._font) <= fs._w * fs.lines, "settings text fits its lines: " .. tostring(fs:GetText()))
@@ -1603,7 +1603,7 @@ do
 		local lines = rawget(w, "lines")
 		return w._point[5] - (lines and lines * L.line or w._h or 12)
 	end
-	local order = { C.pricing, C.ageLabel, C.age.error, C.priceHelp, C.apply, C.priceStatus, C.panelHeader, C.mini, C.showPanel, C.resetPanel, C.statusHeader,
+	local order = { C.pricing, C.ageLabel, C.age.error, C.priceHelp, C.apply, C.priceStatus, C.panelHeader, C.mini, C.showPanel, C.resetPanel, C.floating, C.statusHeader,
 		C.auctionator, C.disenchant, C.scope, C.closeButton }
 	for i = 2, #order do
 		check(bottom(order[i - 1]) >= order[i]._point[5], "settings blocks do not overlap: " .. i)
@@ -4901,6 +4901,315 @@ do
 	M.Stop()
 	M.Clear()
 	F:Hide()
+end
+
+-- Floating gold/hour gains: optional, off by default, shown only for newly
+-- booked world loot, gathering and loot cash, once each, as the burst's
+-- contribution to the session rate. They never change the run.
+do
+	local Fl, Mo, C, S = ns.Floating, ns.Money, LazyPharmConfig, LazyPharmDB.settings
+	local FF = LazyPharmFloating
+	local GOLD, SILVER, COPPER = Mo.GOLD_ICON, Mo.SILVER_ICON, Mo.COPPER_ICON
+	local auc = _G.Auctionator
+	local quotes = { [4304] = 1000 }
+	_G.Auctionator = { API = { v1 = {
+		GetAuctionPriceByItemID = function(_, id)
+			return quotes[id]
+		end,
+		GetAuctionAgeByItemID = function()
+			return 0
+		end,
+	} } }
+	if M.Current() then
+		M.Stop()
+		M.Clear()
+	end
+	-- Every LazyPharm window hidden: popups do not depend on them.
+	P:Hide()
+	LazyPharmFrame:Hide()
+	-- Free bag slots for the fixtures.
+	for slot = 1, 16 do
+		setBag(nil, 0, 2, slot)
+	end
+	local held, nextSlot = {}, 0
+	local function bag(id, delta)
+		if not held[id] then
+			nextSlot = nextSlot + 1
+			held[id] = { slot = nextSlot, qty = 0 }
+		end
+		held[id].qty = held[id].qty + delta
+		setBag(id, held[id].qty, 2, held[id].slot)
+		fire("BAG_UPDATE_DELAYED")
+	end
+	local function shown()
+		local out = {}
+		for _, l in ipairs(Fl.lines) do
+			if l:IsShown() then
+				out[#out + 1] = l:GetText()
+			end
+		end
+		return out
+	end
+	-- Runs the floating frame's update at a later moment of GetTime only, so
+	-- the run's active time stays as it is.
+	local function frameAt(dt)
+		local f = FF:GetScript("OnUpdate")
+		if f then
+			local gt = _G.GetTime
+			_G.GetTime = function()
+				return clock + dt
+			end
+			f(FF, dt)
+			_G.GetTime = gt
+		end
+	end
+	-- Ends any pending burst; returns the texts it showed, then lets every
+	-- line finish.
+	local function popups()
+		frameAt(1)
+		local out = shown()
+		frameAt(10)
+		return out
+	end
+	local function lootWindow(slots)
+		lootSlots = slots
+		fire("LOOT_READY")
+		fire("LOOT_OPENED")
+	end
+	local function clickBox(on)
+		C.floating:SetChecked(on)
+		C.floating._scripts.OnClick(C.floating)
+	end
+
+	check(S.floatingGains == false and not Fl.Enabled(), "floating gains: off by default")
+	check(FF and #Fl.lines == 3 and FF._parent == UIParent, "floating gains: one screen-space frame, three lines")
+	M.Start("Floating")
+	local cur = M.Current()
+	local t0 = clock
+	-- Off: no popup work at all.
+	lootWindow({})
+	money = money + 10000
+	fire("PLAYER_MONEY")
+	fire("LOOT_CLOSED")
+	check(FF:GetScript("OnUpdate") == nil and #popups() == 0, "floating gains: off does nothing")
+
+	-- The checkbox applies at once and saves; earlier gains are not replayed.
+	slash("config")
+	check(C.floating:GetChecked() == false and C.floatingLabel:GetText() == "Floating gold/hour gains", "floating gains: unchecked box, labelled")
+	clickBox(true)
+	check(S.floatingGains == true and Fl.Enabled() and FF:GetScript("OnUpdate") == nil and #popups() == 0,
+		"floating gains: enabled at once, no replay of the session so far")
+	-- The price draft and its defaults never change it.
+	C.defaults._scripts.OnClick(C.defaults)
+	C.apply._scripts.OnClick(C.apply)
+	C:Hide()
+	check(S.floatingGains == true and S.maxAgeDays == 3, "floating gains: pricing defaults, apply and closing keep the checkbox")
+	slash("config")
+	check(C.floating:GetChecked() == true, "floating gains: reopened settings show it on")
+	C:Hide()
+
+	-- 1g of loot cash at 600 active seconds adds 6g/h; at 7200, 50s/h.
+	local function cashAt(active, amount)
+		clock = t0 + active
+		lootWindow({})
+		money = money + amount
+		fire("PLAYER_MONEY")
+		fire("LOOT_CLOSED")
+		fire("CHAT_MSG_MONEY", "You loot " .. amount .. " Copper") -- the coin line for the same cash
+	end
+	local loot0, events0 = cur.money.inBy.loot or 0, cur.seq
+	cashAt(600, 10000)
+	local p = popups()
+	check(#p == 1 and p[1] == "+6 " .. GOLD .. "/h", "floating gains: 1g at 10 minutes is +6g/h: " .. tostring(p[1]))
+	check(cur.money.inBy.loot == loot0 + 10000 and cur.seq > events0, "floating gains: the cash is booked once, as before")
+	cashAt(7200, 10000)
+	p = popups()
+	check(#p == 1 and p[1] == "+50 " .. SILVER .. "/h", "floating gains: 1g at two hours is +50s/h: " .. tostring(p[1]))
+	-- A tiny gain stays positive; a large one is not capped.
+	cashAt(7250, 1)
+	p = popups()
+	check(#p == 1 and p[1] == "+<1 " .. COPPER .. "/h", "floating gains: a tiny gain is <1c/h, never +0: " .. tostring(p[1]))
+	cashAt(7260, 2000000000)
+	p = popups()
+	check(#p == 1 and p[1] == "+99173.6 " .. GOLD .. "/h", "floating gains: a large gain is shown in full: " .. tostring(p[1]))
+	-- No drift from idle time: the denominator is active time only.
+	clock = t0 + 7300
+	M.Pause()
+	clock = clock + 5000
+	M.Resume()
+	check(FF:GetScript("OnUpdate") == nil and #popups() == 0, "floating gains: pause and resume show nothing")
+	clock = clock + 10800 - cur:ActiveSeconds(clock)
+	lootWindow({})
+	money = money + 10000
+	fire("PLAYER_MONEY")
+	fire("LOOT_CLOSED")
+	p = popups()
+	check(cur:ActiveSeconds(clock) == 10800 and #p == 1 and p[1] == "+33.3 " .. SILVER .. "/h", "floating gains: paused time is excluded: " .. tostring(p[1]))
+
+	-- Wallet first, then the coin line: one reward. Coin line first: one reward.
+	local base = cur:ActiveSeconds(clock)
+	money = money + 3600
+	fire("PLAYER_MONEY")
+	check(FF:GetScript("OnUpdate") == nil, "floating gains: an unexplained wallet gain is no reward yet")
+	fire("CHAT_MSG_MONEY", "You loot 36 Silver")
+	p = popups()
+	check(#p == 1 and plain(p[1]) == plain(Fl.Text(3600, base)) and cur.money.inBy.loot >= 3600,
+		"floating gains: wallet then coin line is one reward")
+	fire("CHAT_MSG_MONEY", "You loot 36 Silver")
+	money = money + 3600
+	fire("PLAYER_MONEY")
+	p = popups()
+	check(#p == 1, "floating gains: coin line then wallet is one reward")
+
+	-- Items and coins from one loot window merge into one line at their captured values.
+	clock = clock + 3600 - cur:ActiveSeconds(clock) % 3600
+	local act = cur:ActiveSeconds(clock)
+	lootWindow({ { id = 4304, qty = 2, guid = "Creature-0-1-2-3-300-1" } })
+	chatLoot("You receive loot: " .. link(4304) .. "x2.")
+	money = money + 250
+	fire("PLAYER_MONEY")
+	fire("LOOT_CLOSED")
+	bag(4304, 2)
+	quotes[4304] = 999999 -- a newer quote does not reprice the pickup
+	p = popups()
+	local expect = math.floor((2 * 1000 + 250) * 3600 / act * 10 + 0.5) / 10
+	check(#p == 1 and plain(p[1]) == "+" .. (("%.1f"):format(expect / 100):gsub("%.0$", "")) .. " " .. SILVER .. "/h",
+		"floating gains: items and coins merge, at captured values: " .. tostring(p[1]) .. " want " .. expect)
+	quotes[4304] = 1000
+
+	-- Bags first, receipt later: one reward, when the receipt establishes it.
+	lootWindow({ { id = 4304, qty = 1, guid = "Creature-0-1-2-3-300-2" } })
+	bag(4304, 1)
+	tick(4)
+	check(cur.items[4304].inBy.unknown == 1 and FF:GetScript("OnUpdate") == nil, "floating gains: an unexplained bag gain is no reward")
+	local lid = chatLoot("You receive loot: " .. link(4304) .. ".")
+	fire("CHAT_MSG_LOOT", "You receive loot: " .. link(4304) .. ".", "", "", "", "", "", 0, 0, "", 0, lid) -- duplicate
+	fire("LOOT_CLOSED")
+	p = popups()
+	check(#p == 1 and cur.items[4304].inBy.unknown == nil and plain(p[1]) == plain(Fl.Text(1000, (cur:ActiveSeconds(clock)))),
+		"floating gains: bags then receipt is one reward: " .. tostring(p[1]))
+	tick(4)
+	check(#popups() == 0, "floating gains: settled bags add no second reward")
+
+	-- Gathering: same semantics; a failed cast or another player's loot shows nothing.
+	fire("UNIT_SPELLCAST_SUCCEEDED", "player", "cast-fl-mine", 2575)
+	lootWindow({ { id = 2772, qty = 3, guid = "GameObject-0-1-2-3-1735-9" } })
+	chatLoot("You receive loot: " .. link(2772) .. "x3.")
+	fire("LOOT_CLOSED")
+	bag(2772, 3)
+	p = popups()
+	check(#p == 1 and cur.items[2772].inBy.mining == 3 and plain(p[1]) == plain(Fl.Text(3 * 150, (cur:ActiveSeconds(clock)))),
+		"floating gains: mining counts at its captured vendor value: " .. tostring(p[1]))
+	fire("UNIT_SPELLCAST_SUCCEEDED", "player", "cast-fl-herb", 2366)
+	fire("UNIT_SPELLCAST_FAILED", "player", "cast-fl-herb", 2366)
+	chatLoot("Bob receives loot: " .. link(3818) .. "x2.")
+	check(#popups() == 0, "floating gains: failed gather and other players' loot show nothing")
+
+	-- Purchases, sales and transfers are no rewards.
+	fire("MERCHANT_SHOW")
+	money = money - 500
+	fire("PLAYER_MONEY")
+	chatLoot("You receive item: " .. link(3385) .. ".")
+	bag(3385, 1)
+	money = money + 300
+	bag(2772, -3)
+	fire("PLAYER_MONEY")
+	tick(4)
+	fire("MERCHANT_CLOSED")
+	check(cur.items[3385].inBy.purchase == 1 and cur.items[2772].outBy["vendor-sale"] == 3 and #popups() == 0,
+		"floating gains: purchases and vendor sales show nothing")
+
+	-- Unpriced: no number alone; with coins, the known part and a partial mark.
+	lootWindow({ { id = 55555, qty = 1, guid = "Creature-0-1-2-3-300-3" } })
+	chatLoot("You receive loot: |cffffffff|Hitem:55555::::::::60:::::|h[Mystery]|h|r.")
+	fire("LOOT_CLOSED")
+	bag(55555, 1)
+	check(cur.items[55555].inBy.loot == 1 and #popups() == 0, "floating gains: a wholly unpriced gain shows no number")
+	lootWindow({ { id = 55555, qty = 1, guid = "Creature-0-1-2-3-300-4" } })
+	chatLoot("You receive loot: |cffffffff|Hitem:55555::::::::60:::::|h[Mystery]|h|r.")
+	money = money + 100
+	fire("PLAYER_MONEY")
+	fire("LOOT_CLOSED")
+	bag(55555, 1)
+	p = popups()
+	check(#p == 1 and plain(p[1]) == plain(Fl.Text(100, (cur:ActiveSeconds(clock)))) .. "*", "floating gains: partial batch marked: " .. tostring(p[1]))
+
+	-- Separate bursts keep separate lines; at most three at once; idle stops.
+	for i = 1, 5 do
+		lootWindow({})
+		money = money + 100 * i
+		fire("PLAYER_MONEY")
+		fire("LOOT_CLOSED")
+		frameAt(0.3 * i)
+	end
+	local n = #shown()
+	check(n == 3, "floating gains: separate bursts reuse at most three lines: " .. n)
+	for _, l in ipairs(Fl.lines) do
+		check(not l:IsShown() or (l:GetAlpha() > 0 and l:GetAlpha() <= 1), "floating gains: line alpha in range")
+	end
+	frameAt(10)
+	check(#shown() == 0 and FF:GetScript("OnUpdate") == nil, "floating gains: lines fade out and the update stops")
+
+	-- Raw event log full: rewards still come from the booked facts.
+	local maxEvents = ns.Session.MAX_EVENTS
+	ns.Session.MAX_EVENTS = #cur.events
+	lootWindow({})
+	money = money + 500
+	fire("PLAYER_MONEY")
+	fire("LOOT_CLOSED")
+	check(cur.eventsDropped > 0 and #popups() == 1, "floating gains: shown with the raw log full")
+	ns.Session.MAX_EVENTS = maxEvents
+
+	-- Switching off or a lifecycle change drops pending and visible gains.
+	lootWindow({})
+	money = money + 500
+	fire("PLAYER_MONEY")
+	fire("LOOT_CLOSED")
+	slash("config")
+	clickBox(false)
+	check(S.floatingGains == false and FF:GetScript("OnUpdate") == nil and #popups() == 0, "floating gains: off cancels a pending burst")
+	clickBox(true)
+	check(#popups() == 0, "floating gains: on again replays nothing")
+	C:Hide()
+	for _, act in ipairs({ "Pause", "Stop" }) do
+		lootWindow({})
+		money = money + 500
+		fire("PLAYER_MONEY")
+		fire("LOOT_CLOSED")
+		frameAt(0.5)
+		lootWindow({})
+		money = money + 500
+		fire("PLAYER_MONEY")
+		fire("LOOT_CLOSED")
+		M[act]()
+		check(FF:GetScript("OnUpdate") == nil and #shown() == 0 and #popups() == 0, "floating gains: " .. act .. " clears lines and pending gains")
+		if act == "Pause" then
+			M.Resume()
+		end
+	end
+	-- Stopped, cleared and history runs never show gains.
+	M.Clear()
+	UI.ViewHistory(1)
+	UI.Show()
+	LazyPharmFrame:Hide()
+	check(#popups() == 0, "floating gains: viewing history shows nothing")
+
+	-- With no active time yet: the raw amount, without /h.
+	M.Start("Floating zero")
+	lootWindow({})
+	money = money + 250
+	fire("PLAYER_MONEY")
+	fire("LOOT_CLOSED")
+	p = popups()
+	check(M.Current():ActiveSeconds(clock) == 0 and #p == 1 and p[1] == "+2.5 " .. SILVER, "floating gains: zero active time shows the amount only: " .. tostring(p[1]))
+	M.Stop()
+	M.Clear()
+
+	-- Reload: the setting persists; nothing is replayed.
+	fire("PLAYER_LOGOUT")
+	LazyPharmDB = ns.Store.Normalize(LazyPharmDB)
+	check(LazyPharmDB.settings.floatingGains == true and #popups() == 0, "floating gains: saved across reload, no replay")
+	_G.Auctionator = auc
 end
 
 -- A newer saved schema disables recording without touching data.

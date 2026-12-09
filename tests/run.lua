@@ -3018,6 +3018,75 @@ test("late receipt lines after a split bag delivery are not counted again", func
 	checkReplay(s, "late lines")
 end)
 
+test("floating gains setting: off by default, kept apart from prices", function()
+	eq(Store.Normalize({}).settings.floatingGains, false, "fresh install: off")
+	eq(Store.Normalize({ settings = { floatingGains = true } }).settings.floatingGains, true, "saved on kept")
+	eq(Store.Normalize(Store.Normalize({ settings = { floatingGains = true } })).settings.floatingGains, true, "reload is stable")
+	for _, v in ipairs({ "yes", 1, {} }) do
+		eq(Store.Normalize({ settings = { floatingGains = v } }).settings.floatingGains, false, "malformed is off: " .. tostring(v))
+	end
+	local st = Store.Normalize({ settings = { floatingGains = true } }).settings
+	local p = Store.ProposePrices(st, { age = "5" })
+	Store.ApplyPrices(st, p)
+	check(st.floatingGains == true and st.maxAgeDays == 5 and p.floatingGains == nil, "applying prices leaves it alone")
+	local fdb, ro = Store.Normalize({ schema = Store.SCHEMA + 1, settings = { floatingGains = "x" } })
+	check(ro and fdb.settings.floatingGains == "x", "a newer schema is left untouched")
+end)
+
+test("gain notifications: world gains once, when booked", function()
+	local got = {}
+	ns.On("gain", function(g)
+		got[#got + 1] = g
+	end)
+	local s = Session.New({ character = "Me-Realm" }, 0, {}, 0)
+	local val = { best = true, route = "Vendor", unit = 150 }
+	-- Farm sources announce their new copies with the pickup values.
+	for _, src in ipairs({ "loot", "skinning", "mining", "herbalism", "fishing" }) do
+		got = {}
+		s:In(ORE, 2, src, { at = 1, val = val })
+		local it = got[1] and got[1].items or {}
+		check(#got == 1 and got[1].session == s and #it == 1 and it[1].id == ORE and it[1].q == 2 and it[1].val == val, src .. " announced")
+	end
+	-- Anything else is no world gain.
+	got = {}
+	for _, src in ipairs({ "unknown", "purchase", "crafting", "disenchant", "mail", "bank", "trade", "ah-purchase", "ah-return", "ah-owned" }) do
+		s:In(ORE, 1, src, { at = 1, val = val })
+	end
+	s:Out(ORE, 1, "vendor-sale", { at = 2 })
+	s:Money(500, "vendor-sale", 2)
+	s:Money(500, "unclassified", 2)
+	s:Money(-100, "loot", 2)
+	s:Money(300, "quest", 2)
+	eq(#got, 0, "transfers, purchases, transformations, sales and other cash are silent")
+	-- An unidentified gain later proven to be loot is announced then, at its own lot's values.
+	s:In(HERB, 3, "unknown", { at = 3, val = val })
+	got = {}
+	s:Reclassify(HERB, 2, "unknown", "loot", { at = 4, val = { best = true, unit = 9999 } })
+	local it = got[1] and got[1].items or {}
+	check(#got == 1 and #it == 1 and it[1].q == 2 and it[1].val == val, "reclassified to loot: announced once at the captured value")
+	got = {}
+	s:Reclassify(HERB, 2, "loot", "skinning", { at = 5 })
+	s:Reclassify(HERB, 1, "unknown", "crafting", { at = 5 })
+	eq(#got, 0, "farm to farm, or to a non-world source, is silent")
+	-- Loot cash: booked directly or reclassified from an unexplained wallet gain.
+	got = {}
+	s:Money(250, "loot", 6)
+	s:ReclassifyMoney(500, "unclassified", "loot", 6)
+	check(#got == 2 and got[1].m == 250 and got[2].m == 500, "loot cash announced once each")
+	-- Nothing while paused, and a listener error never breaks booking.
+	s:Pause(7)
+	got = {}
+	s:In(ORE, 1, "loot", { at = 7 })
+	s:Money(100, "loot", 7)
+	eq(#got, 0, "paused: nothing booked or announced")
+	s:Resume(8, { [ORE] = s:Expected(ORE), [HERB] = s:Expected(HERB) }, s:Wallet())
+	ns.On("gain", function()
+		error("broken listener")
+	end)
+	local before = s.items[ORE].inBy.loot
+	check(s:In(ORE, 1, "loot", { at = 9 }) and s.items[ORE].inBy.loot == before + 1 and s:Money(10, "loot", 9), "a failing listener does not stop booking")
+end)
+
 print(("%d passed, %d failed"):format(passed, failed))
 if failed > 0 then
 	os.exit(1)
